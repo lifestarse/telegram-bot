@@ -19,3 +19,4 @@ userbot_data/*
 !userbot_data/measure_typos.py
 !userbot_data/fill_gap.py
 !userbot_data/qr_login.py
+models_auto.json
