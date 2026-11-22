@@ -105,6 +105,8 @@ async def embed(texts: list[str], background: bool = False) -> list[bytes] | Non
     for k in range(len(clients)):
         index = (_next_key[0] + k) % len(clients)
         client = clients[index]
+        if not gemini_client.key_alive(index):
+            continue
         if gemini_client._key_rest.get((MODEL, index), 0) > time.monotonic():
             continue
         if background and _spent(index) + len(texts) > BG_DAILY:
@@ -118,6 +120,7 @@ async def embed(texts: list[str], background: bool = False) -> list[bytes] | Non
             _next_key[0] = (index + 1) % len(clients)
             return [_pack(e.values) for e in r.embeddings]
         except Exception as exc:  # noqa: BLE001
+            gemini_client.note_key_error(index, exc)
             quota = "RESOURCE_EXHAUSTED" in str(exc)
             gemini_client._track(MODEL, index, "quota" if quota else "err", exc if quota else None)
             if quota:

@@ -197,6 +197,34 @@ def _is_model_error(exc: Exception) -> bool:
     )
 
 
+# 401 значит, что Google отключил сам ключ («The bound service account is deleted or disabled»). Другая модель тут
+# не поможет: раньше бот на каждое сообщение обходил все модели на мёртвых ключах, до 5700 отказов на ключ в сутки.
+# Такой ключ не трогаем час, потом одна проверка. После перезапуска (например, при замене ключа) счёт начинается заново.
+KEY_DEAD_PAUSE = 3600
+_key_dead: dict[int, float] = {}
+
+
+def is_key_dead(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return (getattr(exc, "code", None) == 401 or bool(re.match(r"\s*401\b", text))
+            or "unauthenticated" in text or "bound service account" in text)
+
+
+def key_alive(index: int) -> bool:
+    return _key_dead.get(index, 0) <= time.monotonic()
+
+
+def note_key_error(index: int, exc: Exception) -> bool:
+    """Если ошибка означает «ключ отключён», откладывает ключ и возвращает True."""
+    if not is_key_dead(exc):
+        return False
+    if key_alive(index):
+        log.error("Ключ Gemini #%s отключён Google, не использую его %d мин: %s",
+                  index + 1, KEY_DEAD_PAUSE // 60, str(exc)[:160])
+    _key_dead[index] = time.monotonic() + KEY_DEAD_PAUSE
+    return True
+
+
 def _retry_after(exc: Exception) -> float:
     """Google кладёт в ошибку retryDelay ('26s'). Он честнее фиксированной паузы:
     при упёртом RPM это секунды, при исчерпанном суточном RPD — часы."""
@@ -414,6 +442,8 @@ async def decide(text: str, questions: dict[str, str], timeout: float = 8) -> di
             "questions": {k: {"type": "noul", "instructions": v} for k, v in questions.items()}}
     for step in range(len(GEMINI_KEYS)):
         index = (_decide_next + step) % len(GEMINI_KEYS)
+        if not key_alive(index):
+            continue
         try:
             r = await _decide_http.post("https://generativelanguage.googleapis.com/v1beta/decisions", json=body,
                                         headers={"x-goog-api-key": GEMINI_KEYS[index]}, timeout=timeout)
@@ -424,6 +454,8 @@ async def decide(text: str, questions: dict[str, str], timeout: float = 8) -> di
                 return {k: float(v.get("noul", 0.5)) for k, v in answers.items()}
             _track(DECISION_MODEL, index, "quota" if r.status_code == 429 else "err")
             log.info("%s: ключ #%d ответил %d: %s", DECISION_MODEL, index + 1, r.status_code, r.text[:120])
+            if r.status_code == 401:
+                note_key_error(index, RuntimeError(f"401 {r.text[:160]}"))
             if r.status_code == 400:
                 return None
         except Exception as exc:  # noqa: BLE001
@@ -504,6 +536,8 @@ async def _request(
         plan = _order(models, phase, True)
     for model in plan:
         for index, client in enumerate(_clients):
+            if not key_alive(index):
+                continue
             # Ключ, который по этой модели уже упёрся в квоту, не дёргаем до срока,
             # названного Google: раньше каждый запрос заново обходил все исчерпанные ключи.
             family = quota_family(model)
@@ -524,6 +558,9 @@ async def _request(
                 raise
             except Exception as exc:  # noqa: BLE001 — SDK бросает разные типы
                 last_error = exc
+                if note_key_error(index, exc):  # раньше проверки модели: в тексте 401 бывает слово «unsupported»
+                    _track(model, index, "err")
+                    continue
                 if _is_model_error(exc):
                     log.warning("Модель %s недоступна: %s", model, str(exc)[:120])
                     break  # ключи не при чём, следующая модель
@@ -561,7 +598,7 @@ async def _request(
             return response, model
         else:
             # Ни один ключ не сработал — отправляем модель отдыхать.
-            if last_error and _is_quota_error(last_error):
+            if last_error and not is_key_dead(last_error) and _is_quota_error(last_error):
                 pause = _retry_after(last_error)
                 if pause:
                     # вместе с ней отдыхают и другие имена того же семейства: квота у них общая
@@ -570,6 +607,8 @@ async def _request(
                             _cooldown[sibling] = time.monotonic() + pause
                     log.warning("Модель %s исчерпана на всех ключах, пауза %.0f c", model, pause)
 
+    if last_error is None and not any(key_alive(i) for i in range(len(_clients))):
+        raise RuntimeError(f"Все модели ({phase}) недоступны: все ключи Gemini отключены Google")
     raise RuntimeError(f"Все модели ({phase}) недоступны. Последняя ошибка: {last_error}")
 
 
@@ -794,11 +833,14 @@ async def grounded_search(query: str) -> tuple[str, list[dict]]:
 
     for model in models:
         for index, client in enumerate(_clients):
+            if not key_alive(index):
+                continue
             try:
                 response = await client.aio.models.generate_content(
                     model=model, contents=query, config=cfg
                 )
             except Exception as exc:  # noqa: BLE001
+                note_key_error(index, exc)
                 if "429" not in str(exc):
                     log.debug("grounding (%s): %s", model, str(exc)[:80])
                 continue
@@ -839,6 +881,8 @@ async def transcribe(audio: bytes, mime: str = "audio/ogg") -> str:
 
     for model in models:
         for index, client in enumerate(_clients):
+            if not key_alive(index):
+                continue
             try:
                 response = await client.aio.models.generate_content(
                     model=model,
@@ -855,6 +899,7 @@ async def transcribe(audio: bytes, mime: str = "audio/ogg") -> str:
                     config=types.GenerateContentConfig(),
                 )
             except Exception as exc:  # noqa: BLE001
+                note_key_error(index, exc)
                 log.warning("Расшифровка (%s, ключ #%s): %s", model, index + 1, str(exc)[:100])
                 continue
 
