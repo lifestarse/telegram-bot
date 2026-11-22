@@ -55,13 +55,16 @@ async def run_one(task: str, index: int = 0) -> str:
     for step in range(config.AGENT_MAX_STEPS):
         response = None
         for model in models:
-            for client in gemini_client._clients:
+            for key_index, client in enumerate(gemini_client._clients):
+                if not gemini_client.key_alive(key_index):
+                    continue
                 try:
                     response = await client.aio.models.generate_content(
                         model=model, contents=contents, config=cfg
                     )
                     break
                 except Exception as exc:  # noqa: BLE001
+                    gemini_client.note_key_error(key_index, exc)
                     log.debug("агент #%s, %s: %s", index + 1, model, str(exc)[:80])
             if response is not None:
                 break

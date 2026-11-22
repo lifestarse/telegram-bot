@@ -1650,6 +1650,8 @@ async def transcribe(data: bytes, mime: str = "audio/ogg") -> str:
     она исчерпана или не справилась — обычной flash-lite, которая тоже понимает звук."""
     from config import GEMINI_KEYS
     for index, key in enumerate(GEMINI_KEYS):
+        if not gemini_client.key_alive(index):
+            continue
         if gemini_client._key_rest.get((HEAR_MODEL, index), 0) > time.monotonic():
             continue
         try:
@@ -1659,6 +1661,7 @@ async def transcribe(data: bytes, mime: str = "audio/ogg") -> str:
                 return text
             break  # модель ответила пусто — в записи нет речи, другой ключ не поможет
         except Exception as exc:  # noqa: BLE001
+            gemini_client.note_key_error(index, exc)
             quota = getattr(exc, "code", 0) == 429
             gemini_client._track(HEAR_MODEL, index, "quota" if quota else "err")
             if quota:  # суточный лимит ключа — до конца суток Google его не трогаем
@@ -1770,6 +1773,8 @@ async def _tts_once(text: str, voice: str = "") -> tuple[str, int] | None:
             log.info("озвучка через %s: %.1f c звука", LIVE_MODEL, len(got[0]) / got[1] / 2)
     for model in ([] if audio else TTS_MODELS):
         for index, cl in enumerate(gemini_client._clients):
+            if not gemini_client.key_alive(index):
+                continue
             if not gemini_client._rpm_take(gemini_client.quota_family(model), index):
                 continue   # у озвучки всего 3 запроса в минуту на ключ — не превышаем
             try:
@@ -1779,6 +1784,7 @@ async def _tts_once(text: str, voice: str = "") -> tuple[str, int] | None:
                 gemini_client._track(model, index, "ok")
                 break
             except Exception as exc:  # noqa: BLE001
+                gemini_client.note_key_error(index, exc)
                 quota = "RESOURCE_EXHAUSTED" in str(exc)
                 gemini_client._track(model, index, "quota" if quota else "err", exc if quota else None)
                 log.info("озвучка: %s на ключе #%d не вышла: %s", model, index + 1, str(exc)[:80] or type(exc).__name__)
@@ -2805,9 +2811,12 @@ async def live_text(system: str, text: str) -> str | None:
     clients = gemini_client._clients
     for k in range(len(clients)):
         i = (_live_next[0] + k) % len(clients)
+        if not gemini_client.key_alive(i):
+            continue
         try:
             out = await asyncio.wait_for(one(clients[i]), 25)
         except Exception as exc:  # noqa: BLE001
+            gemini_client.note_key_error(i, exc)
             log.warning("%s: ключ #%d не ответил: %s", LIVE_MODEL, i + 1, str(exc)[:100] or type(exc).__name__)
             continue
         _live_next[0] = (i + 1) % len(clients)
@@ -2856,9 +2865,12 @@ async def live_speak(text: str, voice: str = "") -> tuple[bytes, int, str] | Non
     clients = gemini_client._clients
     for k in range(len(clients)):
         i = (_live_next[0] + k) % len(clients)
+        if not gemini_client.key_alive(i):
+            continue
         try:
             audio, rate, said = await asyncio.wait_for(one(clients[i]), 40)
         except Exception as exc:  # noqa: BLE001
+            gemini_client.note_key_error(i, exc)
             log.info("озвучка через %s: ключ #%d не ответил: %s", LIVE_MODEL, i + 1, str(exc)[:100] or type(exc).__name__)
             continue
         _live_next[0] = (i + 1) % len(clients)
