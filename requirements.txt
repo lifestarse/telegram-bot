@@ -1,0 +1,11 @@
+aiogram==3.15.0
+google-genai>=1.0.0
+python-dotenv==1.0.1
+ddgs
+aiohttp
+tzdata
+openai
+playwright
+pypdf
+python-docx
+youtube-transcript-api

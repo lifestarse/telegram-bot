@@ -1,0 +1,16 @@
+[Unit]
+Description=Telegram userbot — отдельный экземпляр (аккаунт Беззаботного, настраивается в гостевой админке)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/opt/telegram-bot
+Environment=BOT_ENV_FILE=/opt/telegram-bot/instances/bezz/env
+# Стартует только когда в админке вошли в аккаунт, добавили ключ и выбрали чаты.
+ExecCondition=/usr/bin/test -f /opt/telegram-bot/instances/bezz/ready
+ExecStart=/opt/telegram-bot/.venv/bin/python userbot.py run
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

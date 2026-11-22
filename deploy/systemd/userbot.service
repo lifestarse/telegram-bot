@@ -1,0 +1,14 @@
+[Unit]
+Description=Telegram userbot (second account in @hell_ps)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/opt/telegram-bot
+Environment=USERBOT_GREET=0
+ExecStart=/opt/telegram-bot/.venv/bin/python userbot.py run
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

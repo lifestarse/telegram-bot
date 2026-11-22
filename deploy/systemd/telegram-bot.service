@@ -1,0 +1,28 @@
+[Unit]
+Description=Telegram bot (Gemini)
+# Песочница для кода живёт в докере — без него бот стартует,
+# но выполняет код обычным процессом.
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/telegram-bot
+ExecStart=/opt/telegram-bot/.venv/bin/python bot.py
+# Перезапуск при любом падении: бот должен подниматься сам.
+Restart=always
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONIOENCODING=utf-8
+# Логи уходят в journald, смотреть через journalctl -u telegram-bot
+StandardOutput=journal
+StandardError=journal
+# Немного защиты для самого бота: своя временная папка, нет доступа
+# к домашним каталогам других пользователей.
+PrivateTmp=yes
+ProtectHome=read-only
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

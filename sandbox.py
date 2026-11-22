@@ -1,0 +1,212 @@
+"""Запуск кода модели в изолированном контейнере.
+
+Без контейнера код выполняется обычным процессом: он не видит ключей
+(окружение чистится, секреты вырезаются из вывода), но файловую систему
+машины читать может. Контейнер закрывает и это: своя файловая система,
+никакой сети, ограничение по памяти и процессору.
+
+Docker ищется сам — сначала нативный, потом внутри WSL. Если его нет,
+код не выполняется вовсе (см. RUN_PYTHON_UNSANDBOXED в config.py).
+"""
+import asyncio
+import logging
+import os
+import shutil
+import uuid
+
+from config import (
+    SANDBOX_CPUS,
+    SANDBOX_ENABLED,
+    SANDBOX_IMAGE,
+    SANDBOX_MEMORY,
+    SANDBOX_NETWORK,
+)
+
+log = logging.getLogger(__name__)
+
+# Как звать docker: () — не найден, иначе префикс команды.
+_docker_cmd: tuple | None = None
+_checked = False
+
+
+async def _probe(cmd: tuple) -> bool:
+    """Отвечает ли docker на эту команду."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, "info", "--format", "{{.ServerVersion}}",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+        return proc.returncode == 0 and bool(out.strip())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def docker_command() -> tuple | None:
+    """Ищет рабочий docker. Результат запоминается на весь запуск."""
+    global _docker_cmd, _checked
+    if _checked:
+        return _docker_cmd
+
+    _checked = True
+    if not SANDBOX_ENABLED:
+        log.info("Песочница отключена в настройках")
+        _docker_cmd = None
+        return None
+
+    candidates = []
+    if shutil.which("docker"):
+        candidates.append(("docker",))
+    # Docker Engine внутри WSL: не требует прав администратора Windows,
+    # в отличие от Docker Desktop.
+    if shutil.which("wsl"):
+        candidates.append(("wsl", "-e", "docker"))
+
+    for cmd in candidates:
+        if await _probe(cmd):
+            log.info("Песочница: docker найден (%s)", " ".join(cmd))
+            _docker_cmd = cmd
+            return cmd
+
+    log.warning(
+        "Docker не найден — код выполняется без контейнера. "
+        "Ключи защищены, но доступ к файлам машины остаётся."
+    )
+    _docker_cmd = None
+    return None
+
+
+def _to_container_path(windows_path: str, cmd: tuple) -> str:
+    """Путь для монтирования. Из WSL диск C: виден как /mnt/c."""
+    if cmd and cmd[0] == "wsl":
+        path = windows_path.replace("\\", "/")
+        if len(path) > 1 and path[1] == ":":
+            return f"/mnt/{path[0].lower()}{path[2:]}"
+        return path
+    return windows_path
+
+
+async def ensure_image(cmd: tuple) -> bool:
+    """Тянет образ, если его ещё нет локально."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, "image", "inspect", SANDBOX_IMAGE,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        if await proc.wait() == 0:
+            return True
+
+        log.info("Скачиваю образ песочницы %s (это разово)", SANDBOX_IMAGE)
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, "pull", SANDBOX_IMAGE,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+        )
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=300)
+        if proc.returncode == 0:
+            return True
+        log.warning("Не скачать образ: %s", (err or b"").decode(errors="replace")[:200])
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Ошибка при подготовке образа: %s", exc)
+    return False
+
+
+async def run(workdir: str, script_name: str, timeout: int,
+              inputs: str | None = None) -> tuple[str, bool]:
+    """Выполняет скрипт в контейнере.
+
+    inputs — папка с входными файлами (вложения задачи): видна коду как /in,
+    только для чтения. Лежит вне /work, поэтому обратно в чат не уходит.
+
+    Возвращает (вывод, получилось ли). Второй флаг False означает,
+    что контейнер недоступен и нужно откатиться на обычный процесс.
+    """
+    cmd = await docker_command()
+    if not cmd or not await ensure_image(cmd):
+        return "", False
+
+    # Контейнер работает от пользователя 1000, а папку создал бот (на сервере
+    # это root). Без открытых прав код не сможет записать в неё результат —
+    # график или таблицу. Папка временная и удаляется после отправки.
+    try:
+        os.chmod(workdir, 0o777)
+    except OSError as exc:
+        log.debug("Права на %s не изменить: %s", workdir, exc)
+
+    mount = _to_container_path(workdir, cmd)
+    # Имя нужно, чтобы убить контейнер по таймауту: kill самого `docker run`
+    # останавливает только клиент, а контейнер продолжает жить и писать в
+    # рабочую папку — например, подменять файл ссылкой на .env, пока бот его
+    # проверяет и отправляет.
+    name = f"sbx_{uuid.uuid4().hex[:12]}"
+    args = [
+        *cmd, "run", "--rm", "--name", name,
+        # Своя файловая система: код видит только рабочую папку.
+        "-v", f"{mount}:/work",
+        "-w", "/work",
+        # Вложения задачи — отдельно и только для чтения: код их не испортит,
+        # а сканер созданных файлов (он смотрит в /work) не отправит их обратно.
+        *(["-v", f"{_to_container_path(inputs, cmd)}:/in:ro"] if inputs else []),
+        # Сеть отключена: код не сможет ни утащить данные наружу,
+        # ни скачать что-то постороннее.
+        f"--network={SANDBOX_NETWORK}",
+        # Пределы, чтобы бесконечный цикл или утечка памяти не положили машину.
+        f"--memory={SANDBOX_MEMORY}",
+        f"--cpus={SANDBOX_CPUS}",
+        "--pids-limit=128",
+        # Обычный пользователь вместо root, без права повышать привилегии.
+        "--user", "1000:1000",
+        "--security-opt", "no-new-privileges",
+        SANDBOX_IMAGE,
+        # Второй рубеж на случай, если docker rm ниже не сработает: внутри
+        # контейнера код сам умрёт по таймауту.
+        "timeout", "-s", "KILL", str(timeout + 5),
+        "python", "-u", script_name,
+    ]
+
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+        )
+        raw, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout + 15)
+        return raw.decode("utf-8", errors="replace"), True
+    except asyncio.TimeoutError:
+        await _stop(cmd, name, proc)
+        return f"[прервано: код выполнялся дольше {timeout} c]", True
+    except asyncio.CancelledError:
+        # Запрос отменили (рестарт, новое сообщение) — контейнер не оставляем.
+        await asyncio.shield(_stop(cmd, name, proc))
+        raise
+
+
+async def _stop(cmd: tuple, name: str, proc) -> None:
+    """Убивает и клиент `docker run`, и сам контейнер."""
+    if proc is not None and proc.returncode is None:
+        proc.kill()
+        try:
+            await proc.wait()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        killer = await asyncio.create_subprocess_exec(
+            *cmd, "rm", "-f", name,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(killer.wait(), timeout=20)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Песочница: контейнер %s не удалён: %s", name, exc)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Контейнер не запустился (%s), выполняю без него", exc)
+        return "", False
+
+
+def status() -> str:
+    """Строка о состоянии песочницы — для команды /model и диагностики."""
+    if not SANDBOX_ENABLED:
+        return "выключена в настройках"
+    if not _checked:
+        return "ещё не проверялась"
+    if _docker_cmd:
+        return f"контейнер ({' '.join(_docker_cmd)}, образ {SANDBOX_IMAGE})"
+    return "docker не найден — код идёт обычным процессом"
