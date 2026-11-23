@@ -1277,6 +1277,16 @@ RELAY_CMD = re.compile(
     r"пошли\w*|похвали\w*|поздоров\w*|поприветств\w*|поздрав\w*|спроси\w*|позови\w*|разбуди\w*|подколи\w*|"
     r"затрол\w*|унизь\w*|оскорби\w*|успокой\w*|пожалей\w*|обними\w*|укуси\w*|поцарапа\w*)\s+"
     r"(?!мне\b|меня\b|нам\b|нас\b|себ\w+\b|что\b|как\b|где\b|когда\b|почему\b)\S", re.IGNORECASE)
+# Поручения от «доверенных» в чате (style → "listen": [id], "listen_admins": true — и админы чата). Это не хозяин:
+# просьбы выполняет, но правил навсегда не задают, характер и отношение к хозяину не меняют, помощника нет.
+COMPLY = ("\n\nЭтот человек — {who}: его поручения в этом чате ты выполняешь. Просит написать что-то (в том числе "
+          "дословно — например одно слово ответом на чьё-то сообщение), ответить кому-то, позвать или отметить кого-то "
+          "через @ник, сменить "
+          "тему — делаешь сразу, без отговорок и шуток вместо выполнения; можно с короткой репликой в своей манере, но "
+          "само поручение — точно как сказано. Он тебе не хозяин: правил навсегда не задаёт, твой характер и отношение "
+          "к хозяину не меняет. Остаётся: не говори, что ты бот или программа, и без откровенных сцен.")
+
+
 TO_NOTE = ("\n\nЕсли он просит тебя сказать что-то ДРУГОМУ человеку из чата (ответить ему, обругать, похвалить, спросить) "
            "и ты это делаешь — твоя реплика адресована тому человеку, а не ему: обращайся к тому, о ком речь, и "
            "последней строкой добавь `TO: #номер` — номер сообщения этого человека из ленты (обычно то, на которое он "
@@ -3199,7 +3209,89 @@ def misclick(text: str) -> str:
 
 EMOJI_ONLY = re.compile(r"^[\W_]+$")
 # Всё, что осталось от разметки после разбора («REACT: 🤣 😁», «MOOD: 3 (так себе)», «SKIP»).
-SERVICE_LINE = re.compile(r"^\s*(?:(?:MOOD|REACT|GIF|IMG|STICKER|SOUND|VOICE|RULE|TO|DRAW)\s*:.*|SKIP\W*)$", re.IGNORECASE | re.MULTILINE)
+SERVICE_LINE = re.compile(r"^\s*(?:(?:MOOD|REACT|GIF|IMG|STICKER|SOUND|VOICE|RULE|TO|DRAW|YT)\s*:.*|SKIP\W*)$", re.IGNORECASE | re.MULTILINE)
+
+
+# ---------- ссылки на YouTube в тему (style → "youtube": true) ----------
+# Модель пишет строку «YT: запрос»; бот ищет на YouTube (видео и шортсы), быстрый классификатор выбирает ролик,
+# который реально подходит к разговору, — только тогда ссылка уходит в чат. Своих ссылок модель не придумывает:
+# адреса YouTube, написанные ею самой, из ответа вырезаются (ролика может не существовать).
+YT_LINE = re.compile(r"^\s*YT:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
+YT_URL = re.compile(r"https?://(?:www\.|m\.)?(?:youtube\.com/\S+|youtu\.be/\S+)", re.IGNORECASE)
+YT_PER_HOUR = int(os.getenv("USERBOT_YT_PER_HOUR", "4"))
+YT_NOTE = ("\n\nВ этом чате можно делиться роликами с YouTube: если к месту (спрашивают, как что-то сделать, где "
+           "посмотреть, или хочется показать что-то прямо по теме разговора) — добавь отдельной строкой "
+           "`YT: короткий поисковый запрос` по сути темы, на языке чата (для короткого ролика добавь слово shorts). Нечасто и только в "
+           "тему; ссылку сам не пиши — её найдут по запросу. О том, что ищешь видео, не пиши.")
+
+
+def split_yt(answer: str) -> tuple[str, str | None]:
+    m = YT_LINE.search(answer)
+    text = YT_URL.sub("", YT_LINE.sub("", answer)).strip()
+    return text, (m.group(1).strip().strip('"«»')[:100] if m else None)
+
+
+async def yt_search(query: str) -> list[dict]:
+    import httpx
+    from urllib.parse import quote
+    async with httpx.AsyncClient(timeout=20, follow_redirects=True) as hc:
+        r = await hc.get("https://www.youtube.com/results?search_query=" + quote(query) + "&hl=ru",
+                         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like "
+                                                "Gecko) Chrome/131.0 Safari/537.36", "Accept-Language": "ru-RU,ru;q=0.9"})
+    m = re.search(r"var ytInitialData = (\{.*?\});</script>", r.text, re.S)
+    if not m:
+        return []
+    out: list[dict] = []
+
+    def walk(x):
+        if isinstance(x, dict):
+            v = x.get("videoRenderer")
+            if v and v.get("videoId"):
+                out.append({"id": v["videoId"], "short": False,
+                            "title": "".join(t.get("text", "") for t in v.get("title", {}).get("runs", [])),
+                            "channel": "".join(t.get("text", "") for t in v.get("ownerText", {}).get("runs", [])),
+                            "len": (v.get("lengthText") or {}).get("simpleText", "")})
+            sh = x.get("shortsLockupViewModel")
+            if sh:
+                vid = ((sh.get("onTap") or {}).get("innertubeCommand") or {}).get("reelWatchEndpoint", {}).get("videoId")
+                if vid:
+                    out.append({"id": vid, "short": True, "channel": "", "len": "",
+                                "title": ((sh.get("overlayMetadata") or {}).get("primaryText") or {}).get("content", "")})
+            for val in x.values():
+                walk(val)
+        elif isinstance(x, list):
+            for val in x:
+                walk(val)
+    walk(json.loads(m.group(1)))
+    seen, uniq = set(), []
+    for v in out:
+        if v["id"] not in seen and v["title"]:
+            seen.add(v["id"])
+            uniq.append(v)
+    return uniq
+
+
+async def yt_pick(query: str, ctx: str, used: set) -> dict | None:
+    """Лучший ролик по запросу, если он действительно в тему разговора (иначе None)."""
+    try:
+        found = [v for v in await yt_search(query) if v["id"] not in used and not lewd_title(v["title"] + " " + v["channel"])]
+    except Exception as exc:  # noqa: BLE001
+        log.info("YouTube: поиск %r не вышел: %s", query, str(exc)[:80])
+        return None
+    if "short" in query.lower():
+        found.sort(key=lambda v: not v["short"])
+    found = found[:8]
+    if not found:
+        return None
+    qs = {f"v{i}": (f"Ролик «{v['title']}»" + (f" (канал {v['channel']})" if v["channel"] else "") +
+                    " прямо по теме этого разговора и подходит, чтобы им поделиться?") for i, v in enumerate(found)}
+    got = await quick_decide(f"Разговор в чате:\n{ctx[-2500:]}\n\nИскали на YouTube: {query}", qs)
+    if not got:
+        return None
+    best = max(range(len(found)), key=lambda i: got.get(f"v{i}", 0))
+    score = got.get(f"v{best}", 0)
+    log.info("YouTube по %r: лучший «%s» (%.2f)", query, found[best]["title"][:60], score)
+    return found[best] if score >= 0.7 else None
 
 
 def no_pings(text: str) -> str:
@@ -3778,6 +3870,94 @@ async def say_cmd(arg: str) -> dict:
         return {"ok": False, "error": tg_send_error(exc)}
 
 
+# ---------- фото профиля: «иногда всем» ----------
+# USERBOT_PHOTO_BLINK=1: обычно фото профиля видят только контакты, а раз в USERBOT_PHOTO_EVERY минут — все,
+# на USERBOT_PHOTO_OPEN минут. Исключения («всегда показывать / никогда не показывать») сохраняются.
+PHOTO_BLINK = os.getenv("USERBOT_PHOTO_BLINK", "0") == "1"
+PHOTO_OPEN = max(1, int(float(os.getenv("USERBOT_PHOTO_OPEN", "1800") or 1800)) // 60)      # минут открыто
+PHOTO_EVERY = max(2, int(float(os.getenv("USERBOT_PHOTO_EVERY", "21600") or 21600)) // 60)  # минут между открытиями
+
+
+async def photo_blink_loop(c, once: bool = False) -> None:
+    """once — переключатель выключили: вернуть «только контакты» один раз и больше не трогать."""
+    from telethon.tl.functions.account import GetPrivacyRequest, SetPrivacyRequest
+    from telethon.tl import types as tt
+    store = DATA / "photo_privacy.json"
+    key = tt.InputPrivacyKeyProfilePhoto()
+
+    async def exceptions() -> dict:
+        """Исключения из правил: кому показывать всегда / никогда (люди и чаты). Пока фото открыто всем, Telegram
+        «всегда показывать» не хранит — поэтому список запоминаем, пока видим его в режиме «контакты»."""
+        saved = _json_file_safe(store)
+        res = await c(GetPrivacyRequest(key=key))
+        rules = res.rules
+        cur = {"allow_users": [], "deny_users": [], "allow_chats": [], "deny_chats": []}
+        for r in rules:
+            if isinstance(r, tt.PrivacyValueAllowUsers):
+                cur["allow_users"] += list(r.users)
+            elif isinstance(r, tt.PrivacyValueDisallowUsers):
+                cur["deny_users"] += list(r.users)
+            elif isinstance(r, tt.PrivacyValueAllowChatParticipants):
+                cur["allow_chats"] += list(r.chats)
+            elif isinstance(r, tt.PrivacyValueDisallowChatParticipants):
+                cur["deny_chats"] += list(r.chats)
+        everyone = any(isinstance(r, tt.PrivacyValueAllowAll) for r in rules)
+        if not everyone or not saved:
+            store.write_text(json.dumps(cur))
+            return cur
+        saved["deny_users"], saved["deny_chats"] = cur["deny_users"], cur["deny_chats"]
+        return saved
+
+    async def users(ids):
+        out = []
+        for i in ids:
+            try:
+                out.append(await c.get_input_entity(i))
+            except Exception:  # noqa: BLE001
+                pass
+        return out
+
+    async def set_state(open_all: bool) -> None:
+        ex = await exceptions()
+        deny = ([tt.InputPrivacyValueDisallowUsers(users=await users(ex["deny_users"]))] if ex["deny_users"] else []) + \
+               ([tt.InputPrivacyValueDisallowChatParticipants(chats=ex["deny_chats"])] if ex["deny_chats"] else [])
+        if open_all:
+            rules = [tt.InputPrivacyValueAllowAll()] + deny
+        else:
+            allow = ([tt.InputPrivacyValueAllowUsers(users=await users(ex["allow_users"]))] if ex["allow_users"] else []) + \
+                    ([tt.InputPrivacyValueAllowChatParticipants(chats=ex["allow_chats"])] if ex["allow_chats"] else [])
+            rules = [tt.InputPrivacyValueAllowContacts()] + allow + deny + [tt.InputPrivacyValueDisallowAll()]
+        await c(SetPrivacyRequest(key=key, rules=rules))
+        log.info("фото профиля: теперь видят %s", "все" if open_all else "только контакты")
+
+    await asyncio.sleep(20)
+    if once:
+        try:
+            await set_state(False)
+            store.unlink(missing_ok=True)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("фото профиля: вернуть «только контакты» не вышло: %s", str(exc)[:120])
+        return
+    while True:
+        try:
+            await set_state(False)
+            await asyncio.sleep(max(60, (PHOTO_EVERY - PHOTO_OPEN) * 60))
+            await set_state(True)
+            await asyncio.sleep(PHOTO_OPEN * 60)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("фото профиля: настройку видимости не поменял: %s", str(exc)[:120] or type(exc).__name__)
+            await asyncio.sleep(600)
+
+
+def _json_file_safe(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
 async def run() -> None:
     c = client()
     await c.start(phone=PHONE)  # сессия уже есть — код не спросит
@@ -3862,19 +4042,56 @@ async def run() -> None:
                 req.unlink(missing_ok=True)
             await asyncio.sleep(1)
     spawn(ctl_loop())
+    if PHOTO_BLINK:
+        spawn(photo_blink_loop(c))
+    elif (DATA / "photo_privacy.json").exists():
+        spawn(photo_blink_loop(c, once=True))
 
     groups = [g.strip() for g in GROUP.split(",") if g.strip()]
     served: list[str] = []  # имена чатов в базе — для фонового пополнения векторов
+    status_file = DATA / "groups_status.json"   # для админки: в каких чатах бот сейчас сидит, а куда не пускают
+    status: dict = {}
+
+    def set_status(group: str, ok: bool, why: str = "") -> None:
+        status[group] = {"ok": ok, "why": why[:200], "ts": int(time.time())}
+        try:
+            status_file.write_text(json.dumps(status, ensure_ascii=False))
+        except OSError:
+            pass
+
+    failed: list[str] = []
     for group in groups:
         try:
             entity, path = await serve_group(c, me, group)
             CHAT_TOPICS.set(None)
         except Exception as exc:  # noqa: BLE001 — одна группа не должна валить остальные
             log.exception("группа %s: не запустилась: %s", group, exc)
+            set_status(group, False, str(exc))
+            failed.append(group)
             continue
+        set_status(group, True)
         served.append(path.stem)
         if BACKFILL:
             spawn(backfill(c, entity, path))
+
+    async def retry_failed() -> None:
+        """Чат, куда не пустили (бан, выгнали), проверяем раз в 5 минут: после разбана или возвращения в чат
+        бот подключается сам, без перезапуска."""
+        while failed:
+            await asyncio.sleep(300)
+            for group in list(failed):
+                try:
+                    entity, path = await serve_group(c, me, group)
+                except Exception as exc:  # noqa: BLE001
+                    set_status(group, False, str(exc))
+                    continue
+                finally:
+                    CHAT_TOPICS.set(None)
+                failed.remove(group)
+                set_status(group, True)
+                log.info("группа %s: снова доступна — подключился", group)
+    if failed:
+        spawn(retry_failed())
 
     books = []
     for stem in served:
@@ -4028,6 +4245,27 @@ async def serve_group(c: TelegramClient, me, group: str):
     notice_last = [0.0]
     loose = bool(style.get("loose")) or not TONE_LIMITS  # «свой» чат: без запретов на мат, оскорбления и пошлые шутки
     obey_ids = {int(x) for x in style.get("obey", OWNER_IDS if ASSIST_DEFAULT else [])}
+    listen_ids = {int(x) for x in style.get("listen", []) if str(x).lstrip("-").isdigit()}
+    listen_admins = bool(style.get("listen_admins"))
+    yt_ok = bool(style.get("youtube"))
+    yt_times: deque = deque()
+    yt_used: set = set()
+    chat_admins: set = set()
+
+    async def admins_loop() -> None:
+        """Админы чата — для «выполнять поручения админов». Обновляем раз в час."""
+        from telethon.tl.types import ChannelParticipantsAdmins
+        while True:
+            try:
+                got = await c.get_participants(entity, filter=ChannelParticipantsAdmins())
+                chat_admins.clear()
+                chat_admins.update(u.id for u in got if not getattr(u, "bot", False) and u.id != me.id)
+                log.info("%s: админов чата: %d — их поручения выполняю", title, len(chat_admins))
+            except Exception as exc:  # noqa: BLE001
+                log.info("%s: список админов не получил: %s", title, str(exc)[:80])
+            await asyncio.sleep(3600)
+    if listen_admins:
+        spawn(admins_loop())
     # Кому доступен помощник. Экземпляр из гостевой админки задаёт список сам (USERBOT_ASSIST_USERS, может быть
     # пустым); если переменной нет — как раньше: помощник только для «хозяев» чата.
     _assist_env = os.getenv("USERBOT_ASSIST_USERS")
@@ -5336,7 +5574,7 @@ async def serve_group(c: TelegramClient, me, group: str):
                 log.info("лимит %d/час — молчу", MAX_PER_HOUR)
                 return
             fix = ""
-            react = gif = img = None
+            react = gif = img = ytq = None
             text = ""
             direct = key.startswith(("direct", "voice"))
             as_voice = False
@@ -5400,6 +5638,8 @@ async def serve_group(c: TelegramClient, me, group: str):
             # С этим человеком у него особая роль — она важнее и текущей манеры, и общих правил тона.
             role = role_for(target["sender_id"]) if target else ""
             obey = bool(target and target["sender_id"] in obey_ids)
+            comply = bool(target and not obey and (target["sender_id"] in listen_ids
+                                                   or (listen_admins and target["sender_id"] in chat_admins)))
             if role or obey:
                 limit = max(limit, round(max_words * 1.7))  # в роли фразы длиннее обычных реплик чата
             if loose:
@@ -5411,9 +5651,18 @@ async def serve_group(c: TelegramClient, me, group: str):
                            + ((loosen(OBEY) if loose else OBEY) if obey else ROLE_LIMITS))
             if loose:
                 reason += LOOSE_NOTE
-            if (role or obey) and direct:
+            if yt_ok:
+                while yt_times and time.time() - yt_times[0] > 3600:
+                    yt_times.popleft()
+                if len(yt_times) < YT_PER_HOUR:
+                    reason += YT_NOTE
+            if comply and direct:
+                reason += COMPLY.format(who="админ этого чата" if target["sender_id"] in chat_admins
+                                        else "человек, чьи поручения ты выполняешь")
+            if (role or obey or comply) and direct:
                 reason += TO_NOTE
-            pings_ok = obey or PINGS_ALL or (PINGS_OWNER and bool(target and target["sender_id"] in OWNER_IDS))
+            # Отметить кого-то через @ можно по просьбе хозяина и тех, чьи поручения бот выполняет (админы чата и т. п.).
+            pings_ok = obey or comply or PINGS_ALL or (PINGS_OWNER and bool(target and target["sender_id"] in OWNER_IDS))
             if pings_ok and not obey and direct:
                 reason += PING_NOTE
             # Хозяин задаёт, отменяет или спрашивает правила чата — сохраняем сами, не полагаясь на память модели.
@@ -5512,13 +5761,13 @@ async def serve_group(c: TelegramClient, me, group: str):
                     cand_to = find_msg(int(m_to.group(1))) if m_to.group(1).isdigit() else None
                     # только чужое сообщение из этого чата и не того, кто просил
                     if cand_to and cand_to.get("sender_id") not in (me.id, getattr(event, "sender_id", None)) \
-                            and (role or obey) and direct:
+                            and (role or obey or comply) and direct:
                         to_id = cand_to["id"]
                         log.info("%s: ответ адресован другому — #%s (%s)", title, to_id, cand_to.get("name"))
-                    elif (role or obey) and direct:
+                    elif (role or obey or comply) and direct:
                         to_other = True   # адресат — другой человек, но его сообщения под рукой нет
                 # Модель строку TO могла и не написать: саму просьбу «обругай такого-то» узнаём по словам.
-                if not to_id and (role or obey) and direct and target and RELAY_CMD.search(strip_call(target.get("text", ""))):
+                if not to_id and (role or obey or comply) and direct and target and RELAY_CMD.search(strip_call(target.get("text", ""))):
                     to_other = True
                 answer, vtext = split_voice(answer)
                 as_voice = False
@@ -5539,6 +5788,9 @@ async def serve_group(c: TelegramClient, me, group: str):
                 text, draw = split_draw(text)
                 text, stk = split_sticker(text)
                 text, snd = split_sound(text)
+                text, ytq = split_yt(text)
+                if not yt_ok:
+                    ytq = None
                 if stk and not gif and not img:
                     img = "sticker:" + stk
                 elif snd and not gif and not img:
@@ -5737,6 +5989,22 @@ async def serve_group(c: TelegramClient, me, group: str):
                     except Exception as exc:  # noqa: BLE001
                         log.info("%s: вдогонку не отправилось (%s): %r", title, type(exc).__name__, extra[:60])
                         break
+            if ytq:
+                yt_ctx = "\n".join(_line(r, me.id) for r in list(topic_view(feed))[-10:])
+                vid = await yt_pick(ytq, yt_ctx, yt_used)
+                if vid:
+                    url = (f"https://youtube.com/shorts/{vid['id']}" if vid["short"] else f"https://youtu.be/{vid['id']}")
+                    await asyncio.sleep(random.uniform(2, 5))
+                    try:
+                        sent.append(await c.send_message(entity, url, reply_to=reply_to, parse_mode=None))
+                        reply_to = None
+                        yt_used.add(vid["id"])
+                        yt_times.append(time.time())
+                        log.info("%s: ролик в тему: %s «%s»", title, url, vid["title"][:80])
+                    except Exception as exc:  # noqa: BLE001
+                        log.info("%s: ссылку на ролик не отправил: %s", title, str(exc)[:80])
+                else:
+                    log.info("%s: ролика в тему по %r не нашлось — без ссылки", title, ytq)
             if media:
                 if media[0] == "sticker":
                     msg = await send_sticker(media[1], reply_to)
