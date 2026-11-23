@@ -1,0 +1,997 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Мой бот</title>
+<style>
+  :root { --bg:#0f1420; --card:#182033; --line:#2a3550; --text:#e8ecf5; --dim:#94a0ba; --acc:#6ea8fe; --ok:#3ecf8e; --bad:#ff6b6b; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  main { max-width:620px; margin:0 auto; padding:16px 14px 60px; }
+  .find { position:sticky; top:0; z-index:3; background:var(--bg); border-bottom:1px solid var(--line); padding:8px 14px; }
+  input[type=search] { -webkit-appearance:none; appearance:none; }
+  input[type=search]::-webkit-search-cancel-button { display:none; }
+  .find-in { max-width:592px; margin:0 auto; display:flex; gap:8px; align-items:center; }
+  .find-in input { margin:0; }
+  .find-res { max-width:592px; margin:6px auto 0; display:flex; gap:6px; flex-wrap:wrap; align-items:center; font-size:14px; color:var(--dim); }
+  .find-res[hidden] { display:none; }
+  .find-res button { padding:5px 10px; margin:0; font-size:14px; }
+  .opt[hidden], #set details[hidden] { display:none; }
+  .opt.hit { background:rgba(110,168,254,.08); border-radius:8px; }
+  section { scroll-margin-top:110px; } .opt { scroll-margin-top:120px; }
+  h1 { font-size:22px; margin:8px 0 4px; }
+  .sub { color:var(--dim); margin:0 0 16px; font-size:14px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; margin:0 0 14px; }
+  h2 { font-size:17px; margin:0 0 10px; display:flex; align-items:center; gap:8px; }
+  .n { display:inline-flex; width:24px; height:24px; border-radius:50%; background:var(--line); align-items:center; justify-content:center; font-size:13px; flex:none; }
+  .done .n { background:var(--ok); color:#06281a; }
+  p { margin:6px 0; }
+  .dim { color:var(--dim); font-size:14px; }
+  input[type=text], input[type=tel], input[type=password], input[type=search], textarea { width:100%; padding:11px 12px; border-radius:10px; border:1px solid var(--line); background:#0f1626; color:var(--text); font:inherit; margin:6px 0; }
+  textarea { min-height:110px; resize:vertical; }
+  button { padding:11px 16px; border-radius:10px; border:0; background:var(--acc); color:#06162e; font:inherit; font-weight:600; cursor:pointer; margin:4px 6px 4px 0; }
+  button.ghost { background:transparent; color:var(--text); border:1px solid var(--line); font-weight:500; }
+  button.bad { background:transparent; color:var(--bad); border:1px solid var(--bad); font-weight:500; }
+  button:disabled { opacity:.5; cursor:default; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .row[hidden] { display:none; }
+  .chat { display:flex; gap:10px; align-items:center; padding:9px 4px; border-bottom:1px solid var(--line); }
+  .chat:last-child { border-bottom:0; }
+  .chat input { width:20px; height:20px; flex:none; }
+  .chat span { flex:1; min-width:0; overflow-wrap:anywhere; }
+  .chat small { color:var(--dim); flex:none; }
+  .chats { max-height:340px; overflow:auto; margin:8px 0; }
+  .key { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:6px 0; font-family:ui-monospace,monospace; font-size:14px; }
+  .pill { display:inline-block; padding:3px 10px; border-radius:99px; font-size:13px; font-weight:600; }
+  .on { background:rgba(62,207,142,.15); color:var(--ok); } .off { background:rgba(148,160,186,.15); color:var(--dim); }
+  #msg { position:fixed; left:50%; bottom:18px; transform:translateX(-50%); background:#0b101c; border:1px solid var(--line); padding:10px 16px; border-radius:10px; max-width:92%; display:none; z-index:5; }
+  #msg.err { border-color:var(--bad); color:var(--bad); }
+  a { color:var(--acc); }
+  select { width:100%; padding:11px 12px; border-radius:10px; border:1px solid var(--line); background:#0f1626; color:var(--text); font:inherit; margin:6px 0; }
+  details { border-top:1px solid var(--line); padding:8px 0; } details:first-child { border-top:0; }
+  summary { cursor:pointer; font-weight:600; padding:4px 0; }
+  .opt { display:grid; grid-template-columns:1fr 104px; gap:4px 12px; align-items:center; padding:9px 0; border-bottom:1px dashed var(--line); }
+  .opt:last-child { border-bottom:0; }
+  .opt .dim { grid-column:1 / -1; font-size:13px; }
+  .opt input[type=text], .opt select { margin:0; padding:8px 10px; text-align:right; }
+  .opt input[type=checkbox] { justify-self:end; }
+  input.tgl { appearance:none; -webkit-appearance:none; width:48px; height:28px; border-radius:99px; background:#0b101c; border:1px solid var(--line); position:relative; cursor:pointer; transition:background .15s; margin:0; flex:none; }
+  input.tgl::after { content:""; position:absolute; top:3px; left:3px; width:20px; height:20px; border-radius:50%; background:var(--dim); transition:transform .15s, background .15s; }
+  input.tgl:checked { background:var(--ok); border-color:var(--ok); }
+  input.tgl:checked::after { transform:translateX(20px); background:#06281a; }
+  input.tgl:focus-visible { outline:2px solid var(--acc); outline-offset:2px; }
+  @media (prefers-reduced-motion: reduce) { input.tgl, input.tgl::after { transition:none; } }
+  .unit { color:var(--dim); font-size:13px; }
+  .rule { display:flex; gap:8px; align-items:flex-start; justify-content:space-between; padding:6px 0; }
+  .rule span { flex:1; min-width:0; overflow-wrap:anywhere; }
+  .rule button { margin:0; padding:6px 10px; flex:none; }
+  .rule[hidden] { display:none; }
+  .dip-wrap { overflow-x:auto; margin-top:8px; }
+  .dip-t { width:100%; border-collapse:collapse; font-size:14px; }
+  .dip-t th { text-align:left; font-weight:600; color:var(--dim); padding:6px 6px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  .dip-t td { padding:6px; border-bottom:1px solid rgba(255,255,255,.05); vertical-align:top; overflow-wrap:anywhere; }
+  .dip-t td:nth-child(2), .dip-t td:nth-child(3) { white-space:nowrap; }
+  .dip-t td:first-child { min-width:96px; overflow-wrap:anywhere; }
+  .dip-t th, .dip-t td { padding:6px 4px !important; }
+  .dip-t { font-size:13px; }
+  .dip-t td:last-child button { display:block; margin:0 0 4px; }
+  .dip-t td:last-child { white-space:normal !important; width:1%; }
+  .dip-t td button { margin:0; padding:2px 8px; }
+  .dip-t tr:hover td { background:rgba(255,255,255,.03); }
+  .tpl { padding:10px 0; border-top:1px solid rgba(255,255,255,.07); overflow-wrap:anywhere; }
+  .tpl:first-child { border-top:0; }
+  .tpl .row { margin-top:8px; }
+  .tpl .row button { margin:0; padding:6px 12px; }
+  h3 { font-size:15px; margin:14px 0 4px; }
+  .bar { height:8px; border-radius:99px; background:#0b101c; border:1px solid var(--line); overflow:hidden; margin:4px 0 2px; }
+  .bar i { display:block; height:100%; background:var(--acc); }
+  .bar i.hot { background:#ffc857; } .bar i.full { background:var(--bad); }
+  .use { padding:9px 0; border-bottom:1px dashed var(--line); } .use:last-child { border-bottom:0; }
+  .use .top { display:flex; justify-content:space-between; gap:10px; } .use .top b { overflow-wrap:anywhere; font-weight:600; }
+  .use .top span { flex:none; font-variant-numeric:tabular-nums; }
+  .qr { background:#fff; border-radius:12px; padding:8px; max-width:280px; margin:10px auto; } .qr:empty { display:none; }
+  .qr svg { display:block; width:100%; height:auto; }
+  .prof { border:1px solid var(--line); border-radius:12px; padding:12px 14px; margin:10px 0; }
+  .prof-head { display:flex; justify-content:space-between; align-items:center; }
+  .prof dl { display:grid; grid-template-columns:auto 1fr; gap:6px 14px; margin:8px 0 10px; }
+  .prof dt { color:var(--dim); font-size:14px; } .prof dd { margin:0; overflow-wrap:anywhere; }
+  .prof dd.empty { color:var(--dim); }
+  button.icon { padding:6px 12px; font-size:18px; line-height:1; margin:0; }
+  .modal { position:fixed; inset:0; background:rgba(5,8,14,.72); display:flex; align-items:flex-end; justify-content:center; z-index:4; padding:12px; }
+  .modal[hidden] { display:none; }
+  .sheet { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:18px; width:100%; max-width:520px; max-height:92vh; overflow:auto; }
+  @media (min-width:560px) { .modal { align-items:center; } }
+  .fld { display:block; margin:10px 0 0; font-size:14px; color:var(--text); }
+  .row.end { justify-content:flex-end; margin-top:12px; } .row.end button { margin:0 0 0 8px; }
+  .btn-file { display:inline-block; padding:11px 16px; border-radius:10px; border:1px solid var(--line); cursor:pointer; margin:4px 6px 8px 0; }
+  a.btn { display:block; text-align:center; padding:11px 16px; border-radius:10px; background:var(--acc); color:#06162e; font-weight:600; text-decoration:none; margin:8px 0; }
+  .br-bar { gap:6px; margin:6px 0; flex-wrap:wrap; } .br-bar button { margin:0; flex:none; }
+  .br-bar.addr { flex-wrap:nowrap; }
+  .br-view { border:1px solid var(--line); border-radius:10px; overflow:hidden; background:#fff; line-height:0; max-width:412px; margin:0 auto; position:relative; }
+  .br-view img { width:100%; height:auto; display:block; cursor:crosshair; touch-action:manipulation; user-select:none; -webkit-user-select:none; }
+  .br-view.wait::after { content:""; position:absolute; inset:0; background:rgba(15,20,32,.25); }
+  .log { background:#0b101c; border:1px solid var(--line); border-radius:10px; padding:10px; margin:10px 0 0; max-height:420px; overflow:auto; font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .log .w { color:#ffc857; } .log .e { color:var(--bad); }
+  label.sw { display:flex; gap:10px; align-items:flex-start; margin:10px 0 4px; }
+  label.sw input { width:20px; height:20px; margin-top:2px; flex:none; }
+  label.sw input.tgl { width:48px; height:28px; margin-top:0; }
+  .tabs { max-width:592px; margin:8px auto 0; display:flex; gap:6px; overflow-x:auto; scrollbar-width:none; -webkit-overflow-scrolling:touch; }
+  .tabs::-webkit-scrollbar { display:none; }
+  .tabs button { flex:none; margin:0; padding:7px 13px; border-radius:999px; font-size:14px; background:transparent; color:var(--dim); border:1px solid var(--line); }
+  .tabs button[aria-selected="true"] { background:var(--acc); color:#06162e; border-color:var(--acc); font-weight:600; }
+  .tabs button[hidden] { display:none; }
+  .tabs .st { flex:none; align-self:center; font-size:13px; color:var(--dim); padding:0 4px; white-space:nowrap; }
+  .tabs .st.on { color:#6ee7a0; } .tabs .st.off { color:var(--bad); }
+  main > section.off-tab { display:none; }
+  .find { scroll-margin-top:0; }
+</style>
+</head>
+<body>
+<div class="find" role="search">
+  <div class="find-in">
+    <input id="find" type="search" placeholder="Поиск по настройкам" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Поиск по настройкам">
+    <button id="find-x" class="ghost icon" hidden aria-label="Очистить поиск">✕</button>
+  </div>
+  <div id="find-res" class="find-res" hidden></div>
+  <nav id="tabs" class="tabs" role="tablist" aria-label="Разделы"></nav>
+</div>
+<main>
+  <h1 id="page-title">Мой бот в Telegram</h1>
+  <p class="sub" id="page-sub">Подключите свой аккаунт, выберите чаты — и бот будет писать в них от вашего имени.</p>
+
+  <section id="s-power">
+    <h2>Состояние <span id="run" class="pill off">…</span></h2>
+    <p id="who" class="dim"></p>
+    <div class="row">
+      <button id="b-start">Запустить</button>
+      <button id="b-stop" class="ghost">Остановить</button>
+    </div>
+    <p id="need" class="dim"></p>
+    <p id="net" class="dim"></p>
+  </section>
+
+  <section id="s-acc">
+    <h2><span class="n">1</span>Аккаунт Telegram</h2>
+    <div id="acc-in" hidden>
+      <p>Вошли как <b id="acc-name"></b></p>
+      <div id="prof" class="prof">
+        <div class="prof-head"><b>Профиль</b><button id="b-prof-edit" class="ghost icon" title="Изменить профиль" aria-label="Изменить профиль">✎</button></div>
+        <dl>
+          <dt>Имя</dt><dd id="pv-first">…</dd>
+          <dt>Фамилия</dt><dd id="pv-last">…</dd>
+          <dt>@имя</dt><dd id="pv-user">…</dd>
+          <dt>О себе</dt><dd id="pv-about">…</dd>
+        </dl>
+        <div class="row">
+          <label class="btn-file ghost"><input id="pf-photo" type="file" accept="image/jpeg,image/png,image/webp" hidden>Сменить аватар…</label>
+          <button id="b-prof-load" class="ghost">Обновить из Telegram</button>
+        </div>
+      </div>
+      <button id="b-logout" class="bad">Выйти из аккаунта</button>
+    </div>
+    <div id="acc-out" hidden>
+      <p class="dim">Лучше использовать второй аккаунт, а не основной: бот будет писать от его имени. Код придёт в Telegram на этот номер.</p>
+      <input id="phone" type="tel" placeholder="+79991234567" autocomplete="tel">
+      <button id="b-phone">Получить код</button>
+      <button id="b-qr" class="ghost">Войти по QR-коду</button>
+      <div id="qr-box" hidden>
+        <p class="dim" id="qr-hint"></p>
+        <div id="qr-img" class="qr"></div>
+        <a id="qr-link" class="btn" hidden>Открыть в Telegram на этом телефоне</a>
+        <div id="qr-pass" hidden>
+          <input id="qr-pw" type="password" placeholder="Облачный пароль Telegram" autocomplete="off">
+          <button id="b-qr-pw">Подтвердить паролем</button>
+        </div>
+      </div>
+      <div id="code-box" hidden>
+        <p id="code-where" class="dim"></p>
+        <input id="code" type="text" inputmode="numeric" placeholder="Код из Telegram" autocomplete="one-time-code">
+        <input id="pass" type="password" placeholder="Облачный пароль (если включена двухэтапная проверка)" autocomplete="off">
+        <button id="b-code">Войти</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="s-keys">
+    <h2><span class="n">2</span>Ключи Gemini</h2>
+    <p class="dim">Бот отвечает через Gemini. Бесплатный ключ берётся на <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">aistudio.google.com/apikey</a>. Чем больше ключей от разных аккаунтов Google, тем больше ответов в день.</p>
+    <div id="keys"></div>
+    <input id="key" type="text" placeholder="Вставьте ключ целиком" autocomplete="off" spellcheck="false">
+    <button id="b-key">Добавить ключ</button>
+  </section>
+
+  <section id="s-chats">
+    <h2><span class="n">3</span>Чаты</h2>
+    <p class="dim">Отметьте группы и каналы, в которых бот будет участвовать. Выбор сохраняется сразу.</p>
+    <div id="chats" class="chats"></div>
+    <p id="collect" class="dim"></p>
+    <div id="dms"></div>
+    <div class="row"><input id="join-link" type="text" placeholder="Ссылка: t.me/… или @название" autocapitalize="off" spellcheck="false" style="flex:1;min-width:200px"><button id="b-join">Добавить</button></div>
+    <p class="dim">Группа — бот вступит и будет в ней писать. Канал — подпишется, а писать будет в его чате обсуждений, если он есть. Человек (@имя) — бот будет отвечать ему в личке.</p>
+    <div class="row">
+      <button id="b-refresh" class="ghost">Обновить список</button>
+    </div>
+  </section>
+
+  <section id="s-mchats" hidden>
+    <h2>Чаты</h2>
+    <p class="dim">Где бот сидит. Галочка — включить или выключить чат (выключенные остаются в списке). Бот перезапускается сам.</p>
+    <div id="mchats"></div>
+    <div class="row"><input id="mchat-add" type="text" placeholder="Добавить: t.me/имя, @имя или -100…" autocomplete="off" aria-label="Добавить чат" style="flex:1;min-width:180px;margin:0"><button id="b-mchat-add" style="margin:0">Добавить</button><button id="b-mchat-refresh" class="ghost" style="margin:0">Обновить</button></div>
+  </section>
+
+  <section id="s-persona">
+    <h2><span class="n">4</span>Характер <span class="dim" style="font-weight:400">— необязательно</span></h2>
+    <p class="dim">Кто он, как говорит, чем увлекается. Пустое поле — обычный участник чата, который подстраивается под стиль беседы.</p>
+    <textarea id="persona" maxlength="6000" placeholder="Например: тебя зовут Кошечка Беззаботная, ты пишешь в женском роде, мурлычешь и шутишь…"></textarea>
+    <label class="sw"><input id="dm" type="checkbox"><span>Отвечать и в личных сообщениях<br><span class="dim">Осторожно: бот начнёт отвечать всем, кто пишет этому аккаунту в личку.</span></span></label>
+  </section>
+  <section id="s-tpl">
+    <h2>Шаблоны характера</h2>
+    <p class="dim">Шаблон запоминает всё разом: характер, настройки поведения, роли и отношение к людям, режимы и правила чатов. Включили — бот сразу ведёт себя как в шаблоне. Аккаунт, ключи, список чатов и помощник в шаблон не входят.</p>
+    <div id="tpls"></div>
+    <div class="row"><input id="tpl-name" type="text" maxlength="60" placeholder="Название, например «Злая кошка»" aria-label="Название нового шаблона"><button id="b-tpl">Сохранить как шаблон</button></div>
+    <div id="tpls-bw">
+    <h3 style="margin:16px 0 4px;font-size:15px">Готовые характеры</h3>
+    <p class="dim">Меняют только текст характера и два ползунка отношения (ко всем и к вам). Роли для людей, правила чатов и остальные настройки не трогают. Текст потом можно поправить под себя в разделе «Характер».</p>
+    <div id="tpls-b" class="row"></div>
+    </div>
+  </section>
+
+  <section id="s-voice11">
+    <h2>Свой голос (ElevenLabs) <span class="dim" style="font-weight:400">— необязательно</span></h2>
+    <p class="dim">Голосовые бота можно озвучивать своим голосом из ElevenLabs — например, клоном, который вы сделали на elevenlabs.io (раздел Voices → Add voice; клонировать можно только голос, на который у вас есть согласие). Если ElevenLabs не ответит или кончатся кредиты, озвучит Gemini, как раньше.</p>
+    <div id="v11-on" hidden>
+      <p id="v11-info" class="dim"></p>
+      <select id="v11-voice" aria-label="Голос ElevenLabs"></select>
+      <div class="row"><button id="b-v11-refresh" class="ghost" style="margin:0">Обновить список голосов</button><button id="b-v11-del" class="ghost" style="margin:0">Убрать ключ</button></div>
+    </div>
+    <div id="v11-off" class="row"><input id="v11-key" type="password" autocomplete="off" placeholder="Ключ ElevenLabs: sk_…" aria-label="Ключ ElevenLabs" style="flex:1;min-width:180px;margin:0"><button id="b-v11" style="margin:0">Сохранить ключ</button></div>
+  </section>
+
+  <section id="s-assist">
+    <h2><span class="n">5</span>Помощник <span class="dim" style="font-weight:400">— необязательно</span></h2>
+    <p class="dim">Когда человек из списка ниже даёт боту задачу в выбранных чатах, бот выполняет её как помощник: длинные ответы, сильные модели и инструменты. Остальным он отвечает как обычно.</p>
+    <label class="sw"><input id="assist-on" type="checkbox"><span>Включить помощника</span></label>
+    <h3>Кому помогать</h3>
+    <input id="help-q" type="search" placeholder="Поиск: имя, @тег или ID" autocapitalize="off" spellcheck="false" autocomplete="off">
+    <div id="helped" class="chats"></div>
+    <div id="help-more" class="row"></div>
+    <p class="dim">В списке — вы и те, кого бот уже видел в чатах. Кого там нет, можно найти в Telegram по @тегу или ID.</p>
+    <h3>Инструменты</h3>
+    <div id="tools"></div>
+    <p class="dim">Задачи тратят запросы ваших ключей Gemini заметно быстрее, чем обычная переписка. Команды боту: «стоп» — прервать задачу, «ну что там?» — узнать, сколько осталось.</p>
+  </section>
+
+  <section id="s-set">
+    <h2>Настройки поведения</h2>
+    <p class="dim">Проценты — это шанс, что бот так поступит. Всё сохраняется сразу, как только вы изменили значение; работающий бот сам перезапустится через несколько секунд.</p>
+    <div id="set"></div>
+  </section>
+
+  <section id="s-chatset">
+    <h2>Режимы и правила чатов</h2>
+    <p class="dim">Для каждого выбранного чата. Переключатели сохраняются сразу. Правила бот соблюдает всегда; их можно задавать и прямо в чате: «Правило: …».</p>
+    <div id="chatset"></div>
+  </section>
+
+  <section id="s-roles">
+    <h2>Роли и отношение к людям</h2>
+    <p class="dim">Для каждого человека отдельно: роль (кто бот для него) и отношение (насколько бот с ним добр или резок). Личное отношение важнее общего из настроек: можно быть резкой со всеми и доброй с кем-то одним.</p>
+    <div class="row"><input id="role-q" type="search" placeholder="Найти человека: имя, @тег или ID" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Поиск человека по имени, тегу или ID" style="flex:2;min-width:160px;margin:0"><select id="role-chat" aria-label="Из какого чата показывать людей" style="flex:1;min-width:140px;margin:0"></select></div>
+    <p id="role-q-info" class="dim" hidden style="margin:4px 0 0"></p>
+    <div id="roles"></div>
+    <select id="role-who"></select>
+    <select id="role-preset"></select>
+    <textarea id="role-text" maxlength="1500" placeholder="Своя роль: кто он для этого человека и как с ним говорит" hidden></textarea>
+    <select id="role-att" aria-label="Отношение к этому человеку"></select>
+    <label class="sw"><span>Помнить его последних сообщений:</span><input id="role-mem" type="text" inputmode="numeric" value="0" style="width:90px;margin:0"></label>
+    <div class="row"><button id="b-role">Сохранить</button><button id="b-role-cancel" class="ghost" hidden>Отмена</button></div>
+  </section>
+
+  <section id="s-dip">
+    <h2>Дипломатия — кто что заслужил</h2>
+    <p id="dip-off" class="dim">Выключена. Включается во вкладке «Поведение» → «Отношение к людям» → «Дипломатия»: люди сами зарабатывают отношение бота.</p>
+    <div id="dip-box" hidden>
+            <p class="dim" id="dip-scale-note">Скрытые счёты от −100 до 100: от 25 — друг, от 60 — близкий друг, от −25 — недруг, от −60 — враг. Участники их не видят. Включается в настройках поведения, в группе «Отношение к людям».</p>
+      <div class="row"><select id="dip-chat" aria-label="Какой чат показать" style="flex:1;min-width:0;margin:0"></select><button id="b-dip-refresh" class="ghost" style="margin:0">Обновить</button></div>
+      <p class="dim" style="margin:4px 0 0">Счёт у человека один на все чаты; «в этом чате» — сколько он набрал или потерял именно здесь. Нажмите на строку — откроется история. <span id="dip-time"></span></p>
+      <div class="dip-wrap"><table class="dip-t"><thead><tr><th>Человек</th><th>Счёт</th><th>Здесь</th><th></th></tr></thead><tbody id="dip-rows"></tbody></table></div>
+      <p id="dip-empty" class="dim" hidden></p>
+      <div class="row" style="margin-top:8px"><select id="dip-who" aria-label="Кому задать счёт" style="flex:2;min-width:150px;margin:0"></select><input id="dip-val" type="text" inputmode="numeric" placeholder="Счёт" aria-label="Счёт от −100 до 100" style="width:80px;margin:0"><button id="b-dip-set" class="ghost" style="margin:0">Задать</button></div>
+      <p class="dim" style="margin:4px 0 0">Для проверок: задать счёт любому человеку вручную (✎ в строке — тем, кто уже в таблице).</p>
+      <button id="b-dip-reset" class="ghost" hidden>Сбросить все счёты</button>
+      <details id="dip-feed-box" hidden style="margin-top:12px"><summary>Журнал: что меняло отношения</summary>
+        <div id="dip-feed"></div></details>
+    </div>
+  </section>
+
+  <section id="s-say">
+    <h2>Написать человеку</h2>
+    <p class="dim">Бот напишет выбранному человеку то, что вы скажете: своими словами и в своей манере — ответом на его последнее сообщение, — или дословно. Нужен работающий бот.</p>
+    <div class="row"><select id="say-chat" aria-label="В каком чате написать" style="flex:1;min-width:140px;margin:0"></select><input id="say-q" type="search" placeholder="Кому: имя, @ник или ID" autocomplete="off" spellcheck="false" aria-label="Найти человека" style="flex:1;min-width:140px;margin:0"></div>
+    <select id="say-who" aria-label="Кому написать"></select>
+    <textarea id="say-text" maxlength="1500" placeholder="Что передать. Например: поздоровайся и спроси, как у него дела"></textarea>
+    <div class="row"><select id="say-mode" aria-label="Как написать" style="flex:1;min-width:150px;margin:0"><option value="">Своими словами (посыл)</option><option value="1">Дословно, как написано</option></select><select id="say-from" aria-label="От чьего имени" style="flex:1;min-width:150px;margin:0"><option value="">Как будто сама решила</option><option value="1">Можно сказать, что от вас</option></select></div>
+    <button id="b-say">Написать</button>
+    <p id="say-out" class="dim" hidden></p>
+    <p class="dim" style="margin:4px 0 0">⚠ Первые сообщения незнакомым в личку — главная причина жалоб «спам»: после них Telegram ограничивает аккаунт (писать можно будет только контактам). Поэтому таких — не больше 3 в сутки. В личку можно написать любому по @нику — даже тому, с кем бот ещё не переписывался: выберите «Личка» и введите ник в поиске. <button id="b-say-refresh" class="ghost" style="margin:0 0 0 6px;padding:4px 10px">Обновить список</button></p>
+  </section>
+
+  <section id="s-browser">
+    <h2>Браузер</h2>
+    <p class="dim">Одна вкладка браузера, которая работает на сервере: открывайте сайты и управляйте ею отсюда. Нажатие на картинку — это клик по странице. Вкладка сама закроется через 10 минут без действий.</p>
+    <div id="br-off">
+      <button id="br-start">Запустить вкладку</button>
+    </div>
+    <div id="br-on" hidden>
+      <div class="row br-bar addr">
+        <button id="br-back" class="ghost icon" aria-label="Назад" title="Назад">←</button>
+        <button id="br-reload" class="ghost icon" aria-label="Обновить" title="Обновить">⟳</button>
+        <input id="br-url" type="text" placeholder="Адрес или поисковый запрос" autocapitalize="off" spellcheck="false" autocomplete="off" inputmode="url" style="flex:1;min-width:120px;margin:0">
+        <button id="br-go" class="icon" aria-label="Перейти" title="Перейти">→</button>
+      </div>
+      <p id="br-title" class="dim" style="margin:6px 0"></p>
+      <div class="br-view"><img id="br-img" alt="Вкладка браузера" draggable="false"></div>
+      <div class="row br-bar">
+        <button id="br-up" class="ghost">▲ Вверх</button>
+        <button id="br-down" class="ghost">▼ Вниз</button>
+        <button id="br-stop" class="bad" style="margin-left:auto">Закрыть вкладку</button>
+      </div>
+      <div class="row br-bar">
+        <input id="br-text" type="text" placeholder="Текст для ввода в выбранное поле" autocomplete="off" style="flex:1;min-width:140px;margin:0">
+        <button id="br-type" class="ghost">Ввести</button>
+        <button id="br-enter" class="ghost" title="Нажать Enter на странице">Enter</button>
+        <button id="br-bs" class="ghost" title="Стереть символ">⌫</button>
+      </div>
+      <p class="dim">Чтобы ввести текст на странице: сначала нажмите на нужное поле на картинке, потом напишите текст здесь и нажмите «Ввести».</p>
+    </div>
+  </section>
+
+  <section id="s-usage">
+    <h2>Расход ключей Gemini</h2>
+    <p id="usage-head" class="dim">Нажмите «Обновить».</p>
+    <div id="usage-keys"></div>
+    <div id="usage-models"></div>
+    <button id="b-usage" class="ghost">Обновить</button>
+    <p class="dim">Лимит считается на каждый ключ отдельно и обнуляется раз в сутки. Сильные модели дают около 20 запросов в день на ключ, облегчённые — около 500.</p>
+  </section>
+
+  <section id="s-log">
+    <h2>Журнал бота</h2>
+    <div class="row">
+      <button id="b-log" class="ghost">Обновить</button>
+      <label class="sw" style="margin:0"><input id="log-auto" type="checkbox"><span>обновлять сам</span></label>
+      <label class="sw" style="margin:0"><input id="log-warn" type="checkbox"><span>только ошибки</span></label>
+    </div>
+    <pre id="log" class="log">Нажмите «Обновить».</pre>
+  </section>
+</main>
+<div id="modal" class="modal" hidden>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <h2 id="modal-title">Профиль аккаунта</h2>
+    <p class="dim">Так бота видят в чатах. Если бот работает, на время сохранения он на несколько секунд отключится.</p>
+    <label class="fld">Имя<input id="pf-first" type="text" maxlength="64"></label>
+    <label class="fld">Фамилия <span class="dim">— необязательно</span><input id="pf-last" type="text" maxlength="64"></label>
+    <label class="fld">@имя <span class="dim">— необязательно</span><input id="pf-user" type="text" maxlength="33" autocapitalize="off" spellcheck="false"></label>
+    <label class="fld">О себе <span class="dim">— до 70 символов</span><textarea id="pf-about" maxlength="70" style="min-height:64px"></textarea></label>
+    <div class="row end"><button id="b-prof-cancel" class="ghost">Отмена</button><button id="b-prof">Сохранить</button></div>
+  </div>
+</div>
+<div id="msg"></div>
+<script>
+const $ = id => document.getElementById(id);
+let chosen = new Set(), first = true;
+function say(text, err) { const m = $('msg'); m.textContent = text; m.className = err ? 'err' : ''; m.style.display = 'block'; clearTimeout(say.t); say.t = setTimeout(() => m.style.display = 'none', err ? 6000 : 2500); }
+// ---------- вкладки ----------
+// Разделы страницы разложены по вкладкам; при поиске показываются все сразу. Выбранная вкладка запоминается.
+const TABS = [
+  ['acc', 'Аккаунт', ['s-power', 's-acc', 's-keys']],
+  ['chats', 'Чаты', ['s-chats', 's-mchats', 's-chatset']],
+  ['char', 'Характер', ['s-persona', 's-tpl', 's-voice11']],
+  ['set', 'Поведение', ['s-set']],
+  ['people', 'Люди', ['s-roles', 's-say']],
+  ['dip', 'Дипломатия', ['s-dip']],
+  ['assist', 'Помощник', ['s-assist', 's-browser']],
+  ['stats', 'Расход и журнал', ['s-usage', 's-log']],
+];
+const TAB_KEY = 'tab:' + location.pathname;
+let tabNow = (location.hash.match(/tab=(\w+)/) || [])[1] || localStorage.getItem(TAB_KEY) || '';
+function tabOf(secId) { const t = TABS.find(t => t[2].includes(secId)); return t ? t[0] : ''; }
+function showTab(id, scroll) {
+  const avail = TABS.filter(t => t[2].some(s => $(s) && !$(s).hidden));
+  if (!avail.some(t => t[0] === id)) id = avail.length ? avail[0][0] : '';
+  tabNow = id; localStorage.setItem(TAB_KEY, id);
+  const searching = !!$('find').value.trim();
+  document.querySelectorAll('main > section').forEach(s => s.classList.toggle('off-tab', !searching && tabOf(s.id) !== id && !!tabOf(s.id)));
+  document.querySelectorAll('#tabs button').forEach(b => { b.setAttribute('aria-selected', b.dataset.tab === id && !searching ? 'true' : 'false'); b.hidden = !avail.some(t => t[0] === b.dataset.tab); });
+  const on = document.querySelector('#tabs button[aria-selected="true"]');
+  if (on) $('tabs').scrollTo({ left: on.offsetLeft - $('tabs').clientWidth / 2 + on.clientWidth / 2, behavior: scroll ? 'smooth' : 'auto' });
+  if (scroll) window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+function drawTabs() {
+  const nav = $('tabs');
+  nav.replaceChildren(...TABS.map(([id, title]) => { const b = el('button', '', title); b.type = 'button'; b.dataset.tab = id; b.setAttribute('role', 'tab'); b.onclick = () => { if ($('find').value) { $('find').value = ''; applyFind(false); } showTab(id, true); }; return b; }));
+  const st = el('span', 'st'); st.id = 'tab-st'; nav.append(st);
+  showTab(tabNow);
+}
+
+// Страница настроек основного бота (/userbot/settings/): только разделы поведения, остальное скрыто и не запрашивается.
+const ONLY = location.pathname.startsWith('/userbot/settings');
+const ONLY_API = ['state', 'settings', 'rule', 'role', 'persona', 'templates', 'template', 'diplomacy', 'say', 'eleven', 'main_chats', 'listen'];
+if (ONLY) {
+  document.title = 'Настройки юзербота';
+  $('page-title').textContent = 'Настройки юзербота';
+  $('page-sub').textContent = 'Характер, шаблоны, поведение, режимы чатов и роли основного бота. Изменения сохраняются сразу; бот перезапускается сам через несколько секунд.';
+  ['s-power', 's-acc', 's-keys', 's-chats', 's-assist', 's-browser', 's-usage', 's-log'].forEach(id => { const e = $(id); if (e) e.hidden = true; });
+  document.querySelectorAll('#s-persona .n').forEach(e => e.remove());
+}
+async function api(path, body) {
+  if (ONLY && !ONLY_API.includes(path.split('?')[0])) return { ok: false, skipped: true };
+  const r = await fetch('api/' + path, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  let d = {}; try { d = await r.json(); } catch (e) { d = { ok: false, error: 'Сервер не ответил' }; }
+  return d;
+}
+async function act(btn, path, body, okText) {
+  btn.disabled = true;
+  const d = await api(path, body);
+  btn.disabled = false;
+  if (!d.ok) say(d.error || 'Не получилось', true); else if (okText) say(okText);
+  await load();
+  return d;
+}
+async function load() {
+  const s = await api('state');
+  if (!s.ok) { say('Не удалось загрузить состояние', true); return; }
+  const acc = s.account && s.account.ok;
+  $('run').textContent = s.running ? 'работает' : 'остановлен';
+  if ($('tab-st')) { $('tab-st').textContent = s.running ? '● работает' : '● остановлен'; $('tab-st').className = 'st ' + (s.running ? 'on' : 'off'); }
+  $('run').className = 'pill ' + (s.running ? 'on' : 'off');
+  $('b-start').hidden = s.running; $('b-stop').hidden = !s.running;
+  $('b-start').disabled = !s.ready;
+  const need = [];
+  if (!acc) need.push('войти в аккаунт');
+  if (!s.keys.length) need.push('добавить ключ Gemini');
+  if (!s.chosen.length && !s.dm_users.length) need.push('выбрать чаты');
+  $('need').textContent = need.length ? 'Осталось: ' + need.join(', ') + '.' : '';
+  $('who').textContent = acc ? 'Аккаунт: ' + s.account.name + (s.account.username ? ' (@' + s.account.username + ')' : '') + ' · чатов: ' + s.chosen.length : '';
+  $('net').textContent = s.proxy ? 'Сеть: Telegram и Gemini идут через Cloudflare, а не напрямую с сервера.' : '';
+  $('acc-in').hidden = !acc; $('acc-out').hidden = acc;
+  $('s-acc').className = acc ? 'done' : '';
+  // Профиль приходит вместе с состоянием; отдельно спрашиваем, только если в состоянии его ещё нет.
+  if (acc && 'about' in s.account) showProfile(s.account);
+  else if (acc && !prof && !load.profBusy) { load.profBusy = true; readProfile(false).finally(() => { load.profBusy = false; }); }
+  if (!acc) prof = null;
+  if (acc) $('acc-name').textContent = s.account.name + (s.account.username ? ' (@' + s.account.username + ')' : '');
+  else { if (first && s.phone) $('phone').value = s.phone; $('code-box').hidden = !s.code_sent; }
+  $('s-keys').className = s.keys.length ? 'done' : '';
+  $('keys').replaceChildren(...s.keys.map(k => { const d = document.createElement('div'); d.className = 'key'; const t = document.createElement('span'); t.textContent = k.mask; const b = document.createElement('button'); b.className = 'ghost'; b.textContent = 'Убрать'; b.onclick = () => act(b, 'key_del', { name: k.name }, 'Ключ убран'); d.append(t, b); return d; }));
+  if (first) chosen = new Set(s.chosen);
+  $('s-chats').className = s.chosen.length ? 'done' : '';
+  const box = $('chats');
+  if (!s.chats.length) box.textContent = acc ? 'Этот аккаунт пока не состоит ни в одной группе и ни в одном канале. Вставьте ссылку ниже — бот вступит сам. Или вступите этим аккаунтом в Telegram и нажмите «Обновить список».' : 'Список появится после входа в аккаунт.';
+  else box.replaceChildren(...s.chats.map(c => { const l = document.createElement('label'); l.className = 'chat'; const i = document.createElement('input'); i.type = 'checkbox'; i.checked = chosen.has(String(c.id)); i.onchange = () => { i.checked ? chosen.add(String(c.id)) : chosen.delete(String(c.id)); saveChats(); }; const t = document.createElement('span'); t.textContent = c.title + (c.kind === 'channel' ? (c.can_write ? ' — канал' : ' — канал, бот только читает') : (c.can_write ? '' : ' — писать сейчас нельзя')); const m = document.createElement('small'); m.textContent = [c.members ? c.members + ' уч.' : '', c.have ? 'собрано ' + c.have : ''].filter(Boolean).join(' · '); l.append(i, t, m); return l; }));
+  $('collect').textContent = s.collecting ? 'Собираю историю выбранных чатов (последние ' + s.tail + ' сообщений в каждом)… Счётчик справа от названия растёт.' : (s.chosen.length ? 'При добавлении чата бот сразу собирает последние ' + s.tail + ' сообщений.' : '');
+  $('dms').replaceChildren(...(s.dm_users.length ? [el('h3', '', 'Личные чаты'), ...s.dm_users.map(u => { const row = el('div', 'rule'); const b = el('button', 'ghost', 'Убрать'); b.onclick = () => act(b, 'dm_del', { id: u.id }, 'Убран'); row.append(el('span', '', u.title + (u.username ? ' (@' + u.username + ')' : '')), b); return row; })] : []));
+  if (first) { $('persona').value = s.persona; $('dm').checked = s.dm; }
+  if (first) {
+    helped = new Set(s.assist.users); helpOwner = s.assist.owner;
+    $('assist-on').checked = s.assist.on;
+    $('tools').replaceChildren(...s.assist.groups.map(g => { const l = document.createElement('label'); l.className = 'sw'; const i = document.createElement('input'); i.type = 'checkbox'; i.checked = g.on; i.dataset.g = g.id; i.onchange = () => saveAssist(); const t = document.createElement('span'); t.textContent = g.title; l.append(i, t); return l; }));
+  }
+  $('s-assist').className = s.assist.on ? 'done' : '';
+  first = false;
+}
+// ---------- вкладка браузера ----------
+const br = { on: false, w: 412, h: 760, timer: null, busy: false, loading: false };
+function brShow(on) { br.on = on; $('br-on').hidden = !on; $('br-off').hidden = on; clearInterval(br.timer); br.timer = null; if (on) { brShot(); br.timer = setInterval(brShot, 800); } }
+function brInfo(d) { if (d.url !== undefined) { if (document.activeElement !== $('br-url')) $('br-url').value = d.url === 'about:blank' ? '' : d.url; $('br-title').textContent = d.title || ''; } if (d.w) { br.w = d.w; br.h = d.h; } }
+function brShot() {
+  if (!br.on || br.loading || document.hidden) return;
+  const r = $('s-browser').getBoundingClientRect(); if (r.bottom < 0 || r.top > innerHeight) return;   // раздел не на экране — не грузим
+  br.loading = true;
+  const img = new Image();
+  img.onload = () => { $('br-img').src = img.src; br.loading = false; };
+  img.onerror = () => { br.loading = false; brCheck(); };
+  img.src = 'api/browser/shot?t=' + Date.now();
+}
+async function brCheck() { const d = await api('browser/state'); if (!d.running) { if (br.on) say('Вкладка закрыта'); brShow(false); } else brInfo(d); }
+async function brAct(body) {
+  if (br.busy) return; br.busy = true; $('br-img').parentElement.classList.add('wait');
+  const d = await api('browser/act', body);
+  br.busy = false; $('br-img').parentElement.classList.remove('wait');
+  if (d.running === false) { say('Вкладка закрыта', true); brShow(false); return; }
+  if (!d.ok) say(d.error || 'Не получилось', true); else brInfo(d);
+  br.loading = false; brShot();
+}
+$('br-start').onclick = async e => { e.target.disabled = true; say('Запускаю вкладку…'); const d = await api('browser/start', {}); e.target.disabled = false; if (!d.ok) { say(d.error || 'Не запустилась', true); return; } brInfo(d); brShow(true); say('Вкладка открыта'); };
+$('br-stop').onclick = async () => { await api('browser/stop', {}); brShow(false); say('Вкладка закрыта'); };
+$('br-go').onclick = () => brAct({ act: 'goto', url: $('br-url').value });
+$('br-url').onkeydown = e => { if (e.key === 'Enter') { $('br-url').blur(); brAct({ act: 'goto', url: $('br-url').value }); } };
+$('br-back').onclick = () => brAct({ act: 'back' });
+$('br-reload').onclick = () => brAct({ act: 'reload' });
+$('br-up').onclick = () => brAct({ act: 'scroll', dy: -500 });
+$('br-down').onclick = () => brAct({ act: 'scroll', dy: 500 });
+$('br-type').onclick = () => { const t = $('br-text').value; if (!t) return; $('br-text').value = ''; brAct({ act: 'type', text: t }); };
+$('br-text').onkeydown = e => { if (e.key === 'Enter') $('br-type').click(); };
+$('br-enter').onclick = () => brAct({ act: 'key', key: 'Enter' });
+$('br-bs').onclick = () => brAct({ act: 'key', key: 'Backspace' });
+$('br-img').onclick = e => { const r = e.target.getBoundingClientRect(); brAct({ act: 'click', x: Math.round((e.clientX - r.left) / r.width * br.w), y: Math.round((e.clientY - r.top) / r.height * br.h) }); };
+api('browser/state').then(d => { if (d.running) { brInfo(d); brShow(true); } });
+setInterval(() => { if (br.on && !document.hidden) brCheck(); }, 15000);
+
+// ---------- поиск по настройкам (форма всегда вверху) ----------
+function applyFind(jump) {
+  const q = $('find').value.trim().toLowerCase().replace(/ё/g, 'е');
+  const norm = t => t.toLowerCase().replace(/ё/g, 'е');
+  $('find-x').hidden = !q;
+  const res = $('find-res');
+  let hits = 0, firstRow = null;
+  document.querySelectorAll('#set details').forEach((d, i) => {
+    let any = false;
+    const groupHit = q && norm(d.querySelector('summary').textContent).includes(q);
+    d.querySelectorAll('.opt').forEach(row => {
+      const ok = !q || groupHit || norm(row.textContent).includes(q);
+      row.hidden = !ok; row.classList.toggle('hit', !!q && ok && !groupHit);
+      if (ok) { any = true; if (q) { hits++; firstRow = firstRow || row; } }
+    });
+    d.hidden = !!q && !any;
+    if (q) { if (!('was' in d.dataset)) d.dataset.was = d.open ? '1' : '0'; d.open = any; }
+    else if ('was' in d.dataset) { d.open = d.dataset.was === '1'; delete d.dataset.was; }
+  });
+  showTab(tabNow);
+  if (!q) { res.hidden = true; res.replaceChildren(); return; }
+  // разделы страницы, в названии или тексте которых есть искомое
+  const secs = [...document.querySelectorAll('main > section')].filter(s => s.id !== 's-set' && norm(s.querySelector('h2').textContent + ' ' + [...s.querySelectorAll('p.dim, label, summary, h3')].map(e => e.textContent).join(' ')).includes(q));
+  const parts = [];
+  if (hits) { const b = el('button', 'ghost', 'Настройки: ' + hits); b.onclick = () => (tabNow = 'set', localStorage.setItem(TAB_KEY, 'set')) && (firstRow || $('s-set')).scrollIntoView({ behavior: 'smooth', block: 'start' }); parts.push(b); }
+  secs.forEach(s => { const b = el('button', 'ghost', s.querySelector('h2').textContent.replace(/^\d+/, '').replace(/—.*$/, '').trim()); b.onclick = () => { tabNow = tabOf(s.id) || tabNow; localStorage.setItem(TAB_KEY, tabNow); s.querySelectorAll('details').forEach(d => { if (norm(d.textContent).includes(q)) d.open = true; }); s.scrollIntoView({ behavior: 'smooth', block: 'start' }); }; parts.push(b); });
+  res.replaceChildren(...(parts.length ? [el('span', '', 'Найдено:'), ...parts] : [el('span', '', 'Ничего не найдено. Попробуйте другое слово — например «пауза», «голос», «опечатк».')]));
+  res.hidden = false;
+  if (jump && (firstRow || secs[0])) (firstRow || secs[0]).scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+$('find').oninput = () => applyFind(false);
+$('find').onkeydown = e => { if (e.key === 'Enter') { applyFind(true); $('find').blur(); } if (e.key === 'Escape') { $('find').value = ''; applyFind(false); } };
+$('find-x').onclick = () => { $('find').value = ''; applyFind(false); $('find').focus(); };
+let helped = new Set(), helpOwner = '', helpPeople = [];
+function drawHelped() {
+  const q = $('help-q').value.trim().toLowerCase().replace(/^@/, '');
+  const known = new Map(helpPeople.map(p => [p.id, p]));
+  const label = id => id === helpOwner ? 'Я сам (основной аккаунт' + (known.has(id) ? ', ' + known.get(id).name : '') + ')' : (known.has(id) ? known.get(id).name : 'ID ' + id);
+  const hit = id => !q || id.includes(q) || label(id).toLowerCase().includes(q);
+  // сначала вы и уже отмеченные, потом остальные по числу сообщений; без поиска показываем первые 40
+  const picked = [...new Set([helpOwner, ...helped])].filter(Boolean);
+  const rest = helpPeople.map(p => p.id).filter(id => !picked.includes(id));
+  const ids = [...picked.filter(hit), ...rest.filter(hit).slice(0, q ? 60 : 40)];
+  $('helped').replaceChildren(...(ids.length ? ids.map(id => { const l = el('label', 'chat'); const i = el('input'); i.type = 'checkbox'; i.checked = helped.has(id); i.onchange = () => { i.checked ? helped.add(id) : helped.delete(id); saveAssist(); }; const p = known.get(id); l.append(i, el('span', '', label(id)), el('small', '', p && p.n ? p.n + ' сообщ.' : 'ID ' + id)); return l; }) : [el('p', 'dim', 'Среди тех, кого бот видел, никого не нашлось.')]));
+  const more = [];
+  const raw = $('help-q').value.trim().replace(/^@/, '');
+  if (raw && !ids.some(id => id === raw || (known.get(id) && known.get(id).name.toLowerCase().includes('(@' + raw.toLowerCase() + ')')))) {
+    if (/^\d{4,15}$/.test(raw) || /^[A-Za-z][A-Za-z0-9_]{3,31}$/.test(raw)) {
+      const b = el('button', 'ghost', 'Найти «' + raw + '» в Telegram');
+      b.onclick = async () => { b.disabled = true; say('Ищу…'); const d = await api('user_find', { q: raw }); b.disabled = false; if (!d.ok) { say(d.error || 'Не найден', true); return; } if (!helpPeople.some(p => p.id === d.id)) helpPeople.push({ id: d.id, name: d.name, n: 0 }); helped.add(d.id); $('help-q').value = ''; drawHelped(); saveAssist(); };
+      more.push(b);
+    }
+  }
+  $('help-more').replaceChildren(...more);
+}
+$('help-q').oninput = drawHelped;
+let prof = null;
+function showProfile(p) {
+  prof = p;
+  const put = (id, v, none) => { const e = $(id); e.textContent = v || none; e.className = v ? '' : 'empty'; };
+  put('pv-first', p.first_name, 'не задано'); put('pv-last', p.last_name, 'нет'); put('pv-user', p.username ? '@' + p.username : '', 'нет'); put('pv-about', p.about, 'пусто');
+}
+async function readProfile(force, btn) {
+  if (btn) btn.disabled = true;
+  const d = await api('profile' + (force ? '?refresh=1' : ''));
+  if (btn) btn.disabled = false;
+  if (d.profile) { showProfile(d.profile); if (force) say('Профиль обновлён'); } else if (force) say(d.error || 'Не удалось прочитать профиль', true);
+}
+function closeModal() { $('modal').hidden = true; }
+$('b-prof-load').onclick = e => readProfile(true, e.target);
+$('b-prof-edit').onclick = () => {
+  const p = prof || {};
+  $('pf-first').value = p.first_name || ''; $('pf-last').value = p.last_name || ''; $('pf-user').value = p.username ? '@' + p.username : ''; $('pf-about').value = p.about || '';
+  $('modal').hidden = false; $('pf-first').focus();
+};
+$('b-prof-cancel').onclick = closeModal;
+$('modal').onclick = e => { if (e.target === $('modal')) closeModal(); };
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
+$('b-prof').onclick = async e => {
+  const p = prof || {}, body = {};
+  // отправляем только то, что изменилось: Telegram ограничивает частые смены имени и @имени
+  if ($('pf-first').value.trim() !== (p.first_name || '')) body.first_name = $('pf-first').value;
+  if ($('pf-last').value.trim() !== (p.last_name || '')) body.last_name = $('pf-last').value;
+  if ($('pf-user').value.trim().replace(/^@/, '') !== (p.username || '')) body.username = $('pf-user').value;
+  if ($('pf-about').value.trim() !== (p.about || '')) body.about = $('pf-about').value;
+  if (!Object.keys(body).length) { closeModal(); return; }
+  e.target.disabled = true; $('b-prof-cancel').disabled = true; say('Сохраняю…');
+  const d = await api('profile', body);
+  e.target.disabled = false; $('b-prof-cancel').disabled = false;
+  if (d.profile) showProfile(d.profile);
+  if (d.ok) { closeModal(); say('Профиль сохранён'); } else say(d.error || 'Не получилось', true);
+  load();
+};
+$('pf-photo').onchange = async e => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (!f) return;
+  if (f.size > 8 * 1024 * 1024) { say('Картинка должна быть до 8 МБ', true); return; }
+  say('Загружаю аватар…');
+  let d = {}; try { const r = await fetch('api/photo', { method: 'POST', headers: { 'Content-Type': f.type || 'application/octet-stream' }, body: f }); d = await r.json(); } catch (x) { d = { ok: false, error: 'Сервер не ответил' }; }
+  if (d.ok) say('Аватар обновлён'); else say(d.error || 'Не получилось', true);
+};
+let qrTimer = null;
+async function qrPoll() {
+  const d = await api('qr_state');
+  if (!d.ok) return;
+  const hint = $('qr-hint');
+  if (d.status === 'scan') {
+    hint.textContent = 'Если страница открыта на том же телефоне, где Telegram, — нажмите кнопку под кодом и подтвердите вход. С другого устройства: Telegram → Настройки → Устройства → Подключить устройство — и наведите камеру на код. Код обновляется сам.';
+    if ($('qr-img').dataset.url !== d.url) { $('qr-img').innerHTML = d.svg; $('qr-img').dataset.url = d.url; }
+    $('qr-link').href = d.url; $('qr-link').hidden = false; $('qr-pass').hidden = true;
+  } else if (d.status === 'password') {
+    hint.textContent = d.error || 'Код принят. На аккаунте включена двухэтапная проверка — введите облачный пароль.';
+    $('qr-img').innerHTML = ''; $('qr-link').hidden = true; $('qr-pass').hidden = false;
+  } else if (d.status === 'ok') {
+    clearInterval(qrTimer); qrTimer = null; $('qr-box').hidden = true; say('Готово, вы вошли'); first = true; await load(); loadSettings();
+  } else if (d.status === 'wait') {
+    hint.textContent = 'Готовлю код…';
+  } else {
+    clearInterval(qrTimer); qrTimer = null; $('qr-img').innerHTML = ''; $('qr-link').hidden = true; $('qr-pass').hidden = true;
+    hint.textContent = d.status === 'timeout' ? 'Время вышло. Нажмите «Войти по QR-коду» ещё раз.' : (d.error ? 'Не получилось: ' + d.error : 'Нажмите «Войти по QR-коду», чтобы получить код.');
+  }
+}
+$('b-qr').onclick = async e => {
+  const d = await act(e.target, 'qr_start', {});
+  if (!d.ok) return;
+  $('qr-box').hidden = false; $('qr-img').innerHTML = ''; $('qr-img').dataset.url = ''; $('qr-hint').textContent = 'Готовлю код…';
+  clearInterval(qrTimer); qrTimer = setInterval(qrPoll, 2000); qrPoll();
+};
+$('b-qr-pw').onclick = async e => { const d = await act(e.target, 'qr_password', { password: $('qr-pw').value }, 'Проверяю пароль…'); if (d.ok) $('qr-pw').value = ''; };
+$('b-phone').onclick = async e => { const d = await act(e.target, 'phone', { phone: $('phone').value }); if (d.ok) { $('code-where').textContent = d.where + '. Не пришёл за пару минут — войдите по QR-коду.'; say('Код отправлен'); } };
+$('b-code').onclick = async e => { const d = await act(e.target, 'code', { code: $('code').value, password: $('pass').value }); if (d.ok) { $('code').value = ''; $('pass').value = ''; say('Готово, вы вошли'); first = true; load(); } };
+$('b-key').onclick = async e => { const d = await act(e.target, 'key', { key: $('key').value }, 'Ключ добавлен'); if (d.ok) $('key').value = ''; };
+// Автосохранение: у разделов нет кнопки «Сохранить». Частые правки склеиваются в один запрос.
+const timers = {};
+function later(name, fn, ms) { clearTimeout(timers[name]); timers[name] = setTimeout(fn, ms || 700); }
+async function push(path, body, okText) { const d = await api(path, body); if (d.ok) say(okText || 'Сохранено'); else say(d.error || 'Не сохранилось', true); return d; }
+const saveChats = () => later('chats', async () => { const d = await push('chats', { ids: [...chosen] }, 'Чаты сохранены'); if (d.ok) { await load(); loadSettings(); } }, 900);
+$('b-join').onclick = async e => { const d = await act(e.target, 'chat_join', { link: $('join-link').value }); if (d.ok) { $('join-link').value = ''; say(d.title + ': ' + d.note); first = true; await load(); loadSettings(); } };
+$('b-refresh').onclick = e => act(e.target, 'chats_refresh', {}, 'Список обновлён');
+const savePersona = () => later('persona', () => push('persona', { text: $('persona').value, dm: $('dm').checked }), 300);
+$('persona').onchange = savePersona; $('dm').onchange = savePersona;
+$('b-start').onclick = e => act(e.target, 'power', { on: true }, 'Запускаю…').then(() => setTimeout(load, 4000));
+$('b-stop').onclick = e => act(e.target, 'power', { on: false }, 'Останавливаю…').then(() => setTimeout(load, 3000));
+$('b-logout').onclick = e => { if (confirm('Выйти из аккаунта? Бот остановится, сессия будет удалена с сервера.')) { first = true; chosen = new Set(); act(e.target, 'logout', {}, 'Вы вышли'); } };
+const saveAssist = () => later('assist', async () => { const d = await push('assist', { on: $('assist-on').checked, users: [...helped], groups: [...document.querySelectorAll('#tools input:checked')].map(i => i.dataset.g) }); if (d.ok) $('s-assist').className = $('assist-on').checked ? 'done' : ''; }, 800);
+$('assist-on').onchange = saveAssist;
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+const UNIT = { pct: '%', min: 'мин', hour: 'ч' };
+async function loadSettings() {
+  const s = await api('settings');
+  if (!s.ok) return;
+  $('set').replaceChildren(...s.groups.map((g, gi) => {
+    const d = el('details'); d.open = gi === 0; d.append(el('summary', '', g.title));
+    g.items.forEach(it => {
+      const row = el('div', 'opt'); const title = el('span', '', it.title + (UNIT[it.kind] ? ', ' + UNIT[it.kind] : '')); let inp;
+      if (it.kind === 'bool') { inp = el('input'); inp.type = 'checkbox'; inp.className = 'tgl'; inp.setAttribute('role', 'switch'); inp.checked = !!it.value; }
+      else if (it.kind.startsWith('sel:')) { inp = el('select'); it.kind.slice(4).split(',').forEach(v => { const o = el('option', '', v); o.value = v; inp.append(o); }); inp.value = it.value; }
+      else { inp = el('input'); inp.type = 'text'; inp.inputMode = 'decimal'; inp.value = it.value; inp.title = it.lo + '…' + it.hi; }
+      inp.dataset.key = it.key; inp.dataset.kind = it.kind; inp.dataset.saved = it.kind === 'bool' ? (it.value ? '1' : '0') : it.value;
+      inp.onchange = () => saveSetting(inp);
+      if (inp.type === 'text') inp.onkeydown = e => { if (e.key === 'Enter') inp.blur(); };
+      row.append(title, inp); if (it.hint) row.append(el('span', 'dim', it.hint)); d.append(row);
+    });
+    return d;
+  }));
+  const box = $('chatset');
+  if (!s.chats.length) box.replaceChildren(el('p', 'dim', 'Сначала выберите чаты выше.'));
+  else box.replaceChildren(...s.chats.map(c => {
+    const d = el('details'); d.open = s.chats.length === 1; d.append(el('summary', '', c.title));
+    s.chat_flags.forEach(f => { const l = el('label', 'sw'); const i = el('input'); i.type = 'checkbox'; i.className = 'tgl'; i.setAttribute('role', 'switch'); i.checked = c.flags[f.id]; i.dataset.chat = c.key; i.dataset.flag = f.id;
+      // сохраняем сразу: отдельной кнопки у этого раздела нет, и выбор терялся при обновлении страницы
+      i.onchange = async () => { i.disabled = true; const r = await api('settings', { chats: { [c.key]: { [f.id]: i.checked } } }); i.disabled = false; if (r.ok) say('Сохранено' + (document.querySelector('#run.on') ? ' — бот перезапускается' : '')); else { i.checked = !i.checked; say(r.error || 'Не сохранилось', true); } };
+      l.append(i, el('span', '', f.title)); d.append(l); });
+    // Чьи поручения выполняет (кроме вас и админов, если включено выше).
+    d.append(el('h3', '', 'Чьи поручения выполняет'));
+    const names = new Map((s.people || []).map(p => [p.id, p.name]));
+    if (!c.listen.length) d.append(el('p', 'dim', 'Только ваши' + (c.flags.listen_admins ? ' и админов чата.' : '.')));
+    c.listen.forEach(id => { const row = el('div', 'rule'); const b = el('button', 'ghost', 'Убрать'); b.onclick = async () => { await act(b, 'listen', { chat: c.key, id, remove: true }, 'Убрано'); loadSettings(); }; row.append(el('span', '', names.get(id) || 'ID ' + id), b); d.append(row); });
+    const ls = el('select'); ls.setAttribute('aria-label', 'Кого добавить'); const lh = el('option', '', 'Добавить человека из этого чата'); lh.value = ''; ls.append(lh);
+    (s.people || []).filter(p => (p.chats || []).includes(c.key) && !c.listen.includes(p.id)).slice(0, 300).forEach(p => { const o = el('option', '', p.name); o.value = p.id; ls.append(o); });
+    const la = el('button', 'ghost', 'Добавить'); la.onclick = async () => { if (!ls.value) { say('Выберите человека', true); return; } const r = await act(la, 'listen', { chat: c.key, id: ls.value }, 'Добавлено — бот перезапустится'); if (r.ok) loadSettings(); };
+    d.append(ls, la);
+    d.append(el('h3', '', 'Правила'));
+    if (!c.rules.length) d.append(el('p', 'dim', 'Правил пока нет.'));
+    c.rules.forEach((r, i) => { const row = el('div', 'rule'); const b = el('button', 'ghost', 'Убрать'); b.onclick = async () => { await act(b, 'rule', { chat: c.key, delete: i }, 'Правило убрано'); loadSettings(); }; row.append(el('span', '', (i + 1) + '. ' + r), b); d.append(row); });
+    const inp = el('input'); inp.type = 'text'; inp.placeholder = 'Новое правило, например: всегда здоровайся со мной стихами';
+    const add = el('button', 'ghost', 'Добавить правило'); add.onclick = async () => { const r = await act(add, 'rule', { chat: c.key, text: inp.value }, 'Правило добавлено'); if (r.ok) loadSettings(); };
+    d.append(inp, add);
+    return d;
+  }));
+  helpPeople = s.people; drawHelped();
+  roleList = s.roles; attNames = s.attitude_names; rolePeople = s.people;
+  { const rc = $('role-chat'), was = rc.value, opt = (v, t) => { const o = el('option', '', t); o.value = v; return o; };
+    roleActive = new Set((s.chat_list || []).map(c => c.key));
+    rc.replaceChildren(opt('*active', 'Из включённых чатов и лички'), ...(s.chat_list || []).map(c => opt(c.key, c.title)), opt('', 'Из всех чатов, включая старые'));
+    rc.value = [...rc.options].some(o => o.value === was) ? was : '*active'; }
+  $('roles').replaceChildren(...(s.roles.length ? s.roles.map(r => {
+    const row = el('div', 'rule'); row.dataset.q = (r.name + ' ' + r.id).toLowerCase(); row.dataset.id = r.id;
+    const ed = el('button', 'ghost icon', '✎'); ed.title = 'Изменить'; ed.setAttribute('aria-label', 'Изменить настройки для ' + r.name); ed.onclick = () => roleEdit(r);
+    const b = el('button', 'ghost', 'Убрать'); b.onclick = async () => { await act(b, 'role', { id: r.id, delete: true }, 'Убрано'); loadSettings(); };
+    const t = el('span'); t.append(el('b', '', r.name));
+    const bits = [];
+    if (r.attitude >= 0) bits.push('отношение: ' + s.attitude_names[r.attitude].replace(/^\d — /, ''));
+    if (r.text) bits.push('роль: ' + r.text.slice(0, 110) + (r.text.length > 110 ? '…' : ''));
+    if (r.remember) bits.push('помнит ' + r.remember + ' сообщ.');
+    t.append(document.createTextNode(' — ' + bits.join(' · ')));
+    row.append(t, ed, b); return row; }) : [el('p', 'dim', 'Пока никому ничего не задано.')]));
+  const att = $('role-att'), attWas = att.value;
+  att.replaceChildren((() => { const o = el('option', '', 'Отношение — как ко всем (не задавать)'); o.value = '-1'; return o; })(), ...s.attitude_names.map((n, i) => { const o = el('option', '', 'Отношение: ' + n); o.value = String(i); return o; }));
+  att.value = attWas || '-1';
+  const who = $('role-who'); who.replaceChildren(el('option', '', s.people.length ? 'Кому — выберите человека' : 'Пока некого выбрать: бот ещё не видел сообщений'), ...s.people.map(p => { const o = el('option', '', p.name + ' · ' + p.n + ' сообщ.'); o.value = p.id; return o; })); who.firstChild.value = '';
+  const pre = $('role-preset'), preWas = pre.value, whoWas = roleEditing; pre.replaceChildren((() => { const o = el('option', '', 'Без роли, только отношение'); o.value = 'none'; return o; })(), ...s.presets.map(p => { const o = el('option', '', p.title); o.value = p.id; return o; }), (() => { const o = el('option', '', 'Своя роль (написать текстом)'); o.value = ''; return o; })());
+  if (roleEditing) { pre.value = preWas; if (![...who.options].some(o => o.value === whoWas)) { const o = el('option', '', (roleList.find(r => r.id === whoWas) || {}).name || whoWas); o.value = whoWas; who.append(o); } who.value = whoWas; } else pre.value = s.presets.length ? s.presets[0].id : 'none';
+  $('role-text').hidden = pre.value !== '';
+  roleFilter();
+  sayFill(s);
+  applyFind(false);
+}
+$('role-preset').onchange = () => { $('role-text').hidden = $('role-preset').value !== ''; };
+async function saveSetting(inp) {
+  const raw = inp.type === 'checkbox' ? (inp.checked ? 1 : 0) : String(inp.value).replace(',', '.').trim();
+  if (inp.type !== 'checkbox' && !inp.dataset.kind.startsWith('sel:') && (raw === '' || isNaN(Number(raw)))) { say('Здесь нужно число', true); inp.value = inp.dataset.saved; return; }
+  const d = await api('settings', { values: { [inp.dataset.key]: raw } });
+  if (!d.ok) { say(d.error || 'Не сохранилось', true); if (inp.type === 'checkbox') inp.checked = inp.dataset.saved === '1'; else inp.value = inp.dataset.saved; return; }
+  // сервер мог поправить значение (границы, связанные настройки) — показываем то, что реально сохранено
+  const s = await api('settings');
+  if (s.ok) s.groups.forEach(g => g.items.forEach(it => { const e = document.querySelector('#set [data-key="' + it.key + '"]'); if (!e || e === document.activeElement && e !== inp) return; if (e.type === 'checkbox') { e.checked = !!it.value; e.dataset.saved = it.value ? '1' : '0'; } else { e.value = it.value; e.dataset.saved = it.value; } }));
+  say('Сохранено');
+}
+var roleEditing = '', roleList = [], attNames = [];
+// Поиск человека по имени, @тегу или ID: сужает и список уже настроенных, и выпадающий список «Кому».
+// «Написать человеку»: те же люди, что в ролях, но только из выбранного чата.
+var sayChats = [];
+function sayFill(s) {
+  sayChats = s.chat_list || [];
+  const sc = $('say-chat'), was = sc.value;
+  sc.replaceChildren(...sayChats.map(c => { const o = el('option', '', c.title); o.value = c.key; return o; }));
+  if ([...sc.options].some(o => o.value === was)) sc.value = was;
+  sayPeople();
+}
+function sayPeople() {
+  const c = $('say-chat').value, raw = $('say-q').value.trim(), q = raw.replace(/^@/, '').toLowerCase(), who = $('say-who'), was = who.value;
+  // В личку — кому угодно: тем, кто уже писал боту, и любому другому по @нику (даже если переписки ещё не было).
+  const dm = c === 'dm';
+  const list = rolePeople.filter(p => (dm || (p.chats || []).includes(c)) && (!q || (p.name + ' ' + p.id).toLowerCase().includes(q)));
+  const tag = dm && /^@?[A-Za-z][A-Za-z0-9_]{3,31}$/.test(raw) ? '@' + raw.replace(/^@/, '') : '';
+  const head = el('option', '', list.length ? 'Кому — ' + list.length + (dm ? ' чел.' : ' чел. в этом чате') : tag ? 'Среди знакомых нет — можно по нику' : dm ? 'Введите @ник в поиске' : 'В этом чате никого не найдено'); head.value = '';
+  const opts = list.slice(0, 300).map(p => { const o = el('option', '', p.name + ' · ' + p.n + ' сообщ.'); o.value = p.id; return o; });
+  if (tag && !list.some(p => p.name.toLowerCase().includes('(' + tag.toLowerCase() + ')'))) { const o = el('option', '', 'Написать ' + tag + ' (найти в Telegram)'); o.value = tag; opts.unshift(o); }
+  who.replaceChildren(head, ...opts);
+  who.value = opts.some(o => o.value === was) ? was : (q && opts.length === 1 ? opts[0].value : '');
+}
+$('say-chat').onchange = sayPeople; $('say-q').oninput = sayPeople;
+$('b-say-refresh').onclick = async e => { e.target.disabled = true; await loadSettings(); e.target.disabled = false; say('Список обновлён'); };
+$('b-say').onclick = async e => {
+  const b = e.target, out = $('say-out');
+  if (!$('say-who').value) { say('Выберите, кому написать', true); return; }
+  if (!$('say-text').value.trim()) { say('Напишите, что передать', true); return; }
+  b.disabled = true; b.textContent = 'Пишет…'; out.hidden = true;
+  const d = await api('say', { chat: $('say-chat').value, to: $('say-who').value, text: $('say-text').value, literal: !!$('say-mode').value, from_owner: !!$('say-from').value });
+  b.disabled = false; b.textContent = 'Написать';
+  if (!d.ok) { say(d.error || 'Не получилось', true); return; }
+  say('Отправлено'); out.hidden = false; out.textContent = 'Отправлено: «' + d.sent + '»'; $('say-text').value = '';
+};
+var rolePeople = [], roleActive = new Set();
+function roleFilter() {
+  const raw = $('role-q').value.trim(), q = raw.replace(/^@/, '').toLowerCase(), info = $('role-q-info');
+  const hit = text => !q || text.toLowerCase().includes(q);
+  // Фильтр по чату: человек «в чате», если писал там (по базе). Найденных через Telegram (без сообщений) показываем всегда.
+  const c = $('role-chat').value, where = new Map(rolePeople.map(p => [p.id, p.chats || []]));
+  const inChat = id => { const ch = where.get(id); if (!c || !ch || !ch.length) return true; return c === '*active' ? ch.some(k => roleActive.has(k)) : ch.includes(c); };
+  document.querySelectorAll('#roles .rule').forEach(r => { r.hidden = !hit(r.dataset.q || '') || !inChat(r.dataset.id); });
+  const who = $('role-who'), was = who.value;
+  const found = rolePeople.filter(p => hit(p.name + ' ' + p.id) && inChat(p.id));
+  const head = el('option', '', !rolePeople.length ? 'Пока некого выбрать: бот ещё не видел сообщений' : q ? (found.length ? 'Найдено: ' + found.length + ' — выберите' : 'Никого не найдено') : 'Кому — выберите человека'); head.value = '';
+  const shown = found.slice(0, 400);
+  // При поиске прежний выбор не держим (иначе при «никого не найдено» остался бы выбран другой человек) — кроме правки.
+  if (was && (!q || roleEditing) && !shown.some(p => p.id === was)) { const keep = rolePeople.find(p => p.id === was) || roleList.find(r => r.id === was); if (keep) shown.unshift({ id: keep.id, name: keep.name, n: keep.n || 0 }); }
+  who.replaceChildren(head, ...shown.map(p => { const o = el('option', '', p.name + (p.n ? ' · ' + p.n + ' сообщ.' : '')); o.value = p.id; return o; }));
+  who.value = shown.some(p => p.id === was) ? was : '';
+  if (q && found.length === 1 && !roleEditing) who.value = found[0].id;
+  info.replaceChildren(); info.hidden = true;
+  if (!q) return;
+  const saved = [...document.querySelectorAll('#roles .rule')].filter(r => !r.hidden).length;
+  info.hidden = false;
+  info.append(document.createTextNode(found.length === 1 ? 'Выбран: ' + found[0].name + (saved ? ' — у него уже есть настройки, они выше.' : '.') : 'В списке «Кому»: ' + found.length + ', уже настроено: ' + saved + '.'));
+  if (!found.length && !ONLY && /^@?(\d{4,15}|[A-Za-z][A-Za-z0-9_]{3,31})$/.test(raw)) {
+    const b = el('button', 'ghost', 'Найти в Telegram'); b.style.margin = '0 0 0 8px'; b.style.padding = '5px 10px';
+    b.onclick = async () => { b.disabled = true; say('Ищу…'); const d = await api('user_find', { q: raw }); b.disabled = false; if (!d.ok) { say(d.error || 'Не найден', true); return; } if (!rolePeople.some(p => p.id === d.id)) rolePeople.push({ id: d.id, name: d.name, n: 0 }); $('role-q').value = d.id; roleFilter(); say('Найден: ' + d.name); };
+    info.append(b);
+  }
+}
+$('role-q').oninput = roleFilter; $('role-chat').onchange = roleFilter;
+function roleReset() { roleEditing = ''; $('role-text').value = ''; $('role-mem').value = '0'; $('role-att').value = '-1'; $('role-who').value = ''; $('role-who').disabled = false; $('b-role-cancel').hidden = true; $('b-role').textContent = 'Сохранить'; }
+function roleEdit(r) {
+  roleEditing = r.id;
+  const who = $('role-who');
+  if (![...who.options].some(o => o.value === r.id)) { const o = el('option', '', r.name); o.value = r.id; who.append(o); }
+  who.value = r.id; who.disabled = true;
+  $('role-preset').value = r.text ? '' : 'none'; $('role-text').value = r.text || ''; $('role-text').hidden = !r.text;
+  $('role-mem').value = r.remember || 0; $('role-att').value = String(r.attitude >= 0 ? r.attitude : -1);
+  $('b-role-cancel').hidden = false; $('b-role').textContent = 'Сохранить изменения';
+  $('role-who').scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+$('b-role-cancel').onclick = roleReset;
+$('b-role').onclick = async e => { const r = await act(e.target, 'role', { id: $('role-who').value, preset: $('role-preset').value, text: $('role-text').value, remember: $('role-mem').value, attitude: $('role-att').value }, 'Сохранено'); if (r.ok) { roleReset(); loadSettings(); } };
+const dipWhen = t => new Date(t * 1000).toLocaleString('ru-RU', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+function dipLine(ev) {
+  const p = el('p', 'dim'); p.style.margin = '4px 0'; p.style.overflowWrap = 'anywhere';
+  const d = el('b', '', (ev.d > 0 ? '+' : '') + ev.d); d.style.color = ev.d > 0 ? '#6ee7a0' : '#ff8a8a';
+  p.append(document.createTextNode(dipWhen(ev.t) + ' · ' + (ev.chat && ev.showChat !== false ? ev.chat + ' · ' : '') + (ev.name ? ev.name + ' · ' : '')), d, document.createTextNode(' → ' + ev.s + ' · ' + ev.why + (ev.said ? ': «' + ev.said + '»' : '')));
+  return p;
+}
+var dipData = { people: [], feed: [], chats: [] }, dipOpen = new Set();
+// Таблица отношений: счёт у человека общий, а фильтр по чату показывает тех, кто в этом чате бывает,
+// и сколько он набрал или потерял именно там.
+function dipDraw() {
+  const c = $('dip-chat').value, people = dipData.people, feed = dipData.feed;
+  const inChat = p => !c || (c === '*active' ? p.in.some(k => dipActive.has(k)) || !p.in.length : p.in.includes(c));
+  const evIn = e => !c || c === '*active' || e.key === c;
+  const rows = people.filter(inChat);
+  const tb = $('dip-rows'); tb.replaceChildren();
+  rows.forEach(p => {
+    const here = p.log.filter(evIn), sum = here.reduce((a, e) => a + e.d, 0);
+    const tr = el('tr'); tr.style.cursor = 'pointer'; tr.title = 'Показать историю';
+    const sc = el('td'), num = el('b', '', (p.score > 0 ? '+' : '') + p.score); num.style.color = p.score >= 25 ? '#6ee7a0' : p.score <= -25 ? '#ff8a8a' : '';
+    sc.append(num, el('br'), el('span', 'dim', p.rank || 'никто'));
+    const last = here[0] || p.log[0], nm = el('td'); nm.append(document.createTextNode(p.name), el('br'), el('span', 'dim', last ? last.why : ''));
+    const hc = el('td'); if (here.length) hc.append(document.createTextNode((sum > 0 ? '+' : '') + Math.round(sum * 10) / 10), el('br'), el('span', 'dim', here.length + ' соб.')); else hc.append('—');
+    tr.append(nm, sc, hc);
+    const reset = el('button', 'ghost', '✕'); reset.title = 'Сбросить счёт'; reset.setAttribute('aria-label', 'Сбросить счёт: ' + p.name);
+    reset.onclick = async ev => { ev.stopPropagation(); if (!confirm('Сбросить счёт у ' + p.name + '?')) return; const r = await push('diplomacy', { id: p.id }, 'Счёт сброшен'); if (r.ok) loadDip(); };
+    const edit = el('button', 'ghost', '✎'); edit.title = 'Задать счёт вручную'; edit.setAttribute('aria-label', 'Задать счёт: ' + p.name);
+    edit.onclick = async ev => { ev.stopPropagation(); const S = dipData.scale || 100, v = prompt('Новый счёт для ' + p.name + ' (от −' + S + ' до ' + S + '; от ' + Math.round(S / 4) + ' — друг, от −' + Math.round(S / 4) + ' — недруг):', p.score); if (v === null) return; const r = await push('diplomacy', { id: p.id, set: v.replace('−', '-') }, 'Счёт задан'); if (r.ok) loadDip(); };
+    const td = el('td'); td.append(edit, reset); tr.append(td);
+    tr.onclick = () => { dipOpen.has(p.id) ? dipOpen.delete(p.id) : dipOpen.add(p.id); dipDraw(); };
+    tb.append(tr);
+    if (dipOpen.has(p.id)) {
+      const hr = el('tr'), hd = el('td'); hd.colSpan = 4;
+      (here.length ? here : [{ why: 'В этом чате событий не было' }]).forEach(e => hd.append(e.t ? dipLine({ ...e, name: '', showChat: !c || c === '*active' }) : el('p', 'dim', e.why)));
+      hr.append(hd); tb.append(hr);
+    }
+  });
+  $('dip-empty').hidden = rows.length > 0;
+  $('dip-empty').textContent = people.length ? 'В этом чате ни с кем пока ничего не сложилось.' : (dipData.on ? 'Пока никто ничего не заслужил: счёт появляется, когда люди общаются с ботом.' : 'Дипломатия выключена.');
+  const fr = feed.filter(evIn);
+  $('dip-feed-box').hidden = !fr.length;
+  $('dip-feed').replaceChildren(...fr.slice(0, 150).map(e => dipLine({ ...e, showChat: !c || c === '*active' })));
+  $('dip-time').textContent = 'обновлено ' + new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+var dipActive = new Set();
+$('dip-chat').onchange = dipDraw;
+async function loadDip() {
+  const d = await api('diplomacy');
+  if (!d.ok) return;
+  dipData = d; dipActive = new Set((d.chats || []).map(c => c.key)); dipWhoFill();
+  { const S = d.scale || 100, n = x => Math.round(x).toLocaleString('ru-RU');
+    $('dip-scale-note').textContent = 'Скрытые счёты от −' + n(S) + ' до ' + n(S) + ': от ' + n(S * 0.25) + ' — друг, от ' + n(S * 0.6) + ' — близкий друг, от −' + n(S * 0.25) + ' — недруг, от −' + n(S * 0.6) + ' — враг. Участники их не видят. Шкала и скорость набора — в настройках поведения, группа «Отношение к людям».'; }
+  $('dip-box').hidden = !d.on && !d.people.length; $('dip-off').hidden = !$('dip-box').hidden;
+  $('b-dip-reset').hidden = !d.people.length;
+  const sel = $('dip-chat'), was = sel.value;
+  const count = k => d.people.filter(p => p.in.includes(k)).length;
+  const opt = (v, t) => { const o = el('option', '', t); o.value = v; return o; };
+  sel.replaceChildren(opt('*active', 'Все включённые чаты и личка'), ...(d.chats || []).map(c => opt(c.key, c.title + ' — ' + count(c.key))), opt('', 'Все, включая старые чаты'));
+  sel.value = sel.dataset.touched && [...sel.options].some(o => o.value === was) ? was : '*active';
+  dipDraw();
+}
+$('dip-chat').addEventListener('change', () => { $('dip-chat').dataset.touched = '1'; });
+$('b-dip-set').onclick = async () => { if (!$('dip-who').value) { say('Выберите человека', true); return; } const r = await push('diplomacy', { id: $('dip-who').value, set: $('dip-val').value.replace('−', '-') }, 'Счёт задан'); if (r.ok) { $('dip-val').value = ''; loadDip(); } };
+function dipWhoFill() { const s = $('dip-who'), was = s.value, h = el('option', '', 'Кому задать счёт'); h.value = ''; s.replaceChildren(h, ...rolePeople.map(p => { const o = el('option', '', p.name); o.value = p.id; return o; })); s.value = was; }
+$('b-dip-refresh').onclick = async e => { e.target.disabled = true; await loadDip(); e.target.disabled = false; say('Обновлено'); };
+// Само обновляется раз в 20 секунд, пока вкладка открыта и блок виден.
+setInterval(() => { if (!document.hidden && !$('dip-box').hidden) loadDip(); }, 20000);
+$('b-dip-reset').onclick = async () => { if (!confirm('Сбросить счёты у всех? Все снова станут для бота никем.')) return; const r = await push('diplomacy', { all: true }, 'Счёты сброшены'); if (r.ok) loadDip(); };
+
+async function loadMainChats() {
+  if (!ONLY) return;
+  const d = await api('main_chats');
+  if (!d.ok) return;
+  $('s-mchats').hidden = false;
+  $('mchats').replaceChildren(...d.chats.map(c => {
+    const lab = el('label', 'sw'), cb = el('input'); cb.type = 'checkbox'; cb.checked = c.on;
+    const t = el('span'); t.append(document.createTextNode(c.title));
+    if (c.status) { const st = el('span', 'dim', ' — ' + c.status); if (c.status.startsWith('нет доступа') || c.status.startsWith('не зашёл')) st.style.color = '#ff8a8a'; t.append(el('br'), st); }
+    cb.onchange = async () => { const on = [...document.querySelectorAll('#mchats input')].map((x, i) => x.checked ? d.chats[i].id : null).filter(Boolean); const r = await push('main_chats', { on }, cb.checked ? 'Чат включён — бот перезапустится' : 'Чат выключен — бот перезапустится'); if (r.ok) setTimeout(loadMainChats, 1500); };
+    lab.append(cb, t); return lab;
+  }));
+}
+$('b-mchat-add').onclick = async e => { const r = await act(e.target, 'main_chats', { add: $('mchat-add').value }, 'Чат добавлен — бот перезапустится'); if (r.ok) { $('mchat-add').value = ''; setTimeout(loadMainChats, 1500); } };
+$('b-mchat-refresh').onclick = async e => { e.target.disabled = true; await loadMainChats(); e.target.disabled = false; };
+
+async function loadEleven() {
+  const d = await api('eleven');
+  if (!d.ok) return;
+  $('v11-on').hidden = !d.has_key; $('v11-off').hidden = d.has_key;
+  if (!d.has_key) return;
+  const c = d.credits;
+  $('v11-info').textContent = 'Ключ ' + d.mask + (c ? ' · тариф ' + c.tier + ', израсходовано ' + c.used + ' из ' + c.limit + ' символов' : '') + (d.error ? ' · ' + d.error : '');
+  const sel = $('v11-voice'), opt = (v, t) => { const o = el('option', '', t); o.value = v; return o; };
+  sel.replaceChildren(opt('', 'Не использовать — озвучивает Gemini'), ...d.voices.map(v => opt(v.id, v.name + (v.kind === 'cloned' ? ' (ваш клон)' : v.kind === 'premade' ? '' : ' (' + v.kind + ')'))));
+  sel.value = d.voice || '';
+}
+$('b-v11').onclick = async e => { const r = await act(e.target, 'eleven', { key: $('v11-key').value }, 'Ключ сохранён'); if (r.ok) { $('v11-key').value = ''; loadEleven(); } };
+$('v11-voice').onchange = async () => { const r = await push('eleven', { voice: $('v11-voice').value }, $('v11-voice').value ? 'Голос выбран — бот перезапустится' : 'Голос ElevenLabs выключен'); if (r.ok) loadEleven(); };
+$('b-v11-refresh').onclick = async e => { e.target.disabled = true; await loadEleven(); e.target.disabled = false; };
+$('b-v11-del').onclick = async () => { if (!confirm('Убрать ключ ElevenLabs? Голосовые снова будет озвучивать Gemini.')) return; const r = await push('eleven', { delete: true }, 'Ключ убран'); if (r.ok) loadEleven(); };
+
+async function loadTemplates() {
+  const d = await api('templates');
+  if (!d.ok) return;
+  const when = t => t ? new Date(t * 1000).toLocaleString('ru-RU', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+  $('tpls').replaceChildren(...(d.templates.length ? d.templates.map(t => {
+    const row = el('div', 'tpl'), btns = el('div', 'row');
+    const text = el('div'); text.append(el('b', '', t.title + (t.id === d.active ? ' — включён' : '')), document.createTextNode(' · ' + when(t.saved)), el('br'), el('span', 'dim', t.brief));
+    const on = el('button', '', 'Включить');
+    on.onclick = async () => {
+      if (!confirm('Включить «' + t.title + '»? Характер, настройки, роли и правила чатов заменятся на сохранённые в шаблоне. То, что есть сейчас, останется в списке строкой «Как было до переключения».')) return;
+      on.disabled = true; const r = await api('template', { action: 'apply', id: t.id }); on.disabled = false;
+      if (!r.ok) { say(r.error || 'Не получилось', true); return; }
+      say('Включено'); first = true; await load(); await loadSettings(); loadTemplates();
+    };
+    row.append(text, btns); btns.append(on);
+    if (!t.auto) {
+      const upd = el('button', 'ghost', 'Обновить'); upd.title = 'Записать в этот шаблон то, что настроено сейчас';
+      upd.onclick = async () => { if (!confirm('Записать в «' + t.title + '» то, что настроено сейчас? Прежнее содержимое шаблона заменится.')) return; const r = await push('template', { action: 'save', id: t.id }, 'Шаблон обновлён'); if (r.ok) loadTemplates(); };
+      btns.append(upd);
+    }
+    const del = el('button', 'ghost', 'Удалить');
+    del.onclick = async () => { if (!confirm('Удалить шаблон «' + t.title + '»? Сами настройки бота не изменятся.')) return; const r = await push('template', { action: 'delete', id: t.id }, 'Шаблон удалён'); if (r.ok) loadTemplates(); };
+    btns.append(del);
+    return row;
+  }) : [el('p', 'dim', 'Шаблонов пока нет. Настройте бота как нужно и сохраните — потом можно будет вернуться одной кнопкой.')]));
+  $('tpls-bw').hidden = !(d.builtin || []).length;
+  $('tpls-b').replaceChildren(...(d.builtin || []).map(t => {
+    const b = el('button', t.id === d.active ? '' : 'ghost', t.title); b.title = t.brief; b.style.margin = '0';
+    b.onclick = async () => {
+      if (!confirm('Включить характер «' + t.title + '» (' + t.brief + ')? Заменятся текст характера и отношение — ко всем и к вам. То, что есть сейчас, останется в списке строкой «Как было до переключения».')) return;
+      b.disabled = true; const r = await api('template', { action: 'apply', id: t.id }); b.disabled = false;
+      if (!r.ok) { say(r.error || 'Не получилось', true); return; }
+      say('Включено'); first = true; await load(); await loadSettings(); loadTemplates();
+    };
+    return b; }));
+}
+$('b-tpl').onclick = async () => { const r = await push('template', { action: 'save', title: $('tpl-name').value }, 'Шаблон сохранён'); if (r.ok) { $('tpl-name').value = ''; loadTemplates(); } };
+
+async function loadUsage() {
+  const d = await api('usage');
+  if (!d.ok) { say(d.error || 'Статистика не загрузилась', true); return; }
+  const h = Math.floor(d.reset_in / 3600), m = Math.floor(d.reset_in % 3600 / 60);
+  $('usage-head').textContent = 'Сегодня запросов: ' + d.total + ' · лимиты обнулятся через ' + h + ' ч ' + m + ' мин';
+  const bar = (used, room) => { const b = el('div', 'bar'), i = el('i'); const p = room ? Math.min(100, used / room * 100) : 0; i.style.width = p + '%'; if (p >= 100) i.className = 'full'; else if (p >= 75) i.className = 'hot'; b.append(i); return b; };
+  $('usage-keys').replaceChildren(el('h3', '', 'По ключам'), ...(d.keys.length ? d.keys.map(k => { const r = el('div', 'use'), t = el('div', 'top'); t.append(el('b', '', k.gone ? k.mask : '№' + k.n + ' · ' + k.mask), el('span', '', k.ok + ' запр.')); r.append(t); const bits = []; if (k.quota) bits.push('упёрся в лимит: ' + k.quota + ' раз'); if (k.err) bits.push('ошибок: ' + k.err); if (bits.length) r.append(el('div', 'dim', bits.join(' · '))); return r; }) : [el('p', 'dim', 'Ключей пока нет.')]));
+  $('usage-models').replaceChildren(el('h3', '', 'По моделям'), ...(d.rows.length ? d.rows.map(x => { const r = el('div', 'use'), t = el('div', 'top'); t.append(el('b', '', x.model), el('span', '', x.ok + (x.room ? ' из ' + x.room : ''))); r.append(t); if (x.names && x.names.length) r.append(el('div', 'dim', 'общий запас с: ' + x.names.join(', '))); if (x.room) r.append(bar(x.ok, x.room)); const bits = []; if (x.keys.length > 1) bits.push('по ключам: ' + x.keys.map((v, i) => v + (x.out[i] ? ' (исчерпан)' : '')).join(' / ')); else if (x.out[0]) bits.push('лимит исчерпан'); if (x.quota) bits.push('отказов по лимиту: ' + x.quota); if (x.err) bits.push('ошибок: ' + x.err); if (x.gone_ok || x.gone_quota || x.gone_err) bits.push('удалённые ключи: ' + x.gone_ok + ' запр.' + (x.gone_err ? ', ' + x.gone_err + ' ошибок' : '')); if (bits.length) r.append(el('div', 'dim', bits.join(' · '))); return r; }) : [el('p', 'dim', 'Сегодня запросов ещё не было.')]));
+}
+$('b-usage').onclick = loadUsage;
+async function loadLog() {
+  const d = await api('log?n=250');
+  if (!d.ok) { say(d.error || 'Журнал не загрузился', true); return; }
+  const box = $('log'), only = $('log-warn').checked, stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+  const rows = d.lines.filter(l => !only || l.lvl === 'WARNING' || l.lvl === 'ERROR');
+  box.replaceChildren(...(rows.length ? rows : [{ t: only ? 'Ошибок нет.' : 'Журнал пуст: бот ещё не запускался.', lvl: '' }]).map(l => { const s = document.createElement('span'); s.textContent = l.t + '\n'; if (l.lvl === 'WARNING') s.className = 'w'; if (l.lvl === 'ERROR') s.className = 'e'; return s; }));
+  if (stick) box.scrollTop = box.scrollHeight;
+}
+$('b-log').onclick = loadLog; $('log-warn').onchange = loadLog;
+setInterval(() => { if ($('log-auto').checked && !document.hidden) loadLog(); }, 5000);
+window.addEventListener('unhandledrejection', e => say('Ошибка страницы: ' + (e.reason && e.reason.message || e.reason), true));
+window.addEventListener('error', e => say('Ошибка страницы: ' + e.message, true));
+drawTabs();
+load().then(() => showTab(tabNow)).then(loadSettings).then(loadTemplates).then(loadDip).then(loadEleven).then(loadMainChats).then(() => showTab(tabNow)).then(() => ONLY || loadUsage()); setInterval(() => { if (!document.hidden) load(); }, 15000);
+</script>
+</body>
+</html>

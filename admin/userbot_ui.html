@@ -1,0 +1,589 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Юзербот — админка</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🤖</text></svg>">
+<style>
+:root{color-scheme:dark;
+  --bg:#0d0d0d; --surface:#1a1a19; --surface-2:#222221;
+  --ink:#fff; --ink-2:#c3c2b7; --muted:#898781; --border:rgba(255,255,255,.10);
+  --accent:#3987e5; --good:#0ca30c; --warn:#fab219; --crit:#d03b3b;
+  font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink)}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:14px 20px;border-bottom:1px solid var(--border)}
+header h1{font-size:18px;margin:0;font-weight:650}
+header a{color:var(--ink-2);text-decoration:none;font-size:13px}
+header a:hover{color:var(--accent)}
+.spacer{flex:1}
+main{max-width:900px;margin:0 auto;padding:20px;display:grid;gap:16px;grid-template-columns:1fr 1fr}
+@media(max-width:720px){main{grid-template-columns:1fr}}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:16px}
+.card.wide{grid-column:1/-1}
+/* широкая таблица или журнал не должны растягивать всю страницу на телефоне: прокрутка внутри своей карточки */
+.card{min-width:0;overflow-x:auto}
+.card h2{font-size:13px;margin:0 0 12px;color:var(--ink-2);font-weight:600;text-transform:uppercase;letter-spacing:.4px}
+.row{display:flex;justify-content:space-between;gap:12px;padding:5px 0;border-bottom:1px solid var(--border)}
+.row:last-child{border:0}
+.row span:first-child{color:var(--muted)}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:middle}
+button{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:8px 14px;font:inherit;cursor:pointer}
+button.ghost{background:var(--surface-2);color:var(--ink-2);border:1px solid var(--border)}
+button:disabled{opacity:.5;cursor:default}
+input{background:var(--surface-2);color:var(--ink);border:1px solid var(--border);border-radius:8px;padding:8px 10px;font:inherit;width:100%}
+.qrbox{display:flex;align-items:center;justify-content:center;background:#fff;border-radius:12px;
+  aspect-ratio:1;max-width:300px;margin:0 auto 12px}
+.qrbox img{width:100%;height:100%;image-rendering:pixelated;border-radius:12px}
+.qrbox .ph{color:#555;text-align:center;padding:20px}
+.hint{color:var(--muted);font-size:13px;margin:8px 0}
+.actions{display:flex;gap:8px;flex-wrap:wrap}
+pre{background:var(--surface-2);border-radius:8px;padding:10px;margin:0;max-height:340px;overflow:auto;
+  font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;color:var(--ink-2);white-space:pre-wrap}
+.msg{font-size:13px;margin-top:8px;min-height:1em}
+.err{color:var(--crit)} .ok{color:var(--good)}
+#pwbox{display:none;margin-top:12px}
+select{background:var(--surface-2);color:var(--ink);border:1px solid var(--border);border-radius:8px;padding:8px 10px;font:inherit}
+.lv{display:grid;grid-template-columns:250px minmax(0,1fr);gap:12px;margin-top:12px}
+.lv-list{display:flex;flex-direction:column;gap:6px;max-height:520px;overflow-y:auto;min-width:0}
+@media(max-width:720px){.lv{grid-template-columns:minmax(0,1fr)}.lv-list{max-height:200px}}
+.lv-chat{min-width:0;overflow:hidden;flex:none}
+.lv-chat{text-align:left;background:var(--surface-2);color:var(--ink);border:1px solid var(--border);border-radius:10px;padding:8px 10px;cursor:pointer;width:100%}
+.lv-chat.on{border-color:var(--accent);background:rgba(57,135,229,.14)}
+.lv-chat.idle{opacity:.55}
+.lv-chat b{display:block;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lv-chat small{display:block;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lv-chat .badge{float:right;background:var(--accent);color:#fff;border-radius:99px;padding:0 7px;font-size:12px;margin-left:6px}
+.lv-pane{position:relative;min-width:0;display:flex;flex-direction:column;border:1px solid var(--border);border-radius:12px;overflow:hidden}
+.lv-head{display:flex;justify-content:space-between;gap:10px;align-items:baseline;padding:9px 12px;border-bottom:1px solid var(--border);background:var(--surface-2)}
+.lv-head b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lv-msgs{height:520px;overflow-y:auto;padding:10px 12px;display:flex;flex-direction:column;gap:6px;overscroll-behavior:contain}
+@media(max-width:720px){.lv-msgs{height:62vh}}
+.lv-m{max-width:86%;align-self:flex-start;background:var(--surface-2);border-radius:12px;padding:6px 10px;overflow-wrap:anywhere}
+.lv-m.mine{align-self:flex-end;background:rgba(57,135,229,.22)}
+.lv-m .who{font-size:12px;font-weight:600;margin-bottom:1px}
+.lv-m .q{border-left:2px solid var(--accent);padding-left:7px;margin:2px 0 4px;color:var(--muted);font-size:12px}
+.lv-m .media{color:var(--ink-2);font-size:12.5px;font-style:italic}
+.lv-m .t{white-space:pre-wrap}
+.lv-m time{float:right;margin:4px 0 0 10px;color:var(--muted);font-size:11px}
+.lv-day{align-self:center;color:var(--muted);font-size:12px;padding:4px 0}
+.lv-more{align-self:center}
+.lv-down{position:absolute;right:12px;bottom:12px}
+</style>
+</head>
+<body>
+<header>
+  <h1>🤖 Юзербот</h1>
+  <span class="hint" style="margin:0">второй аккаунт · ключи Gemini</span>
+  <div class="spacer"></div>
+  <span id="guest-links"></span>
+  <a href="/userbot/settings/" target="_blank" rel="noopener" title="Настройки поведения бота" aria-label="Настройки поведения бота" style="font-size:22px;line-height:1;text-decoration:none">⚙</a>
+  <a href="/">← EcoFlow</a>
+</header>
+
+<main>
+  <section class="card">
+    <h2>Вход по QR</h2>
+    <div class="qrbox" id="qrbox"><div class="ph">QR не запущен</div></div>
+    <p class="hint">На телефоне со <b>вторым</b> аккаунтом: Настройки → Устройства → «Подключить устройство» и наведите камеру на код. Код обновляется сам каждые 25 секунд.</p>
+    <div class="actions">
+      <button id="btn-qr">Показать QR</button>
+      <button class="ghost" id="btn-qr-tg" title="та же картинка придёт от @gemenidickbot">+ в Telegram</button>
+    </div>
+    <div id="pwbox">
+      <p class="hint">QR принят. На аккаунте облачный пароль — введите его:</p>
+      <div class="actions" style="flex-wrap:nowrap">
+        <input type="password" id="pw" placeholder="облачный пароль (2FA)" autocomplete="off">
+        <button id="btn-pw">Войти</button>
+      </div>
+    </div>
+    <div class="msg" id="qrmsg"></div>
+  </section>
+
+  <section class="card">
+    <h2>Состояние</h2>
+    <div class="row"><span>Вход</span><span id="s-login">—</span></div>
+    <div class="row"><span>Сервис userbot</span><span id="s-svc">—</span></div>
+    <div class="row"><span>Сообщений в истории</span><span id="s-hist">—</span></div>
+    <div class="row"><span>Файлы истории</span><span id="s-files">—</span></div>
+  </section>
+
+  <section class="card wide">
+    <h2>Ключи Gemini API</h2>
+    <div id="keys">—</div>
+    <div class="actions" style="flex-wrap:nowrap;margin-top:12px">
+      <input type="password" id="newkey" placeholder="новый ключ Gemini API" autocomplete="off">
+      <button id="btn-key-add">Добавить</button>
+      <button class="ghost" id="btn-key-test" title="по одному пробному запросу каждым ключом">Проверить</button>
+    </div>
+    <p class="hint">Ключи общие для @gemenidickbot и юзербота. После добавления или удаления оба бота перезапускаются сами. Квота считается на проект Google, а не на ключ: чтобы лимиты выросли, ключ должен быть из другого проекта или аккаунта.</p>
+    <div class="msg" id="keymsg"></div>
+  </section>
+
+  <section class="card wide" id="live">
+    <h2>Чаты в реальном времени</h2>
+    <div class="actions" style="align-items:center">
+      <select id="lv-bot" aria-label="Бот"></select>
+      <span class="hint" id="lv-state" style="margin:0"></span>
+    </div>
+    <div class="lv">
+      <div class="lv-list" id="lv-chats"></div>
+      <div class="lv-pane">
+        <div class="lv-head"><b id="lv-title">Выберите чат</b><span class="hint" id="lv-sub" style="margin:0"></span></div>
+        <div class="lv-msgs" id="lv-msgs"></div>
+        <button class="ghost lv-down" id="lv-down" hidden>↓ новые сообщения</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="card wide">
+    <h2>Поиск по истории чатов</h2>
+    <div class="actions" style="flex-wrap:nowrap">
+      <input type="text" id="sq" placeholder="слова для поиска" autocomplete="off">
+      <input type="text" id="sauthor" placeholder="автор (необязательно)" autocomplete="off" style="max-width:190px">
+      <select id="schat"><option value="">все чаты</option></select>
+      <button id="btn-search">Найти</button>
+    </div>
+    <div class="hint" id="sinfo" style="margin-top:8px"></div>
+    <div class="hint" id="svec" style="margin-top:4px"></div>
+    <div id="sres" style="max-height:420px;overflow-y:auto;margin-top:6px"></div>
+  </section>
+
+  <section class="card wide">
+    <h2>Аккаунт Google для лимитов</h2>
+    <div id="gstate">—</div>
+    <div class="actions" style="flex-wrap:nowrap;margin-top:12px">
+      <button id="btn-g-start">Войти в Google</button>
+      <input type="password" id="gcode" placeholder="код подтверждения из браузера" autocomplete="off" style="display:none">
+      <button id="btn-g-code" style="display:none">Отправить код</button>
+    </div>
+    <p class="hint">Нужен, чтобы читать лимиты моделей прямо у Google (то, что показывает страница Rate Limit в AI Studio). Нажми «Войти», открой ссылку, выбери аккаунт, разреши доступ и вставь сюда код, который покажет Google. Сервер получит доступ к облачным проектам этого аккаунта; отозвать его можно на myaccount.google.com → Безопасность → Сторонние приложения → Google Auth Library.</p>
+  </section>
+
+  <section class="card wide">
+    <h2>Расход квот Gemini за сутки</h2>
+    <div class="hint" id="mauto" style="margin:0 0 10px"></div>
+    <div class="actions" style="margin-bottom:12px"><button class="ghost" id="btn-mauto">Проверить модели сейчас</button></div>
+    <div id="limits" style="overflow-x:auto">—</div>
+    <h2 style="margin-top:18px">Лимиты Google по моделям (бесплатный тариф)</h2>
+    <div id="glimits" style="overflow-x:auto;max-height:360px;overflow-y:auto">—</div>
+    <div class="actions" style="margin-top:8px"><button class="ghost" id="btn-glim">Обновить у Google</button></div>
+    <p class="hint" id="limhint">Считают сами боты: каждый запрос записывается. Суточный лимит берётся из таблицы Google ниже, а если модели там нет — из ответа Google, когда ключ в него упирается. Сутки Google сбрасываются в полночь по Тихоокеанскому времени.</p>
+  </section>
+
+  <section class="card wide">
+    <h2>Журнал</h2>
+    <pre id="log">—</pre>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let qrStamp = 0;
+
+// Ссылки на гостевые админки (чужие боты на этом сервере) — подгружаются только владельцу.
+async function loadGuests() {
+  let d; try { d = await api('/api/userbot/guests'); } catch (e) { return; }
+  if (!d || !d.ok) return;
+  const box = document.getElementById('guest-links'); box.replaceChildren();
+  d.guests.forEach(g => {
+    const a = document.createElement('a'); a.href = g.url; a.target = '_blank'; a.rel = 'noopener noreferrer';
+    a.textContent = '🐾 ' + g.title; a.title = 'Гостевая админка: ' + g.title + (g.running ? ' — бот работает' : ' — бот остановлен');
+    a.style.marginRight = '10px'; a.style.whiteSpace = 'nowrap';
+    box.append(a);
+  });
+}
+async function api(path, body) {
+  const r = await fetch(path, body === undefined ? {} : {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  if (r.status === 401 || r.status === 403) {
+    document.querySelector("main").innerHTML =
+      '<section class="card wide">Нужен вход владельца. <a href="/" style="color:var(--accent)">Войдите в админку</a> и вернитесь сюда.</section>';
+    throw new Error("auth");
+  }
+  return r.json();
+}
+
+// ---------- автообновление списка моделей ----------
+async function mautoShow() {
+  let d; try { d = await api('/api/userbot/models'); } catch (e) { return; }
+  if (!d.ok) return;
+  const when = d.ts ? new Date(d.ts * 1000).toLocaleString('ru', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }) : 'ещё не было';
+  const parts = ['Список моделей сверяется с Google раз в сутки. Последняя проверка: ' + when + (d.listed ? ' (у ключа ' + d.listed + ' моделей)' : '') + '.'];
+  if (d.strong_add.length || d.weak_add.length) parts.push('Добавлены сами: ' + [...d.strong_add, ...d.weak_add].join(', ') + '.');
+  if (d.drop.length) parts.push('Убраны: ' + d.drop.join(', ') + '.');
+  if (d.notes.length) parts.push('Итог: ' + d.notes.join('; ') + '.'); else if (d.ts) parts.push('Изменений нет.');
+  $('mauto').textContent = parts.join(' ');
+}
+$('btn-mauto').onclick = async e => { e.target.disabled = true; $('mauto').textContent = 'Проверяю: запрашиваю лимиты у Google и пробую новые модели…'; try { const d = await api('/api/userbot/models/check', {}); if (!d.ok) $('mauto').textContent = 'Проверка не удалась: ' + (d.error || ''); else await mautoShow(); } catch (x) {} e.target.disabled = false; };
+mautoShow();
+
+// ---------- чаты в реальном времени ----------
+const lv = { bot: '', chat: '', last: 0, first: 0, busy: false, titles: {}, day: '' };
+const lvEl = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+const lvColors = ['#e57373', '#64b5f6', '#81c784', '#ffb74d', '#ba68c8', '#4dd0e1', '#f06292', '#aed581', '#ffd54f', '#9575cd'];
+const lvColor = name => { let h = 0; for (const ch of name) h = (h * 31 + ch.codePointAt(0)) >>> 0; return lvColors[h % lvColors.length]; };
+const lvTime = iso => new Date(iso).toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' });
+const lvAgo = iso => { const s = (Date.now() - new Date(iso)) / 1000; return s < 90 ? 'только что' : s < 3600 ? Math.round(s / 60) + ' мин назад' : s < 86400 ? Math.round(s / 3600) + ' ч назад' : Math.round(s / 86400) + ' дн назад'; };
+function lvBubble(m) {
+  const b = lvEl('div', 'lv-m' + (m.mine ? ' mine' : ''));
+  const who = lvEl('div', 'who', m.name.replace(/ \(@\w+\)$/, '') + (m.mine ? ' · бот' : '')); who.style.color = m.mine ? 'var(--accent)' : lvColor(m.name); who.title = m.name;
+  b.append(who);
+  if (m.reply) b.append(lvEl('div', 'q', m.reply.name + ': ' + m.reply.text));
+  if (m.media) b.append(lvEl('div', 'media', m.media));
+  const t = lvEl('span', 't', m.text); const tm = lvEl('time', '', lvTime(m.date)); tm.title = new Date(m.date).toLocaleString('ru') + ' · #' + m.id;
+  b.append(tm, t);
+  return b;
+}
+function lvAppend(list, prepend) {
+  const box = $('lv-msgs'), frag = document.createDocumentFragment();
+  let day = prepend ? '' : lv.day;
+  for (const m of list) {
+    const d = new Date(m.date).toLocaleDateString('ru', { day: 'numeric', month: 'long' });
+    if (d !== day) { frag.append(lvEl('div', 'lv-day', d)); day = d; }
+    frag.append(lvBubble(m));
+  }
+  if (prepend) { const more = box.querySelector('.lv-more'); const h = box.scrollHeight; (more ? more.after(frag) : box.prepend(frag)); box.scrollTop += box.scrollHeight - h; }
+  else { lv.day = day; box.append(frag); }
+}
+async function lvOpen(chat) {
+  lv.chat = chat; lv.last = 0; lv.first = 0; lv.day = '';
+  document.querySelectorAll('.lv-chat').forEach(b => b.classList.toggle('on', b.dataset.chat === chat));
+  $('lv-title').textContent = lv.titles[chat] || chat; $('lv-sub').textContent = ''; $('lv-down').hidden = true;
+  const box = $('lv-msgs'); box.replaceChildren(lvEl('div', 'lv-day', 'Загружаю…'));
+  const d = await api('/api/userbot/live/messages?bot=' + encodeURIComponent(lv.bot) + '&chat=' + encodeURIComponent(chat));
+  if (lv.chat !== chat) return;
+  box.replaceChildren();
+  if (!d.ok) { box.append(lvEl('div', 'lv-day', d.error || 'Не загрузилось')); return; }
+  if (d.messages.length) {
+    lv.first = d.messages[0].id; lv.last = d.messages[d.messages.length - 1].id;
+    if (d.messages.length >= 80) { const more = lvEl('button', 'ghost lv-more', 'Показать более ранние'); more.onclick = lvOlder; box.append(more); }
+    lvAppend(d.messages);
+  } else box.append(lvEl('div', 'lv-day', 'В этом чате пока нет сообщений'));
+  box.scrollTop = box.scrollHeight;
+}
+async function lvOlder() {
+  const btn = document.querySelector('.lv-more'); if (!btn || !lv.first) return; btn.disabled = true;
+  const d = await api('/api/userbot/live/messages?bot=' + encodeURIComponent(lv.bot) + '&chat=' + encodeURIComponent(lv.chat) + '&before=' + lv.first);
+  btn.disabled = false;
+  if (!d.ok || !d.messages.length) { btn.remove(); return; }
+  lv.first = d.messages[0].id; lvAppend(d.messages, true); if (d.messages.length < 80) btn.remove();
+}
+async function lvPoll() {
+  if (!lv.chat || lv.busy || document.hidden) return;
+  lv.busy = true;
+  try {
+    const chat = lv.chat;
+    const d = await api('/api/userbot/live/messages?bot=' + encodeURIComponent(lv.bot) + '&chat=' + encodeURIComponent(chat) + '&after=' + lv.last);
+    if (d.ok && d.messages.length && chat === lv.chat) {
+      const box = $('lv-msgs'), atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+      if (!lv.last) box.replaceChildren();
+      lv.last = d.messages[d.messages.length - 1].id; lvAppend(d.messages);
+      if (atBottom) box.scrollTop = box.scrollHeight; else $('lv-down').hidden = false;
+    }
+  } catch (e) {} finally { lv.busy = false; }
+}
+async function lvChats() {
+  if (!lv.bot || document.hidden) return;
+  let d; try { d = await api('/api/userbot/live/chats?bot=' + encodeURIComponent(lv.bot)); } catch (e) { return; }
+  if (!d.ok) return;
+  lv.titles = {};
+  const list = $('lv-chats');
+  list.replaceChildren(...(d.chats.length ? d.chats.map(c => {
+    lv.titles[c.chat] = c.title;
+    const idle = Date.now() - new Date(c.last_date) > 86400000;
+    const b = lvEl('button', 'lv-chat' + (c.chat === lv.chat ? ' on' : '') + (idle ? ' idle' : '')); b.dataset.chat = c.chat; b.type = 'button';
+    const t = lvEl('b', '', c.title); if (c.hour) { const n = lvEl('span', 'badge', c.hour); n.title = 'сообщений за последний час'; t.prepend(n); }
+    b.append(t, lvEl('small', '', c.last), lvEl('small', '', lvAgo(c.last_date) + ' · всего ' + c.total));
+    b.onclick = () => lvOpen(c.chat);
+    return b;
+  }) : [lvEl('div', 'hint', 'У этого бота пока нет чатов.')]));
+  if (lv.chat && lv.titles[lv.chat]) { const c = d.chats.find(x => x.chat === lv.chat); $('lv-sub').textContent = c ? c.hour + ' за час' : ''; }
+}
+async function lvInit() {
+  let d; try { d = await api('/api/userbot/live/bots'); } catch (e) { return; }
+  if (!d.ok) return;
+  const sel = $('lv-bot');
+  sel.replaceChildren(...d.bots.map(b => { const o = lvEl('option', '', b.title + (b.running ? '' : ' — остановлен')); o.value = b.id; return o; }));
+  const pick = async () => { lv.bot = sel.value; lv.chat = ''; lv.last = 0; $('lv-title').textContent = 'Выберите чат'; $('lv-sub').textContent = ''; $('lv-msgs').replaceChildren(); const b = d.bots.find(x => x.id === lv.bot); $('lv-state').textContent = b && b.running ? 'работает' : 'остановлен'; await lvChats(); const first = document.querySelector('.lv-chat:not(.idle)'); if (first && window.innerWidth > 720) lvOpen(first.dataset.chat); };
+  sel.onchange = pick; await pick();
+  $('lv-down').onclick = () => { const box = $('lv-msgs'); box.scrollTop = box.scrollHeight; $('lv-down').hidden = true; };
+  $('lv-msgs').onscroll = () => { const box = $('lv-msgs'); if (box.scrollHeight - box.scrollTop - box.clientHeight < 80) $('lv-down').hidden = true; };
+  setInterval(lvPoll, 2000); setInterval(lvChats, 10000);
+}
+lvInit();
+
+function loginText(st) {
+  if (st.startsWith("ok")) return ['<span class="dot" style="background:var(--good)"></span>' + st.slice(3), true];
+  return [{
+    "": "не выполнен", "starting": "запуск…", "waiting": "ждём сканирования QR",
+    "2fa": "нужен облачный пароль", "expired": "QR истёк — запустите снова",
+  }[st] ?? st, false];
+}
+
+async function refresh() {
+  let s;
+  try { s = await api("/api/userbot/status"); } catch (e) { return; }
+  const [lt, logged] = loginText(s.qr_status);
+  if (logged && s.account && s.account.name) {
+    // Имя приходит из Telegram — вставляем как текст, не как HTML.
+    const box = $("s-login"); box.textContent = "";
+    const dot = document.createElement("span"); dot.className = "dot"; dot.style.background = "var(--good)";
+    box.append(dot, s.account.name + (s.account.username ? " @" + s.account.username : "") +
+               (s.account.id ? " · id " + s.account.id : ""));
+  } else if (logged) {
+    const box = $("s-login"); box.textContent = "";
+    const dot = document.createElement("span"); dot.className = "dot"; dot.style.background = "var(--good)";
+    box.append(dot, s.qr_status.slice(3));
+  } else $("s-login").innerHTML = lt;
+  const svcColor = s.service === "active" ? "var(--good)" : "var(--muted)";
+  $("s-svc").innerHTML = `<span class="dot" style="background:${svcColor}"></span>${s.service || "не установлен"}`;
+  $("s-hist").textContent = s.history_messages;
+  $("s-files").textContent = s.history_files.join(", ") || "—";
+  $("log").textContent = s.log || "пусто";
+
+  $("pwbox").style.display = s.qr_status === "2fa" ? "block" : "none";
+  const box = $("qrbox");
+  if (s.qr_ready) {
+    let img = box.querySelector("img");
+    if (!img) { box.innerHTML = '<img alt="QR">'; img = box.querySelector("img"); }
+    if (Date.now() - qrStamp > 4000) { img.src = "/api/userbot/qr.png?t=" + Date.now(); qrStamp = Date.now(); }
+  } else {
+    box.innerHTML = '<div class="ph">' + (s.qr_status.startsWith("ok") ? "✅ Вход выполнен" :
+      s.qr_running ? "готовлю QR…" : "QR не запущен") + "</div>";
+  }
+  $("btn-qr").textContent = s.qr_running ? "Новый QR" : "Показать QR";
+}
+
+async function startQr(telegram) {
+  $("qrmsg").textContent = "";
+  const r = await api("/api/userbot/qr_start", {telegram});
+  $("qrmsg").innerHTML = r.ok ? (telegram ? '<span class="ok">QR отправлен и в Telegram</span>' : "") :
+    `<span class="err">${r.error}</span>`;
+  setTimeout(refresh, 1500);
+}
+
+$("btn-qr").onclick = () => startQr(false);
+$("btn-qr-tg").onclick = () => startQr(true);
+$("btn-pw").onclick = async () => {
+  $("btn-pw").disabled = true;
+  const r = await api("/api/userbot/password", {password: $("pw").value});
+  $("btn-pw").disabled = false;
+  $("pw").value = "";
+  $("qrmsg").innerHTML = r.ok ? `<span class="ok">Готово: ${r.result}</span>` : `<span class="err">${r.error}</span>`;
+  refresh();
+};
+$("pw").onkeydown = e => { if (e.key === "Enter") $("btn-pw").click(); };
+
+let keyState = {};
+async function loadGoogle() {
+  let r;
+  try { r = await api("/api/userbot/google/status"); } catch (e) { return; }
+  const box = $("gstate");
+  box.textContent = "";
+  const waiting = r.state === "waiting";
+  $("gcode").style.display = $("btn-g-code").style.display = waiting ? "" : "none";
+  if (waiting) {
+    const a = document.createElement("a"); a.href = r.url; a.target = "_blank"; a.rel = "noopener";
+    a.textContent = "Открыть страницу входа Google";
+    box.append("1. ", a, " → 2. разреши доступ → 3. вставь код ниже");
+  } else if (r.state === "starting") { box.textContent = "готовлю ссылку…";
+  } else if (r.state === "error") { const s = document.createElement("span"); s.className = "err";
+    s.textContent = "Не получилось: " + r.error; box.appendChild(s);
+  } else { const s = document.createElement("span"); s.className = r.logged ? "ok" : "";
+    s.textContent = r.logged ? "вход выполнен" : "вход не выполнен"; box.appendChild(s); }
+  $("btn-g-start").textContent = r.logged ? "Войти заново" : "Войти в Google";
+  if (r.state === "starting" || waiting) setTimeout(loadGoogle, 2500);
+}
+$("btn-g-start").onclick = async () => { await api("/api/userbot/google/start", {}); setTimeout(loadGoogle, 1500); };
+$("btn-g-code").onclick = async () => {
+  const d = await api("/api/userbot/google/code", {code: $("gcode").value.trim()});
+  if (!d.ok) { alert(d.error); return; }
+  $("gcode").value = ""; $("gstate").textContent = "проверяю код…"; setTimeout(loadGoogle, 4000);
+};
+
+function msgRow(m, mark) {
+  const row = document.createElement("div");
+  row.style.cssText = "padding:6px 0;border-bottom:1px solid rgba(128,128,128,.2);font-size:13px" + (mark ? ";font-weight:600" : "");
+  const head = document.createElement("div"); head.className = "hint"; head.style.margin = "0";
+  head.textContent = `${m.date} · ${m.chat} · ${m.name} · #${m.id}` + (m.how && m.how !== "слово" ? ` · найдено: ${m.how}` : "");
+  const body = document.createElement("div"); body.style.whiteSpace = "pre-wrap";
+  body.textContent = [m.media, m.text].filter(Boolean).join(" ");
+  row.append(head, body);
+  return row;
+}
+
+async function doSearch() {
+  const q = $("sq").value.trim();
+  if (!q) return;
+  $("sinfo").textContent = "ищу…";
+  let r;
+  try { r = await api("/api/userbot/search?q=" + encodeURIComponent(q) + "&chat=" + encodeURIComponent($("schat").value) +
+                      "&author=" + encodeURIComponent($("sauthor").value.trim())); }
+  catch (e) { return; }
+  const box = $("sres"); box.textContent = "";
+  if (!r.ok) { $("sinfo").textContent = r.error || "ошибка"; return; }
+  const sel = $("schat");
+  if (r.chats && sel.options.length <= 1) for (const c of r.chats) {
+    const o = document.createElement("option"); o.value = c; o.textContent = c; sel.appendChild(o); }
+  $("sinfo").textContent = r.results.length
+    ? `показано ${r.results.length}` + (r.more ? " (есть ещё — уточни запрос)" : "") + ". Нажми на сообщение, чтобы увидеть переписку вокруг."
+    : "ничего не найдено";
+  for (const m of r.results) {
+    const row = msgRow(m, false);
+    row.style.cursor = "pointer";
+    row.onclick = async () => {
+      // Повторный клик сворачивает переписку.
+      if (row.nextSibling && row.nextSibling.dataset && row.nextSibling.dataset.ctx) { row.nextSibling.remove(); return; }
+      let c;
+      try { c = await api("/api/userbot/around?chat=" + encodeURIComponent(m.chat) + "&id=" + m.id); } catch (e) { return; }
+      if (!c.ok) return;
+      const wrap = document.createElement("div"); wrap.dataset.ctx = "1";
+      wrap.style.cssText = "margin:4px 0 8px 14px;padding-left:10px;border-left:2px solid var(--accent)";
+      for (const x of c.results) wrap.appendChild(msgRow(x, x.id === m.id));
+      row.after(wrap);
+    };
+    box.appendChild(row);
+  }
+}
+async function loadVecStats() {
+  let r;
+  try { r = await api("/api/userbot/vecstats"); } catch (e) { return; }
+  if (!r.ok) return;
+  const parts = Object.entries(r.chats).filter(([, v]) => v.vectors > 0 || v.left < v.messages)
+    .map(([c, v]) => `${c}: ${v.vectors}` + (v.left > 0 ? ` (осталось просмотреть ${v.left})` : " — вся история"));
+  $("svec").textContent = parts.length ? "Поиск по смыслу готов для сообщений: " + parts.join("; ") + "." : "Векторы для поиска по смыслу ещё не накоплены.";
+}
+loadVecStats(); setInterval(loadVecStats, 120000);
+$("btn-search").onclick = doSearch;
+for (const f of ["sq", "sauthor"]) $(f).addEventListener("keydown", e => { if (e.key === "Enter") doSearch(); });
+
+async function loadGoogleLimits(refresh) {
+  const box = $("glimits");
+  let r;
+  try { r = await api("/api/userbot/google/limits" + (refresh ? "?refresh=1" : "")); } catch (e) { return; }
+  box.textContent = "";
+  if (!r.ok) { box.textContent = r.error; return; }
+  const t = document.createElement("table");
+  t.style.cssText = "border-collapse:collapse;width:100%;font-size:13px";
+  const cell = (tag, text, left) => { const c = document.createElement(tag); c.textContent = text ?? "—";
+    c.style.cssText = "padding:4px 10px;border-bottom:1px solid rgba(128,128,128,.25);white-space:nowrap;text-align:" + (left ? "left" : "right");
+    return c; };
+  const head = document.createElement("tr");
+  head.append(cell("th", "модель", true), cell("th", "запросов в минуту"), cell("th", "запросов в сутки"), cell("th", "токенов в минуту"));
+  t.appendChild(head);
+  for (const m of r.rows) {
+    const tr = document.createElement("tr");
+    tr.append(cell("td", m.model, true), cell("td", m.rpm), cell("td", m.rpd), cell("td", m.tpm > 0 ? m.tpm : "—"));
+    t.appendChild(tr);
+  }
+  box.appendChild(t);
+  const note = document.createElement("p"); note.className = "hint";
+  note.textContent = `Проект ${r.project}, данные ${Math.round(r.age / 60)} мин назад. На каждый ключ из другого проекта лимиты свои. ` +
+    `Недоступны бесплатно (лимит 0): ${r.zero.join(", ") || "—"}.`;
+  box.appendChild(note);
+}
+$("btn-glim").onclick = () => { $("glimits").textContent = "запрашиваю у Google…"; loadGoogleLimits(true).then(loadLimits); };
+
+async function loadLimits() {
+  let r;
+  try { r = await api("/api/userbot/limits"); } catch (e) { return; }
+  const box = $("limits");
+  box.textContent = "";
+  if (!r.rows.length) { box.textContent = "за эти сутки запросов ещё не было"; return; }
+  const t = document.createElement("table");
+  t.style.cssText = "border-collapse:collapse;width:100%;font-size:13px";
+  const cell = (tag, text, cls) => { const c = document.createElement(tag); c.textContent = text;
+    c.style.cssText = "padding:4px 10px;text-align:" + (tag === "th" || cls === "l" ? "left" : "right") +
+      ";border-bottom:1px solid rgba(128,128,128,.25);white-space:nowrap"; return c; };
+  const head = document.createElement("tr");
+  head.append(cell("th", "модель"), ...r.keys.map(k => cell("th", "ключ " + k)), cell("th", "всего"));
+  t.appendChild(head);
+  for (const row of r.rows) {
+    const tr = document.createElement("tr");
+    const name = cell("td", row.model, "l");
+    if (row.names && row.names.length) { const sub = document.createElement("div"); sub.textContent = row.names.join(", "); sub.style.cssText = "color:var(--muted);font-size:11px;white-space:normal"; name.appendChild(sub); name.title = "У этих имён общий суточный запас"; }
+    tr.appendChild(name);
+    for (const k of row.keys) {
+      const c = cell("td", k.ok + (row.limit != null ? " / " + row.limit : "") + (k.quota ? "  ⛔" + k.quota : "") + (k.err ? "  ⚠" + k.err : ""));
+      const tip = [];
+      if (k.exhausted) { c.className = "err"; tip.push("ключ исчерпан до сброса"); }
+      if (k.quota) tip.push("отказов по лимиту: " + k.quota);
+      if (k.err) tip.push("ошибок сервера и оборванных запросов: " + k.err);
+      if (tip.length) c.title = tip.join("; ");
+      tr.appendChild(c);
+    }
+    tr.appendChild(cell("td", row.total + (row.limit != null ? " / " + row.limit * r.keys.length : "")));
+    t.appendChild(tr);
+  }
+  box.appendChild(t);
+  const legend = document.createElement("div"); legend.className = "hint";
+  legend.textContent = "Строка — одна квота Google: имена под названием тратят общий запас. Число — успешные запросы из суточного лимита на ключ. ⛔ — сколько раз ключ получил отказ по лимиту, ⚠ — ошибки сервера и оборванные запросы (их Google тоже может засчитывать, поэтому ключ бывает исчерпан раньше, чем счётчик дойдёт до лимита). Красным — ключ исчерпан до сброса.";
+  box.appendChild(legend);
+  const h = Math.floor(r.reset_in / 3600), m = Math.floor(r.reset_in % 3600 / 60);
+  $("limhint").dataset.base = $("limhint").dataset.base || $("limhint").textContent;
+  $("limhint").textContent = $("limhint").dataset.base + ` До сброса: ${h} ч ${m} мин.`;
+}
+
+async function loadKeys() {
+  let r;
+  try { r = await api("/api/userbot/keys"); } catch (e) { return; }
+  const box = $("keys");
+  box.textContent = "";
+  for (const k of r.keys) {
+    const row = document.createElement("div"); row.className = "row";
+    const left = document.createElement("span");
+    left.textContent = k.name.replace("GEMINI_API_KEY", "ключ") + "  " + k.mask;
+    const right = document.createElement("span");
+    const st = keyState[k.name];
+    if (st) { const s = document.createElement("span"); s.className = st.ok ? "ok" : "err";
+              s.textContent = st.state + "  "; right.appendChild(s); }
+    const del = document.createElement("button"); del.className = "ghost"; del.textContent = "Удалить";
+    del.style.padding = "3px 10px";
+    del.onclick = async () => {
+      if (!confirm("Удалить " + k.mask + "? Боты перезапустятся.")) return;
+      const d = await api("/api/userbot/keys/delete", {name: k.name});
+      $("keymsg").innerHTML = d.ok ? '<span class="ok">Удалён, боты перезапускаются</span>' : `<span class="err">${d.error}</span>`;
+      loadKeys();
+    };
+    right.appendChild(del);
+    row.append(left, right); box.appendChild(row);
+  }
+}
+$("btn-key-add").onclick = async () => {
+  const key = $("newkey").value.trim();
+  if (!key) return;
+  $("btn-key-add").disabled = true;
+  $("keymsg").textContent = "проверяю ключ…";
+  const r = await api("/api/userbot/keys/add", {key});
+  $("btn-key-add").disabled = false;
+  if (r.ok) { $("newkey").value = ""; }
+  const m = document.createElement("span"); m.className = r.ok ? "ok" : "err";
+  m.textContent = r.ok ? `Добавлен ${r.mask}, боты перезапускаются` : r.error;
+  $("keymsg").replaceChildren(m);
+  loadKeys();
+};
+$("newkey").onkeydown = e => { if (e.key === "Enter") $("btn-key-add").click(); };
+$("btn-key-test").onclick = async () => {
+  $("btn-key-test").disabled = true;
+  $("keymsg").textContent = "проверяю…";
+  const r = await api("/api/userbot/keys/test", {});
+  $("btn-key-test").disabled = false;
+  keyState = {};
+  for (const x of r.results || []) keyState[x.name] = x;
+  $("keymsg").textContent = "";
+  loadKeys();
+};
+
+refresh();
+loadGuests();
+loadKeys();
+loadLimits();
+loadGoogle();
+loadGoogleLimits(false);
+setInterval(loadLimits, 60000);
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
