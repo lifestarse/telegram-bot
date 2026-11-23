@@ -50,7 +50,7 @@ pymorphy3==2.0.6
 pymorphy3-dicts-ru==2.4.417150.4580142
 pypdf==6.15.0
 python-docx==1.2.0
-python-dotenv==1.0.1
+python-dotenv==1.2.2
 python-socks==3.2.1
 qrcode==8.2
 requests==2.34.2
