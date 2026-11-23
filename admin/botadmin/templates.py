@@ -5,9 +5,9 @@ from pathlib import Path
 import json
 import os
 import re
-from .core import MAIN, _data, _dir, _env_read, _env_write, _err, _instance, _json_file, _restart_if_running, bp
+from .core import MAIN, _data, _dir, _env_read, _env_write, _err, _instance, _json_file, _owner_id, _restart_if_running, bp
 from .people import _chat_key, _chosen_chats, _people
-from .settings_schema import CHAT_FLAGS, _SET
+from .settings_schema import CHAT_FLAGS, TEMPLATE_KEEP, _SET
 
 
 # ---------- шаблоны характера ----------
@@ -56,7 +56,7 @@ def _builtin_snap(name: str, key: str) -> dict:
     _title, _brief, att, loy, text = BUILTIN[key]
     acc = _json_file(_dir(name) / "account.json", {})
     me = str(acc.get("name") or "").strip() or "так же, как в профиле"
-    owner_id = (_env_read(name).get("OWNER_IDS", "").split(",") or [""])[0].strip()
+    owner_id = _owner_id(name, _env_read(name))
     owner = next((re.sub(r"\s*\(@\w+\)$", "", p["name"]) for p in _people(name) if p["id"] == owner_id), "") or "твой хозяин"
     return {"partial": True, "persona": text.format(me=me, owner=owner),
             "env": {"USERBOT_ATTITUDE": str(att), "USERBOT_LOYALTY": str(loy)}}
@@ -95,7 +95,7 @@ def _tpl_apply(name: str, snap: dict) -> None:
     for k in _SET:   # настройки, которых в полном шаблоне нет, возвращаются к значениям по умолчанию
         if k in saved:
             env[k] = str(saved[k])
-        elif not partial:
+        elif not partial and k not in TEMPLATE_KEEP:
             env.pop(k, None)
     _env_write(name, env)
     for fname in ("roles", "remember", "attitudes"):
@@ -135,7 +135,7 @@ def templates_get(token):
               "auto": k == "_auto"} for k, v in data.items()]
     items.sort(key=lambda x: (x["auto"], x["title"].lower()))
     # готовые характеры — женские роли «при хозяине»; основному боту (обычный участник чата) они не подходят
-    builtin = [] if name == MAIN else [{"id": "b:" + k, "title": v[0], "brief": v[1]} for k, v in BUILTIN.items()]
+    builtin = [{"id": "b:" + k, "title": v[0], "brief": v[1]} for k, v in BUILTIN.items()]
     return jsonify({"ok": True, "templates": items, "builtin": builtin,
                     "active": _json_file(_dir(name) / "template_active.json", {}).get("id", "")})
 

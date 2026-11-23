@@ -3,7 +3,7 @@ from flask import jsonify
 from flask import request
 import json
 import re
-from .core import _dir, _env_read, _env_write, _err, _instance, _json_file, _restart_if_running, bp
+from .core import MAIN, _dir, _env_read, _env_write, _err, _instance, _json_file, _owner_id, _restart_if_running, bp
 from .runtime import _cli, _with_stopped
 
 
@@ -18,9 +18,9 @@ TOOL_GROUPS = {
 }
 
 
-def _assist_state(env: dict) -> dict:
+def _assist_state(env: dict, name: str = "") -> dict:
     allowed = {t for t in env.get("USERBOT_ASSIST_TOOLS", "").split(",") if t}
-    owner = env.get("OWNER_IDS", "").split(",")[0].strip()
+    owner = _owner_id(name, env)
     users = [u for u in env.get("USERBOT_ASSIST_USERS", owner).split(",") if u.strip()]
     return {"on": env.get("USERBOT_ASSIST", "0") == "1", "owner": owner, "users": users,
             "groups": [{"id": gid, "title": title, "on": not allowed or all(t in allowed for t in names)}
@@ -34,6 +34,8 @@ def user_find(token):
     q = str((request.get_json(silent=True) or {}).get("q", "")).strip().lstrip("@")
     if not re.fullmatch(r"\d{4,15}|[A-Za-z][A-Za-z0-9_]{3,31}", q):
         return _err("Для поиска в Telegram нужно @имя или числовой ID")
+    if name == MAIN:   # поиск останавливает бота и открывает его сессию, для основного аккаунта этого делать нельзя
+        return _err("Для основного бота выберите человека из тех, кого он уже видел в чатах")
     if not _json_file(_dir(name) / "account.json", {}).get("ok"):
         return _err("Сначала войдите в аккаунт")
 
@@ -68,6 +70,13 @@ def assist(token):
     names = [t for g in picked for t in TOOL_GROUPS[g][1]]
     # пустой список в env значил бы «все инструменты», поэтому при пустом выборе оставляем безобидную дату
     env["USERBOT_ASSIST_TOOLS"] = ",".join(names) if names else "get_datetime"
+    if name == MAIN:
+        # У основного бота помощник работает и через «хозяев» чатов (obey). Заданный список USERBOT_ASSIST_USERS
+        # при выключенном помощнике отключил бы и их, а список инструментов урезал бы те, что не входят в группы.
+        if not body.get("on"):
+            env.pop("USERBOT_ASSIST_USERS", None)
+        if set(picked) == set(TOOL_GROUPS):
+            env.pop("USERBOT_ASSIST_TOOLS", None)
     _env_write(name, env)
     _restart_if_running(name)
     return jsonify({"ok": True})
