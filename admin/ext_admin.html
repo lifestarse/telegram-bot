@@ -421,13 +421,15 @@ function drawTabs() {
 
 // Страница настроек основного бота (/userbot/settings/): только разделы поведения, остальное скрыто и не запрашивается.
 const ONLY = location.pathname.startsWith('/userbot/settings');
-const ONLY_API = ['state', 'settings', 'rule', 'role', 'persona', 'templates', 'template', 'diplomacy', 'say', 'eleven', 'main_chats', 'listen'];
+const ONLY_API = ['state', 'settings', 'rule', 'role', 'persona', 'templates', 'template', 'diplomacy', 'say', 'eleven', 'main_chats', 'listen', 'assist', 'usage', 'log', 'user_find', 'browser/start', 'browser/state', 'browser/act', 'browser/stop'];
 if (ONLY) {
   document.title = 'Настройки юзербота';
   $('page-title').textContent = 'Настройки юзербота';
-  $('page-sub').textContent = 'Характер, шаблоны, поведение, режимы чатов и роли основного бота. Изменения сохраняются сразу; бот перезапускается сам через несколько секунд.';
-  ['s-power', 's-acc', 's-keys', 's-chats', 's-assist', 's-browser', 's-usage', 's-log'].forEach(id => { const e = $(id); if (e) e.hidden = true; });
-  document.querySelectorAll('#s-persona .n').forEach(e => e.remove());
+  $('page-sub').textContent = 'Те же настройки, что и у второго бота. Изменения сохраняются сразу; бот перезапускается сам через несколько секунд.';
+  const home = document.createElement('a'); home.textContent = 'Вход, ключи Gemini и запуск основного бота — на странице юзербота'; home.href = '/userbot'; home.style.cssText = 'display:block;margin-top:6px;color:var(--accent,#7aa2ff)'; $('page-sub').append(home);
+  const obey = document.createElement('p'); obey.className = 'dim'; obey.textContent = 'Хозяева чатов из настроек стиля могут давать задачи, пока помощник выключен. Если включить его здесь, задачи будут принимать только от людей из списка ниже.'; $('assist-on').closest('label').before(obey);
+  ['s-power', 's-acc', 's-keys', 's-chats'].forEach(id => { const e = $(id); if (e) e.hidden = true; });
+  document.querySelectorAll('#s-persona .n, #s-assist .n').forEach(e => e.remove());
 }
 async function api(path, body) {
   if (ONLY && !ONLY_API.includes(path.split('?')[0])) return { ok: false, skipped: true };
@@ -570,7 +572,7 @@ function drawHelped() {
   const more = [];
   const raw = $('help-q').value.trim().replace(/^@/, '');
   if (raw && !ids.some(id => id === raw || (known.get(id) && known.get(id).name.toLowerCase().includes('(@' + raw.toLowerCase() + ')')))) {
-    if (/^\d{4,15}$/.test(raw) || /^[A-Za-z][A-Za-z0-9_]{3,31}$/.test(raw)) {
+    if (!ONLY && (/^\d{4,15}$/.test(raw) || /^[A-Za-z][A-Za-z0-9_]{3,31}$/.test(raw))) {
       const b = el('button', 'ghost', 'Найти «' + raw + '» в Telegram');
       b.onclick = async () => { b.disabled = true; say('Ищу…'); const d = await api('user_find', { q: raw }); b.disabled = false; if (!d.ok) { say(d.error || 'Не найден', true); return; } if (!helpPeople.some(p => p.id === d.id)) helpPeople.push({ id: d.id, name: d.name, n: 0 }); helped.add(d.id); $('help-q').value = ''; drawHelped(); saveAssist(); };
       more.push(b);
@@ -991,7 +993,7 @@ setInterval(() => { if ($('log-auto').checked && !document.hidden) loadLog(); },
 window.addEventListener('unhandledrejection', e => say('Ошибка страницы: ' + (e.reason && e.reason.message || e.reason), true));
 window.addEventListener('error', e => say('Ошибка страницы: ' + e.message, true));
 drawTabs();
-load().then(() => showTab(tabNow)).then(loadSettings).then(loadTemplates).then(loadDip).then(loadEleven).then(loadMainChats).then(() => showTab(tabNow)).then(() => ONLY || loadUsage()); setInterval(() => { if (!document.hidden) load(); }, 15000);
+load().then(() => showTab(tabNow)).then(loadSettings).then(loadTemplates).then(loadDip).then(loadEleven).then(loadMainChats).then(() => showTab(tabNow)).then(loadUsage); setInterval(() => { if (!document.hidden) load(); }, 15000);
 </script>
 </body>
 </html>

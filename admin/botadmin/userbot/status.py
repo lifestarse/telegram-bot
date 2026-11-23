@@ -47,7 +47,8 @@ def userbot_page():
 _UB_SET_TOKEN = _secrets.token_urlsafe(32)
 
 
-_UB_SET_API = {"state", "settings", "rule", "role", "persona", "templates", "template", "diplomacy", "say", "eleven", "main_chats", "listen"}
+_UB_SET_API = {"state", "settings", "rule", "role", "persona", "templates", "template", "diplomacy", "say", "eleven", "main_chats", "listen",
+               "assist", "usage", "log", "user_find", "browser/start", "browser/state", "browser/shot", "browser/act", "browser/stop"}
 try:
     _ext_admin._INTERNAL[_UB_SET_TOKEN] = _ext_admin.MAIN
     (_ext_admin.BOT / "instances" / _ext_admin.MAIN).mkdir(mode=0o700, exist_ok=True)

@@ -6,6 +6,7 @@ from pathlib import Path
 import hmac
 import json
 import os
+import re
 import subprocess
 
 
@@ -106,6 +107,18 @@ def _ordered_keys(env: dict) -> list[str]:
         if value and value not in out:
             out.append(value)
     return out
+
+
+def _owner_id(name: str, env: dict) -> str:
+    """Владелец экземпляра. У основного бота OWNER_IDS может не быть в .env: тогда действует значение из config.py."""
+    raw = env.get("OWNER_IDS", "")
+    if not raw and name == MAIN:
+        try:
+            found = re.search(r'getenv\("OWNER_IDS",\s*"([^"]*)"', (BOT / "config.py").read_text(encoding="utf-8"))
+            raw = found.group(1) if found else ""
+        except OSError:
+            raw = ""
+    return raw.split(",")[0].strip()
 
 
 def _svc(name: str) -> str:

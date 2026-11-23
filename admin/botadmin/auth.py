@@ -39,7 +39,7 @@ def state(token):
                      for u in env.get("USERBOT_DM_USERS", "").split(",") if u],
         "persona": persona.read_text(encoding="utf-8") if persona.exists() else "",
         "dm": env.get("USERBOT_DM", "1" if name == MAIN else "0") == "1",   # у основного бота личка включена по умолчанию
-        "assist": _assist_state(env),
+        "assist": _assist_state(env, name),
         "proxy": bool(env.get("USERBOT_PROXY")),
         "running": _running(name), "ready": _ready(name),
     })
