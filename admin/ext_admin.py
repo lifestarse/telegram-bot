@@ -1540,7 +1540,7 @@ def _day_limit(model: str, learned: dict, google: dict) -> int | None:
     Догадок по названию модели больше нет: неизвестный лимит лучше честно не показывать."""
     try:
         import sys
-        main = sys.modules.get("__main__")
+        main = sys.modules.get("userbot_routes")
         got = main._limit_for(main._QUOTA_ALIASES.get(model, model), google).get("rpd")
         if got is not None and int(got) > 0:
             return int(got)
@@ -1574,7 +1574,7 @@ def usage(token):
             con.close()
         except Exception:  # noqa: BLE001
             pass
-    main = sys.modules.get("__main__")
+    main = sys.modules.get("userbot_routes")
     try:
         google = main._google_models()   # один раз на запрос: при сбое Google страница не должна ждать на каждой строке
     except Exception:  # noqa: BLE001
