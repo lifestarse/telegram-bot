@@ -6,7 +6,8 @@ import re
 import time
 from .core import _data, _dir, _env_read, _env_write, _err, _instance, _json_file, _restart_if_running, bp
 from .people import _chat_key, _chat_list, _chosen_chats, _people
-from .settings_schema import ATTITUDE_NAMES, CHAT_FLAGS, ROLE_PRESETS, SETTINGS, _SET, _show, _store
+from .settings_schema import (ATTITUDE_NAMES, CHAT_FLAGS, MOD_COMMANDS, MOD_RULES_DEFAULT, ROLE_PRESETS, SETTINGS, _SET,
+                              _show, _store, mod_apply, mod_state)
 
 
 @bp.route("/ext/<token>/api/persona", methods=["POST"])
@@ -35,6 +36,7 @@ def _settings_state(name: str, env: dict) -> dict:
         style = _json_file(d / f"style_{key}.json", {})
         chats.append({"key": key, "title": c["title"],
                       "flags": {f: bool(style.get(f, dflt)) for f, _t, dflt in CHAT_FLAGS},
+                      "mod": mod_state(style),
                       "rules": [r.get("text", "") for r in _json_file(d / f"rules_{key}.json", [])],
                       "listen": [str(x) for x in style.get("listen", [])]})
     roles = _json_file(d / "roles.json", {})
@@ -47,6 +49,7 @@ def _settings_state(name: str, env: dict) -> dict:
                                            "value": _show(k, env.get(k))} for k, t, h, kind, lo, hi, _d in items]}
                    for g, items in SETTINGS],
         "chat_flags": [{"id": f, "title": t} for f, t, _d in CHAT_FLAGS],
+        "mod_commands": MOD_COMMANDS, "mod_rules_default": MOD_RULES_DEFAULT,
         "chats": chats,
         "roles": [{"id": pid, "name": names.get(pid, found.get(pid, "ID " + pid)), "text": roles.get(pid, ""),
                    "remember": int(remember.get(pid, 0) or 0), "attitude": attitudes.get(pid, -1)}
@@ -109,6 +112,7 @@ def settings_save(token):
         for flag, _t, _d in CHAT_FLAGS:
             if flag in flags:
                 style[flag] = bool(flags[flag])
+        mod_apply(style, flags)
         f.write_text(json.dumps(style, ensure_ascii=False))
     _restart_if_running(name)
     return jsonify({"ok": True})
