@@ -1,13 +1,13 @@
 aiofiles==24.1.0
-aiogram==3.15.0
+aiogram==3.34.0
 aiohappyeyeballs==2.7.1
-aiohttp==3.10.11
+aiohttp==3.14.4
 aiosignal==1.4.0
 annotated-types==0.8.0
 anyio==4.14.2
 attrs==26.1.0
-brotli==1.2.0
-certifi==2026.7.22
+brotli==1.2.1
+certifi==2026.10.18
 cffi==2.1.1
 charset-normalizer==3.4.9
 click==8.4.2
@@ -31,7 +31,7 @@ idna==3.18
 jiter==0.16.0
 lxml==6.1.1
 magic-filter==1.0.12
-multidict==6.7.1
+multidict==6.9.1
 numpy==2.5.4
 openai==2.53.0
 pillow==13.0.0
@@ -39,7 +39,7 @@ playwright==1.62.0
 primp==1.3.1
 propcache==0.5.2
 pyaes==1.6.1
-pyasn1==0.6.4
+pyasn1==0.6.5
 pyasn1_modules==0.4.2
 pycparser==3.0
 pydantic==2.9.2
@@ -48,9 +48,9 @@ pyee==13.0.1
 pyflakes==4.1.0
 pymorphy3==2.0.6
 pymorphy3-dicts-ru==2.4.417150.4580142
-pypdf==6.15.0
+pypdf==6.21.4
 python-docx==1.2.0
-python-dotenv==1.0.1
+python-dotenv==1.2.2
 python-socks==3.2.1
 qrcode==8.2
 requests==2.34.2
@@ -63,7 +63,7 @@ tenacity==9.1.4
 tqdm==4.70.0
 typing_extensions==4.16.0
 tzdata==2026.3
-urllib3==2.7.0
+urllib3==2.8.0
 websockets==16.1.1
-yarl==1.24.5
+yarl==1.25.1
 youtube-transcript-api==1.2.4
