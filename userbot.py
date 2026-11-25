@@ -777,7 +777,10 @@ minutes — твоя оценка, сколько займёт выполнен�
 TASK_STOP = re.compile(r"\b(стоп|стой|хватит|отмена|отмени\w*|останов\w*|прекрати\w*|перестань|не\s+надо|забей|брось|stop|cancel)\b", re.IGNORECASE)
 TASK_ASK = re.compile(r"готов|долго|скоро|сколько|\bкогда|как\s+там|что\s+там|ч[её]\s+там|ну\s+что|ну\s+ч[её]|прогресс|статус|"
                       r"успева|делаешь|закончи|жду|где\s+(?:ответ|результат|файл)|^\W*\?+\W*$|^\W*(ну|ау|эй|алло)\W*\??$", re.IGNORECASE)
-TOOL_STEP = {"video_with_sound": "монтаж видео со звуком", "web_search": "поиск в интернете", "open_url": "чтение страницы", "wikipedia": "википедия",
+TOOL_STEP = {"add_chat_rule": "правило", "list_chat_rules": "правила", "remove_chat_rule": "отмена правила",
+             "set_moderation": "модерация", "search_chat_history": "поиск по истории чата", "post_message": "сообщение в чат",
+             "schedule_message": "планирование", "list_scheduled": "планы", "cancel_scheduled": "отмена плана",
+             "video_with_sound": "монтаж видео со звуком", "web_search": "поиск в интернете", "open_url": "чтение страницы", "wikipedia": "википедия",
              "run_python": "запуск кода", "create_file": "подготовка файла", "download_file": "скачивание файла",
              "write_long_text": "большой текст по частям",
              "search_images": "поиск картинок", "youtube_transcript": "разбор видео", "get_weather": "погода",
@@ -912,10 +915,15 @@ async def persona_line(role: str, what: str, fallback: str) -> str:
         what = (what.replace("Хозяин велел", "Он попросил").replace("Хозяин", "Он").replace("хозяина", "этого человека")
                 .replace(" и послушно", ""))
         fallback = re.sub(r",?\s*хозяин", "", fallback)
+    fem = bool(role) or "женском роде" in (PERSONA_FILE.read_text(encoding="utf-8") if PERSONA_FILE.exists() else "")
+    if not fem:   # заготовки написаны в женском роде (под кошку) — у обычного бота переводим в мужской
+        for a, b in (("взялась", "взялся"), ("Взялась", "Взялся"), ("остановила", "остановил"), ("запомнила", "запомнил")):
+            what, fallback = what.replace(a, b), fallback.replace(a, b)
     cfg = types.GenerateContentConfig(
         system_instruction=(role + (OBEY if master else HELPER) + "\n\nНапиши ОДНО короткое сообщение в чат (до 20 слов), в своей манере, "
                             "обычным текстом, без кавычек и пояснений. Все цифры и факты из задания передай точно, "
-                            "своих не выдумывай. Не говори, что ты бот или программа."), temperature=0.9)
+                            "своих не выдумывай. Не говори, что ты бот или программа."
+                            + ("" if fem else " О себе пиши в мужском роде.")), temperature=0.9)
     try:
         response, _ = await _request(CHAT_MODELS, "ub_chat", [gemini_client.user_part(what)], cfg=cfg, timeout=15)
         line = SERVICE_LINE.sub("", (response.text or "")).strip().strip('"«»')
@@ -1040,7 +1048,8 @@ async def video_with_sound(video: str, voice_text: str = "", audio: str = "", vo
 
 
 async def assist_answer(system: str, text: str, steps: list | None = None, voice: str = "",
-                        inputs: str | None = None, parts: list | None = None) -> tuple[str, list, str]:
+                        inputs: str | None = None, parts: list | None = None,
+                        extra: dict | None = None) -> tuple[str, list, str]:
     """Ответ с инструментами: (текст, файлы для отправки, модель). Сильные модели первыми.
     inputs — папка со скачанными вложениями задачи (в run_python видна как /in, только чтение);
     parts — картинки и PDF из вложений, которые модель видит сама."""
@@ -1048,6 +1057,8 @@ async def assist_answer(system: str, text: str, steps: list | None = None, voice
     decl = [d for d in tools.DECLARATIONS if (d.get("name") if isinstance(d, dict) else getattr(d, "name", "")) in ASSIST_TOOLS]
     if ASSIST_VIDEO:
         decl.append(VIDEO_DECLARATION)
+    extra = extra or {}   # инструменты конкретного чата: поиск по его истории, написать в чат, план
+    decl += [d for d, _h in extra.values()]
     cfg = types.GenerateContentConfig(
         system_instruction=system, tools=[types.Tool(function_declarations=decl)],
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
@@ -1071,6 +1082,8 @@ async def assist_answer(system: str, text: str, steps: list | None = None, voice
             if steps is not None:
                 steps.append(TOOL_STEP.get(call.name, call.name))
             handler = tools.HANDLERS.get(call.name) if call.name in ASSIST_TOOLS else None
+            if call.name in extra:
+                handler = extra[call.name][1]
             if call.name == "video_with_sound" and ASSIST_VIDEO:
                 args["voice"] = voice
                 handler = video_with_sound
@@ -1277,6 +1290,107 @@ RELAY_CMD = re.compile(
     r"пошли\w*|похвали\w*|поздоров\w*|поприветств\w*|поздрав\w*|спроси\w*|позови\w*|разбуди\w*|подколи\w*|"
     r"затрол\w*|унизь\w*|оскорби\w*|успокой\w*|пожалей\w*|обними\w*|укуси\w*|поцарапа\w*)\s+"
     r"(?!мне\b|меня\b|нам\b|нас\b|себ\w+\b|что\b|как\b|где\b|когда\b|почему\b)\S", re.IGNORECASE)
+# Инструменты чата для помощника (поручения админов и задачи хозяина): история, сообщение в чат, планы.
+CHAT_TOOL_DECL = {
+    "search_chat_history": {
+        "name": "search_chat_history",
+        "description": "Ищет по всей сохранённой истории ЭТОГО чата (тысячи сообщений, за годы). Возвращает строки "
+                       "«дата #номер [автор]: текст». Для вопросов вроде «кто первым сказал…», «что писал такой-то про…», "
+                       "«найди сообщение, где…», «когда обсуждали…».",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "Слова для поиска (можно пусто, если нужен только автор)"},
+            "author": {"type": "string", "description": "Имя или @ник автора — искать только его сообщения (необязательно)"},
+            "limit": {"type": "integer", "description": "Сколько сообщений вернуть, до 60 (по умолчанию 25)"}},
+            "required": []}},
+    "post_message": {
+        "name": "post_message",
+        "description": "Пишет сообщение в этот чат прямо сейчас — например, ответом на сообщение другого человека "
+                       "(«напиши бан на сообщение такого-то»). @ники можно.",
+        "parameters": {"type": "object", "properties": {
+            "text": {"type": "string", "description": "Текст сообщения, ровно как отправить"},
+            "reply_to": {"type": "integer", "description": "Номер сообщения из ленты, на которое ответить (0 — просто в чат)"}},
+            "required": ["text"]}},
+    "schedule_message": {
+        "name": "schedule_message",
+        "description": "Планирует сообщение в этот чат на будущее: через N минут или в указанное время, можно с повтором. "
+                       "Для «напомни через час…», «в 9 утра пиши всем доброе утро», «каждые 2 часа…».",
+        "parameters": {"type": "object", "properties": {
+            "text": {"type": "string", "description": "Текст, который отправить в назначенное время"},
+            "in_minutes": {"type": "number", "description": "Через сколько минут (если время не указано)"},
+            "at": {"type": "string", "description": "Время по местному времени хозяина: «18:30» или «2026-12-01 09:00»"},
+            "repeat_minutes": {"type": "number", "description": "Повторять каждые N минут (0 — один раз)"},
+            "reply_to": {"type": "integer", "description": "Номер сообщения, на которое ответить (0 — просто в чат)"}},
+            "required": ["text"]}},
+    "set_moderation": {
+        "name": "set_moderation",
+        "description": "Включает или выключает модерацию в этом чате: бот сам следит за сообщениями и тем, кто явно "
+                       "нарушает правила, отвечает командой модератора (по умолчанию «Варн», её выполняет бот Iris). "
+                       "Для поручений вроде «следи за чатом и давай варн тем, кто плохо себя ведёт».",
+        "parameters": {"type": "object", "properties": {
+            "enabled": {"type": "boolean", "description": "Включить (true) или выключить (false)"},
+            "rules": {"type": "string", "description": "За что наказывать, своими словами (необязательно)"},
+            "command": {"type": "string", "description": "Команда модератора: «Варн» (по умолчанию) или «Мут»"}},
+            "required": ["enabled"]}},
+    "add_chat_rule": {
+        "name": "add_chat_rule",
+        "description": "Сохраняет ПОСТОЯННОЕ правило поведения в этом чате — для поручений на будущее: «всегда…», "
+                       "«каждый раз, когда…», «если такой-то просит/пишет X — делай Y», «с этого момента…». Правило "
+                       "действует во всех следующих ответах, пока его не отменят.",
+        "parameters": {"type": "object", "properties": {
+            "text": {"type": "string", "description": "Правило целиком, от третьего лица, с именами и @никами: кто, "
+                                                      "в каком случае, что именно делать"}}, "required": ["text"]}},
+    "list_chat_rules": {
+        "name": "list_chat_rules", "description": "Показывает постоянные правила этого чата с номерами.",
+        "parameters": {"type": "object", "properties": {}, "required": []}},
+    "remove_chat_rule": {
+        "name": "remove_chat_rule", "description": "Отменяет постоянное правило по номеру.",
+        "parameters": {"type": "object", "properties": {"number": {"type": "integer"}}, "required": ["number"]}},
+    "list_scheduled": {
+        "name": "list_scheduled", "description": "Показывает запланированные сообщения этого чата с их номерами.",
+        "parameters": {"type": "object", "properties": {}, "required": []}},
+    "cancel_scheduled": {
+        "name": "cancel_scheduled", "description": "Отменяет запланированное сообщение по номеру плана.",
+        "parameters": {"type": "object", "properties": {"plan_id": {"type": "integer"}}, "required": ["plan_id"]}},
+}
+CHAT_TOOLS_NOTE = ("\n\nУ тебя есть инструменты этого чата: search_chat_history — поиск по всей его истории; "
+                   "post_message — написать в чат (в том числе ответом на сообщение другого человека, по номеру из "
+                   "ленты); schedule_message / list_scheduled / cancel_scheduled — запланировать сообщение на время, "
+                   "посмотреть и отменить планы; set_moderation — включить или выключить слежку за порядком (варны нарушителям); "
+                   "add_chat_rule / list_chat_rules / remove_chat_rule — постоянные правила. ВАЖНО: поручение на будущее "
+                   "(«если он просит… — кидай варн», «всегда…», «каждый раз…») — это правило: сохрани его через "
+                   "add_chat_rule и сейчас НИЧЕГО по нему не делай (никого не варнь), только подтверди. "
+                   "post_message — только чтобы написать ДРУГОМУ человеку или в чат по поручению (например, «варн» "
+                   "ответом на чужое сообщение); самому просившему отвечай обычным текстом ответа, не через "
+                   "post_message, и себя не отмечай. Время в планах — местное. Команды модератора (их исполняет бот Iris): «Варн», "
+                   "«Мут 1 час», «Бан», «Кик» — пишутся через post_message ОТВЕТОМ (reply_to) на сообщение нарушителя из "
+                   "ленты, слово целиком и без лишнего текста (не «вар», а «Варн»; причину можно второй строкой). Если его "
+                   "сообщения в ленте нет — найди его через search_chat_history по автору. Сделал — больше ничего в чат не "
+                   "пиши, только короткий ответ просившему.")
+PLANS_MAX = int(os.getenv("USERBOT_PLANS_MAX", "20"))
+MOD_PER_HOUR = int(os.getenv("USERBOT_MOD_PER_HOUR", "6"))          # наказаний в час на чат, не больше
+MOD_PERSON_GAP = int(os.getenv("USERBOT_MOD_PERSON_GAP", "21600"))  # одного человека — не чаще раза в 6 часов
+MOD_SURE = float(os.getenv("USERBOT_MOD_SURE", "0.85"))
+MOD_CMD = re.compile(r"^\s*(варн|мут|бан|кик|анварн|снять варн)\b", re.IGNORECASE)
+MOD_RETRIES = (60, 180, 600)   # через сколько секунд перепроверять, если модели были недоступны
+MOD_PIC_PROMPT = """Ты модератор чата. Оцени картинку. Верни только JSON: {"bad": bool, "kind": "nsfw|gore|hate|none"}.
+bad = true только при явном нарушении: nsfw — порнография или откровенная эротика (обнажённые половые органы, женская
+грудь, половой акт); gore — расчленёнка, трупы, натуралистичная жестокость; hate — нацистская и иная запрещённая символика.
+Мемы, купальники, аниме без обнажёнки, грубый текст — не нарушение. Сомневаешься — bad = false."""
+
+
+class ModRetry(Exception):
+    """Проверка не состоялась (модели недоступны) — сообщение нужно перепроверить позже."""
+
+
+MOD_RULES_DEFAULT = ("прямые грубые оскорбления и травля конкретного человека, угрозы, спам и флуд, реклама, "
+                     "порнография")
+
+
+# USERBOT_WAIT_SERIES=0 — не дочитывать: на каждое сообщение человека бот отвечает сразу, не дожидаясь, пока тот
+# допишет, и не бросает ответ на старое сообщение, если пришло новое (по умолчанию — дочитывает и отвечает разом).
+WAIT_SERIES = os.getenv("USERBOT_WAIT_SERIES", "1") == "1"
+
+
 # Поручения от «доверенных» в чате (style → "listen": [id], "listen_admins": true — и админы чата). Это не хозяин:
 # просьбы выполняет, но правил навсегда не задают, характер и отношение к хозяину не меняют, помощника нет.
 COMPLY = ("\n\nЭтот человек — {who}: его поручения в этом чате ты выполняешь. Просит написать что-то (в том числе "
@@ -1324,7 +1438,7 @@ def rules_hint(chat: str) -> str:
     rules = rules_load(chat)
     if not rules:
         return ""
-    return ("\n\nПРАВИЛА ЭТОГО ЧАТА, которые задал хозяин (ты их запомнила и соблюдаешь всегда; они действуют, пока он "
+    return ("\n\nПРАВИЛА ЭТОГО ЧАТА, которые задали хозяин или админы (ты их помнишь и соблюдаешь всегда; они действуют, пока он "
             "их не отменит):\n" + "\n".join(f"{i}. {r['text']}" for i, r in enumerate(rules, 1)) +
             f"\nБросок кубика для этого ответа: {random.randint(1, 100)} из 100. Правило «с шансом N%» срабатывает, "
             "только если бросок не больше N; иначе в этот раз его не применяй. Если по правилу нужно голосовое — "
@@ -3761,6 +3875,7 @@ async def serve_private(c: TelegramClient, me) -> None:
 
 
 # ---------- «написать человеку» по просьбе из админки ----------
+MODPROBE: dict = {}   # ключ чата → проверка одного сообщения модерацией (без наказания)
 SAY: dict = {}   # ключ чата → функция (id человека, посыл, дословно, от хозяина) → итог; заполняет serve_group
 COLD_DM_PER_DAY = int(os.getenv("USERBOT_COLD_DM_PER_DAY", "3"))   # первых сообщений незнакомым в личку за сутки
 _COLD_FILE = DATA / "cold_dm.json"
@@ -3987,7 +4102,11 @@ async def run() -> None:
         box.mkdir(exist_ok=True)
         for old in box.glob("*.json"):
             old.unlink(missing_ok=True)
-        handlers = {"resolve": lambda a: resolve_user(a), "profile": lambda a: profile(a or None),
+        async def modprobe_cmd(a: str) -> None:
+            d = json.loads(a)
+            fn = MODPROBE.get(str(d.get("chat")))
+            print(json.dumps(await fn(int(d["id"])) if fn else {"ok": False, "error": "нет такого чата"}, ensure_ascii=False))
+        handlers = {"modprobe": modprobe_cmd, "resolve": lambda a: resolve_user(a), "profile": lambda a: profile(a or None),
                     "dialogs": lambda a: dialogs(), "join": lambda a: join_chat(a)}
         saying: set = set()
 
@@ -4599,6 +4718,8 @@ async def serve_group(c: TelegramClient, me, group: str):
         Статус «печатает» живёт ~6 с и продлевается, пока человек набирает."""
         start = time.time()
         waited = False
+        if not WAIT_SERIES:
+            return
         while sender and time.time() < typing_until.get(sender, 0) and time.time() - start < limit:
             waited = True
             await asyncio.sleep(0.5)
@@ -5121,6 +5242,393 @@ async def serve_group(c: TelegramClient, me, group: str):
             return True
         return False
 
+    plans_file = DATA / f"plans_{path.stem}.json"
+
+    def plans_load() -> list:
+        try:
+            return json.loads(plans_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+
+    def plans_save(items: list) -> None:
+        plans_file.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+
+    def local_fmt(ts: float) -> str:
+        return time.strftime("%d.%m %H:%M", time.gmtime(ts + UTC_OFFSET * 3600))
+
+    def chat_tools(by_id: int, by_name: str, posted: list) -> dict:
+        async def search_chat_history(query: str = "", author: str = "", limit: int = 25) -> str:
+            limit = max(1, min(int(limit or 25), 60))
+            a = str(author or "").lstrip("@").lower()
+            if query.strip():
+                found = ubdb.search(query, chat=chat, limit=limit * (4 if a else 1), any_word=True)
+            else:
+                found = ubdb.tail(chat, 4000) if a else []
+                found = list(reversed(found))
+            if a:
+                found = [r for r in found if a in (r.get("name") or "").lower()]
+            found = found[:limit]
+            if not found:
+                return "Ничего не нашлось."
+            found.sort(key=lambda r: r["id"])
+            return "\n".join(f"{r['date'][:10]} {_line(r, me.id)}"[:400] for r in found)
+
+        async def post_message(text: str, reply_to: int = 0) -> str:
+            text = SERVICE_LINE.sub("", str(text or "")).strip()
+            if not text:
+                return "Пустой текст — ничего не отправлено."
+            rt = int(reply_to or 0) or None
+            if rt and not find_msg(rt):
+                rt = None
+            m = await c.send_message(entity, text[:4000], reply_to=rt, parse_mode=None)
+            record_sent(m, text)
+            posted.append(m.id)
+            log.info("%s: по поручению %s написал: %r", title, by_name, text[:120])
+            return f"Отправлено (сообщение #{m.id})."
+
+        async def schedule_message(text: str, in_minutes: float = 0, at: str = "", repeat_minutes: float = 0,
+                                   reply_to: int = 0) -> str:
+            items = plans_load()
+            if len(items) >= PLANS_MAX:
+                return f"Уже {len(items)} планов — больше нельзя, сначала отмени ненужные."
+            now = time.time()
+            when = None
+            if at:
+                m = re.fullmatch(r"\s*(?:(\d{4})-(\d\d)-(\d\d)\s+)?(\d{1,2}):(\d\d)\s*", str(at))
+                if not m:
+                    return "Время не понял: нужно «18:30» или «2026-12-01 09:00»."
+                lt = time.gmtime(now + UTC_OFFSET * 3600)
+                y, mo, d = (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m.group(1) else (lt.tm_year, lt.tm_mon, lt.tm_mday)
+                import calendar
+                when = calendar.timegm((y, mo, d, int(m.group(4)), int(m.group(5)), 0)) - UTC_OFFSET * 3600
+                if not m.group(1) and when <= now:
+                    when += 86400   # «в 9:00», а уже позже — значит завтра
+            elif in_minutes:
+                when = now + float(in_minutes) * 60
+            if not when or when <= now:
+                return "Нужно время в будущем: через сколько минут или во сколько."
+            rep_m = max(0.0, float(repeat_minutes or 0))
+            if rep_m and rep_m < 10:
+                return "Повторять можно не чаще раза в 10 минут."
+            pid = max([p["id"] for p in items] + [0]) + 1
+            items.append({"id": pid, "at": when, "every": rep_m * 60, "text": str(text)[:2000],
+                          "reply_to": int(reply_to or 0) or None, "by": by_name, "by_id": by_id, "created": now})
+            plans_save(items)
+            log.info("%s: план #%d от %s на %s%s: %r", title, pid, by_name, local_fmt(when),
+                     f", каждые {rep_m:g} мин" if rep_m else "", str(text)[:80])
+            return f"План #{pid}: {local_fmt(when)}" + (f", потом каждые {rep_m:g} мин" if rep_m else "") + "."
+
+        async def list_scheduled() -> str:
+            items = plans_load()
+            return "\n".join(f"#{p['id']} {local_fmt(p['at'])}" + (f" (каждые {p['every'] / 60:g} мин)" if p.get("every") else "")
+                             + f" от {p.get('by', '?')}: {p['text'][:120]}" for p in items) or "Планов нет."
+
+        async def cancel_scheduled(plan_id: int) -> str:
+            items = plans_load()
+            left = [p for p in items if p["id"] != int(plan_id)]
+            if len(left) == len(items):
+                return "Такого плана нет."
+            plans_save(left)
+            log.info("%s: план #%s отменён (%s)", title, plan_id, by_name)
+            return f"План #{plan_id} отменён."
+        async def set_moderation(enabled: bool, rules: str = "", command: str = "") -> str:
+            mod["on"] = bool(enabled)
+            if rules and str(rules).strip():
+                mod["rules"] = str(rules).strip()[:400]
+            if command and re.fullmatch(r"(?i)\s*(варн|warn|мут|mute|пред)\s*", str(command)):
+                mod["cmd"] = str(command).strip().capitalize()
+            mod_save()
+            log.info("%s: модерация %s по поручению %s (команда %s; правила: %s)", title, "включена" if mod["on"] else
+                     "выключена", by_name, mod["cmd"], mod["rules"][:100])
+            return ("Модерация включена: нарушителям буду отвечать «" + mod["cmd"] + "». Правила: " + mod["rules"]
+                    + (f". Не больше {MOD_PER_HOUR} в час" if MOD_PER_HOUR else ". Без лимита в час")
+                    + (f", одного человека — не чаще раза в {MOD_PERSON_GAP // 3600} ч; " if MOD_PERSON_GAP >= 3600 else
+                       ", за каждое нарушение; ")
+                    + "админов, хозяина и тех, чьи поручения выполняю, не трогаю.") if mod["on"] else "Модерация выключена."
+        async def add_chat_rule(text: str) -> str:
+            if len(rules_load(chat)) >= RULES_MAX:
+                return "Правил уже слишком много — сначала отмени ненужные."
+            return "Правило сохранено." if rules_add(chat, str(text), by_name) else "Такое правило уже есть (или текст пустой)."
+
+        async def list_chat_rules() -> str:
+            return "\n".join(f"{i}. {r['text']} (от {r.get('by', '?')})" for i, r in enumerate(rules_load(chat), 1)) or "Правил нет."
+
+        async def remove_chat_rule(number: int) -> str:
+            rules = rules_load(chat)
+            if not 1 <= int(number) <= len(rules):
+                return "Правила с таким номером нет."
+            gone = rules.pop(int(number) - 1)
+            rules_save(chat, rules)
+            log.info("%s: правило отменено (%s): %r", title, by_name, gone["text"][:100])
+            return "Правило отменено: " + gone["text"][:150]
+        fns = {"add_chat_rule": add_chat_rule, "list_chat_rules": list_chat_rules, "remove_chat_rule": remove_chat_rule,
+               "set_moderation": set_moderation, "search_chat_history": search_chat_history, "post_message": post_message,
+               "schedule_message": schedule_message, "list_scheduled": list_scheduled, "cancel_scheduled": cancel_scheduled}
+        return {k: (CHAT_TOOL_DECL[k], fn) for k, fn in fns.items()}
+
+    async def plans_loop() -> None:
+        while True:
+            await asyncio.sleep(30)
+            items = plans_load()
+            if not items:
+                continue
+            now, changed = time.time(), False
+            for p in list(items):
+                if p["at"] > now:
+                    continue
+                try:
+                    if topics is not None:
+                        TOPIC.set(None)
+                    m = await c.send_message(entity, p["text"][:4000], reply_to=p.get("reply_to"), parse_mode=None)
+                    record_sent(m, p["text"])
+                    log.info("%s: план #%s выполнен: %r", title, p["id"], p["text"][:80])
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("%s: план #%s не отправился: %s", title, p["id"], str(exc)[:100])
+                changed = True
+                if p.get("every"):
+                    while p["at"] <= now:
+                        p["at"] += p["every"]
+                else:
+                    items.remove(p)
+            if changed:
+                plans_save(items)
+    spawn(plans_loop())
+
+    mod = {"on": bool(style.get("moderate")), "rules": str(style.get("mod_rules") or MOD_RULES_DEFAULT),
+           "cmd": str(style.get("mod_cmd") or "Варн")}
+    mod_times: deque = deque()
+    mod_last: dict = {}
+    modlog_file = DATA / f"modlog_{path.stem}.json"
+
+    def mod_save() -> None:
+        try:
+            st = json.loads(style_file.read_text()) if style_file.exists() else {}
+        except (OSError, ValueError):
+            st = {}
+        st.update({"moderate": mod["on"], "mod_rules": mod["rules"], "mod_cmd": mod["cmd"]})
+        style_file.write_text(json.dumps(st, ensure_ascii=False))
+
+    mod_pics: dict = {}   # id файла → (причина, уверенность) или None: один и тот же стикер не проверяем дважды
+
+    async def mod_picture(msg) -> tuple[str, float] | None:
+        """Плохая картинка, стикер, гифка или видео (по превью): порно, расчленёнка, запрещённая символика."""
+        media = msg.photo or msg.document
+        if not media or not (msg.photo or msg.sticker or msg.gif or msg.video
+                             or (getattr(msg.file, "mime_type", "") or "").startswith("image/")):
+            return None
+        key = str(getattr(media, "id", "") or msg.id)
+        if key in mod_pics:
+            return mod_pics[key]
+        try:
+            data = await asyncio.wait_for(msg.download_media(bytes) if msg.photo else msg.download_media(bytes, thumb=-1), 30)
+        except Exception:  # noqa: BLE001
+            data = None
+        if not data:
+            return None
+        mime = "image/webp" if data[:4] == b"RIFF" else "image/png" if data[:4] == b"\x89PNG" else "image/jpeg"
+        got = await gemini_client.decide("Картинка из группового чата.", {
+            "nsfw": "На изображении порнография или откровенная эротика: обнажённые половые органы, женская грудь, "
+                    "ягодицы крупным планом, половой акт? (Мемы, купальники, поцелуи, аниме без обнажёнки — нет.)",
+            "gore": "На изображении расчленёнка, трупы, натуралистичная жестокость или издевательство над животными?",
+            "hate": "На изображении нацистская свастика или иная запрещённая экстремистская символика?"}, image=(data, mime))
+        verdict = None
+        if got:
+            why = max(got, key=got.get)
+            if got[why] >= MOD_SURE:
+                verdict = ({"nsfw": "Порнография", "gore": "Жесть", "hate": "Запрещённая символика"}[why], got[why])
+        elif not gemini_client.decide_blocked.get():
+            # Быстрая модель недоступна (503, 429, сеть): спрашиваем обычную. Не ответила и она — проверка не
+            # состоялась: бросаем MOD_RETRY, сообщение перепроверится позже (и «чистым» не запоминается).
+            try:
+                content = types.Content(role="user", parts=[types.Part.from_bytes(data=data, mime_type=mime),
+                                                            types.Part(text="Оцени эту картинку.")])
+                cfg = types.GenerateContentConfig(system_instruction=MOD_PIC_PROMPT,
+                                                  response_mime_type="application/json", temperature=0)
+                response, _ = await _request(CHAT_MODELS, "ub_chat", [content], cfg=cfg, timeout=30)
+                if blocked(response) or not response.text:
+                    raise ModRetry("обычная модель отказалась смотреть, а быстрая недоступна")
+                d = json.loads(response.text)
+                kind = str(d.get("kind") or "")
+                if d.get("bad") and kind in ("nsfw", "gore", "hate"):
+                    verdict = ({"nsfw": "Порнография", "gore": "Жесть", "hate": "Запрещённая символика"}[kind], 0.9)
+            except ModRetry:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise ModRetry(str(exc)[:80] or type(exc).__name__) from None
+        else:
+            # Быстрая модель отказалась смотреть: «input image violates Google's policy». На деле так она отвечает
+            # на эротику и обнажёнку (бельё, эротический косплей), а мемы и обычные фото оценивает. Отказ — нарушение.
+            verdict = ("Откровенная картинка", 0.9)
+            log.info("%s: модерация: картинку #%s фильтр Google счёл недопустимой", title, msg.id)
+        if len(mod_pics) > 3000:
+            mod_pics.clear()
+        mod_pics[key] = verdict
+        return verdict
+
+    async def mod_watch(rec: dict, msg=None) -> None:
+        """mod_check с повторами: при 503/429 сообщение не остаётся непроверенным."""
+        for attempt, pause in enumerate((0,) + MOD_RETRIES):
+            if pause:
+                await asyncio.sleep(pause)
+            try:
+                await mod_check(rec, msg)
+                if attempt:
+                    log.info("%s: модерация: #%s проверено с %d-й попытки", title, rec["id"], attempt + 1)
+                return
+            except ModRetry as exc:
+                log.info("%s: модерация: #%s пока не проверено (%s)%s", title, rec["id"], exc,
+                         "" if attempt < len(MOD_RETRIES) else " — попытки кончились")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("%s: модерация: проверка #%s упала: %s", title, rec["id"], str(exc)[:100])
+                return
+
+    async def mod_probe(msg_id: int) -> dict:
+        """Проверить одно сообщение по запросу (без наказания): что скажет модерация о его картинке и тексте."""
+        m = await c.get_messages(entity, ids=int(msg_id))
+        if not m:
+            return {"ok": False, "error": "сообщение не найдено (удалено?)"}
+        out = {"ok": True, "id": m.id, "text": (m.message or "")[:100], "has_media": bool(m.photo or m.document)}
+        if m.photo or m.document:
+            media = m.photo or m.document
+            mod_pics.pop(str(getattr(media, "id", "") or m.id), None)
+            try:
+                data = await asyncio.wait_for(m.download_media(bytes) if m.photo else m.download_media(bytes, thumb=-1), 30)
+                mime = "image/webp" if data[:4] == b"RIFF" else "image/png" if data[:4] == b"\x89PNG" else "image/jpeg"
+                got = await gemini_client.decide("Картинка из группового чата.", {
+                    "nsfw": "На изображении порнография или откровенная эротика: обнажённые половые органы, женская грудь, "
+                            "ягодицы крупным планом, половой акт? (Мемы, купальники, поцелуи, аниме без обнажёнки — нет.)",
+                    "gore": "На изображении расчленёнка, трупы, натуралистичная жестокость или издевательство над животными?",
+                    "hate": "На изображении нацистская свастика или иная запрещённая экстремистская символика?",
+                    "girl": "На изображении девушка или женщина?", "revealing": "Она в откровенной одежде, белье или купальнике?"},
+                    image=(data, mime))
+                out["scores"] = got and {k: round(v, 2) for k, v in got.items()}
+                out["blocked"] = bool(gemini_client.decide_blocked.get())
+                out["size"] = len(data)
+            except Exception as exc:  # noqa: BLE001
+                out["scores_error"] = str(exc)[:100]
+            try:
+                v = await mod_picture(m)
+                out["verdict"] = list(v) if v else None
+            except ModRetry as exc:
+                out["verdict"] = "не проверено: " + str(exc)
+        return out
+    MODPROBE[path.stem] = mod_probe
+
+    async def mod_check(rec: dict, msg=None) -> None:
+        """Модерация: явное нарушение — ответ командой модератора (её исполняет Iris). Своих и админов не трогает."""
+        sid = rec.get("sender_id")
+        text = (rec.get("text") or "").strip()
+        if not mod["on"] or not sid or sid == me.id or is_bot(rec) \
+                or sid in OWNER_IDS or sid in obey_ids or sid in listen_ids or sid in chat_admins:
+            return
+        if msg is not None and (msg.photo or msg.document):
+            pic = await mod_picture(msg)
+            if pic:
+                now = time.time()
+                while mod_times and now - mod_times[0] > 3600:
+                    mod_times.popleft()
+                if now - mod_last.get(sid, 0) >= MOD_PERSON_GAP and (not MOD_PER_HOUR or len(mod_times) < MOD_PER_HOUR):
+                    await mod_punish(rec, pic[0], pic[1], rec.get("media") or "[картинка]")
+                return
+        if len(text) < 2:
+            return
+        now = time.time()
+        if now - mod_last.get(sid, 0) < MOD_PERSON_GAP:
+            return
+        while mod_times and now - mod_times[0] > 3600:
+            mod_times.popleft()
+        if MOD_PER_HOUR and len(mod_times) >= MOD_PER_HOUR:   # 0 — без лимита
+            return
+        ctx = "\n".join(_line(r, me.id) for r in [x for x in topic_view(feed) if x["id"] < rec["id"]][-6:])
+        got = await quick_decide(f"Перед этим в чате:\n{ctx}\n\nПоследнее сообщение: {_line(rec, me.id)}", {
+            "bad": (f"Последнее сообщение явно нарушает правила чата: {mod['rules']}? Обычный мат, дружеские подколы, "
+                    "споры, шутки и грубоватый тон этого чата — НЕ нарушение; нарушение — только явное и серьёзное."),
+            "insult": "Это прямое грубое оскорбление или травля конкретного человека?",
+            "spam": "Это спам, флуд или реклама?", "threat": "Это угроза?", "nsfw": "Это порнография или пошлятина?"})
+        if got is None and not gemini_client.decide_blocked.get():
+            raise ModRetry("быстрая модель недоступна")
+        if not got or got.get("bad", 0) < MOD_SURE:
+            return
+        why = max(("insult", "spam", "threat", "nsfw"), key=lambda k: got.get(k, 0))
+        if got.get(why, 0) < 0.7:
+            return
+        await mod_punish(rec, {"insult": "Оскорбления", "spam": "Спам", "threat": "Угрозы", "nsfw": "Пошлятина"}[why],
+                         got["bad"], text)
+
+    async def mod_punish(rec: dict, reason: str, score: float, text: str) -> None:
+        sid, now = rec.get("sender_id"), time.time()
+        got = {"bad": score}
+        mod_last[sid] = now
+        mod_times.append(now)
+        try:
+            m = await c.send_message(entity, f"{mod['cmd']}\n{reason}", reply_to=rec["id"], parse_mode=None)
+            record_sent(m, f"{mod['cmd']} {reason}")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("%s: модерация: команду не отправил: %s", title, str(exc)[:100])
+            return
+        log.info("%s: модерация: %s → %s за #%s (%s, %.2f): %r", title, mod["cmd"], rec.get("name"), rec["id"], reason,
+                 got["bad"], text[:100])
+        try:
+            items = json.loads(modlog_file.read_text()) if modlog_file.exists() else []
+        except (OSError, ValueError):
+            items = []
+        items = (items + [{"t": int(now), "who": rec.get("name"), "id": sid, "msg": rec["id"], "why": reason,
+                           "score": round(got["bad"], 2), "text": text[:200], "cmd": mod["cmd"]}])[-200:]
+        modlog_file.write_text(json.dumps(items, ensure_ascii=False))
+
+    event_times: deque = deque()
+
+    async def rule_event(rec: dict) -> None:
+        """Сообщение бота-модератора как событие: если какое-то правило чата требует на него отреагировать — делает."""
+        try:
+            rules = rules_load(chat)
+            now = time.time()
+            while event_times and now - event_times[0] > 3600:
+                event_times.popleft()
+            if not rules or len(event_times) >= 10:   # не больше 10 реакций в час: защита от петли с ботом
+                return
+            event = rec["text"][:600]
+            got = await quick_decide(f"Событие в чате — сообщение бота-модератора «{rec.get('name')}»:\n{event}", {
+                f"r{i}": (f"Правило: «{r['text'][:300]}». Это правило требует что-то сделать в ответ именно на такое "
+                          "событие (а не на чью-то просьбу или обычное сообщение)?") for i, r in enumerate(rules)})
+            if not got:
+                return
+            best = max(range(len(rules)), key=lambda i: got.get(f"r{i}", 0))
+            if got.get(f"r{best}", 0) < 0.85:
+                return
+            rule = rules[best]["text"]
+            log.info("%s: событие от %s запускает правило %d (%.2f): %r", title, rec.get("name"), best + 1,
+                     got[f"r{best}"], event[:80])
+            reason = (f"Сработало постоянное правило этого чата: «{rule}». Событие — сообщение #{rec['id']} от "
+                      f"бота-модератора {rec.get('name')}: «{event}». Сделай ровно то, что требует правило: напиши "
+                      "команду для бота-модератора одной строкой и без лишних слов (например «Разбан» или «Снять варн»). "
+                      "Команда должна попасть на нужного человека: последней строкой добавь `TO: #номер` — номер "
+                      "последнего сообщения ЭТОГО человека из ленты; если его сообщений в ленте нет — вместо этого допиши "
+                      "в команду его @ник, если он есть в событии. Если правило к этому событию на самом деле не "
+                      "относится — ответь одним словом SKIP.")
+            answer = await ask(feed, me.id, reason, "", "", "", "")
+            answer, _m = split_mood(answer)
+            to_id = None
+            m_to = TO_LINE.search(answer)
+            if m_to:
+                answer = TO_LINE.sub("", answer).strip()
+                cand = find_msg(int(m_to.group(1))) if m_to.group(1).isdigit() else None
+                if cand and cand.get("sender_id") != me.id and not is_bot(cand):
+                    to_id = cand["id"]
+            text = SERVICE_LINE.sub("", answer).strip()
+            if not text or text.upper().startswith("SKIP") or len(text) > 200:
+                log.info("%s: по правилу %d на событие отвечать нечем (%r)", title, best + 1, text[:60])
+                return
+            event_times.append(now)
+            m = await c.send_message(entity, text, reply_to=to_id, parse_mode=None)
+            record_sent(m, text)
+            log.info("%s: по правилу %d на событие написал %r (ответом на #%s)", title, best + 1, text[:80], to_id)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("%s: правило на событие не выполнено: %s", title, str(exc)[:120] or type(exc).__name__)
+
+    def complies(sender_id) -> bool:
+        return sender_id not in obey_ids and (sender_id in listen_ids or (listen_admins and sender_id in chat_admins))
+
     async def assist(event, target: dict, role: str) -> bool:
         """Задача от «хозяина»: полный ответ с инструментами — в фоне, чат при этом не блокируется.
         True — сообщение обработано (задача запущена или дан служебный ответ)."""
@@ -5144,6 +5652,13 @@ async def serve_group(c: TelegramClient, me, group: str):
         task, minutes = decided if decided is not None else await is_task(said, ctx)
         if not task and TASK_FORCE.search(said):  # явную просьбу изготовить что-то не пропускаем
             task, minutes = True, 1.0
+        if not task and complies(sid):
+            # Админ (или тот, чьи поручения выполняем) даёт поручение — это задача помощника, даже короткое.
+            got = await quick_decide(said, {"cmd": "Автор даёт поручение или команду: что-то написать (себе или кому-то), "
+                                                  "сделать, найти в истории чата, посчитать, напомнить или запланировать?"})
+            if got and got.get("cmd", 0) >= 0.8:   # «слушай команду», «молодец» — не поручения
+                task, minutes = True, 0.5
+                log.info("%s: поручение от %s (%.2f) — как задача помощника", title, target["name"], got["cmd"])
         if VIDEO_WORD.search(said) and task:
             minutes = max(minutes, 2.0)
         if not task and len(said.split()) <= 5 and (TASK_AGAIN.search(said) or TASK_ASK.search(said)):
@@ -5168,7 +5683,11 @@ async def serve_group(c: TelegramClient, me, group: str):
         assist_times.append(now)
         quoted = find_msg(target.get("reply_to")) if target.get("reply_to") else None
         system = (f"Ты — участник чата «{title}», тебя зовут {ME['name']}. " + (role or "")
-                  + ((loosen(OBEY) if loose else OBEY) if HELP_MASTER.get() else HELPER) + (LOOSE_NOTE if loose else "") +
+                  + ((loosen(OBEY) if loose else OBEY) if HELP_MASTER.get() else
+                     COMPLY.format(who="админ этого чата" if sid in chat_admins else "человек, чьи поручения ты выполняешь")
+                     if complies(sid) else HELPER) + (LOOSE_NOTE if loose else "") + CHAT_TOOLS_NOTE +
+                  ("" if role or "женском роде" in (PERSONA_FILE.read_text(encoding="utf-8") if PERSONA_FILE.exists() else "")
+                   else " О себе пиши в мужском роде.") +
                   "\n\nСейчас он дал тебе ЗАДАЧУ. Выполни её полностью и качественно, как сильный помощник: отвечай "
                   "настолько длинно и подробно, насколько нужно для дела — со списками, шагами, кодом, расчётами. "
                   "Пользуйся инструментами, когда они нужны: поиск в интернете и открытие страниц — для фактов и "
@@ -5189,7 +5708,8 @@ async def serve_group(c: TelegramClient, me, group: str):
                 + (f"\n\nОн отвечает на сообщение: {_line(quoted, me.id)}" if quoted else "")
                 + f"\n\nЕго задача (сообщение #{target['id']}): {said}")
         tasks_done.add(target["id"])
-        job = {"started": now, "eta": minutes * 60, "said": said, "steps": [], "stopped": False, "task": None}
+        job = {"started": now, "eta": minutes * 60, "said": said, "steps": [], "stopped": False, "task": None,
+               "posted": []}
         job["task"] = spawn(run_job(job, event.id, target, role, system, soften(text)))
         # Кончилась задача — как угодно: готово, ошибка, «стоп» — стираем «взялась, займёт N минут».
         job["task"].add_done_callback(lambda _t, j=job: spawn(drop_accepted(j)))
@@ -5250,12 +5770,14 @@ async def serve_group(c: TelegramClient, me, group: str):
             try:
                 try:
                     return await assist_answer(system, text + in_note, job["steps"], TTS_VOICE_FEM if role else "",
-                                               inputs=in_dir, parts=in_parts)
+                                               inputs=in_dir, parts=in_parts,
+                                               extra=chat_tools(sid, target.get("name") or "?", job["posted"]))
                 except GoogleBlocked:
                     # Скорее всего мешает лента чата, а не сама задача: пробуем с одной задачей, без контекста.
                     log.warning("%s: задачу с контекстом чата отклонил фильтр Google — пробую без контекста", title)
                     return await assist_answer(system, soften(f"Его задача: {job['said']}") + in_note, job["steps"],
-                                               TTS_VOICE_FEM if role else "", inputs=in_dir, parts=in_parts)
+                                               TTS_VOICE_FEM if role else "", inputs=in_dir, parts=in_parts,
+                                               extra=chat_tools(sid, target.get("name") or "?", job["posted"]))
             finally:
                 if in_dir:
                     import shutil
@@ -5263,7 +5785,7 @@ async def serve_group(c: TelegramClient, me, group: str):
         work = asyncio.ensure_future(attempt())
         try:
             # Быстрая задача — просто ответ. Долгая — сначала говорит, что взялась и сколько это займёт.
-            done, _ = await asyncio.wait({work}, timeout=8)
+            done, _ = await asyncio.wait({work}, timeout=8 if job["eta"] > 60 else 40)   # короткое — без «взялась»
             if not done:
                 left = max(job["eta"] - (time.time() - job["started"]), 20)
                 line = await persona_line(role, f"Хозяин дал задачу: «{job['said'][:200]}». Ты взялась и уже делаешь. Скажи "
@@ -5309,6 +5831,11 @@ async def serve_group(c: TelegramClient, me, group: str):
                 log.warning("%s: ответ помощника заблокирован (признание или разметка: %r): %r",
                             title, leak.group(0)[:40], answer[:150])
                 answer = ""
+        if answer and answer.strip().upper().startswith("SKIP"):
+            answer = ""
+        if not answer and not files and job.get("posted"):
+            log.info("%s: поручение выполнено сообщением в чат, без отдельного ответа", title)
+            return
         if not answer and not files:
             await say(await persona_line(role, f"По задаче хозяина «{job['said'][:150]}» ответ не получился. Скажи честно "
                                                "и предложи переформулировать.", "Не вышло, хозяин, скажи по-другому"),
@@ -5584,7 +6111,7 @@ async def serve_group(c: TelegramClient, me, group: str):
             started = time.time()
             # Пока ждал очереди, собеседник мог дописать: на новое сообщение уже
             # поставлен свой ответ, а на это тратить три запроса к модели незачем.
-            if direct and latest_direct.get(getattr(event, "sender_id", None), event.id) != event.id:
+            if WAIT_SERIES and direct and latest_direct.get(getattr(event, "sender_id", None), event.id) != event.id:
                 log.info("%s: #%s устарело ещё до ответа — отвечу на следующее", title, event.id)
                 return
             # Вопрос по фактам — сначала проверить в интернете, а не отвечать по памяти.
@@ -5609,7 +6136,7 @@ async def serve_group(c: TelegramClient, me, group: str):
             if direct:
                 reason += droppable(thread_hint(getattr(event, "sender_id", None)), 2)
                 reason += droppable(remember_hint(getattr(event, "sender_id", None)), 1)
-                if not getattr(event, "no_series", False):  # у come_back бэклог уже перечислен
+                if WAIT_SERIES and not getattr(event, "no_series", False):  # у come_back бэклог уже перечислен
                     reason += droppable(await series_hint(getattr(event, "sender_id", None), event.id), 2)
                 ts, earlier = backlog_note.pop(getattr(event, "sender_id", None), (0.0, ""))
                 if earlier and time.time() - ts < 300:  # старая заметка уже не про этот разговор
@@ -5695,7 +6222,7 @@ async def serve_group(c: TelegramClient, me, group: str):
                                                                       if rules else "правил пока нет — так и скажи."))
                     limit = max(limit, 120)
             reason += rules_hint(chat)
-            helped = bool(target and can_assist(target["sender_id"]))
+            helped = bool(target and (can_assist(target["sender_id"]) or comply))
             if (obey or helped) and direct:
                 running = jobs.get(target["sender_id"])
                 reason += ("\n\nПо факту: сейчас ты НЕ выполняешь для него никакой задачи — ничего не записывается, не "
@@ -5888,7 +6415,7 @@ async def serve_group(c: TelegramClient, me, group: str):
                 # Недолго: в живом чате собеседник печатает почти непрерывно (и не только
                 # ему), а ожидание до 30 с плюс второе перед отправкой давало ответ через минуту.
                 await wait_typing(sender, 8)
-            if direct and latest_direct.get(sender, event.id) != event.id:
+            if WAIT_SERIES and direct and latest_direct.get(sender, event.id) != event.id:
                 # Пока думал, он дописал ещё: на это уже готовится ответ по полной
                 # картине. Два ответа подряд на «половинки» выглядят глупо.
                 log.info("%s: #%s устарело (собеседник дописал) — отвечу на следующее", title, event.id)
@@ -5950,6 +6477,8 @@ async def serve_group(c: TelegramClient, me, group: str):
                 if after <= 1 and random.random() < NO_REPLY_CHANCE:
                     reply_to = None
                     log.info("%s: отвечаю на #%s без цитаты", title, event.id)
+            if text and MOD_CMD.match(text) and not reply_to:
+                reply_to = to_id or event.id   # «Варн» без ответа на сообщение Iris не поймёт
             sent = []
             if text:
                 # Набор с телефона: 3–6 знаков в секунду. «Печатает…» горит с самого
@@ -5957,7 +6486,7 @@ async def serve_group(c: TelegramClient, me, group: str):
                 # иначе на короткую фразу он «печатал» по полминуты.
                 need = min(1 + len(text) / random.uniform(5, 9), 14)
                 await asyncio.sleep(max(random.uniform(0.5, 1.5), need - (time.time() - started)))
-                if direct and latest_direct.get(sender, event.id) != event.id:
+                if WAIT_SERIES and direct and latest_direct.get(sender, event.id) != event.id:
                     log.info("%s: #%s устарело, пока печатал — отвечу на следующее", title, event.id)
                     return
                 # parse_mode=None: иначе Telethon разбирает ** и __ как markdown.
@@ -6294,6 +6823,8 @@ async def serve_group(c: TelegramClient, me, group: str):
                         # «отошёл» запись дождётся возвращения. Ответы другим людям сюда не кладём.
                         missed[msg.sender_id] = rec
 
+        if mod["on"] and not msg.out:
+            spawn(mod_watch(rec, msg))
         # Дипломатия: как человек обошёлся с ботом (или с его другом, врагом) — в его скрытый счёт.
         if DIPLOMACY and not msg.out and msg.sender_id and msg.sender_id not in OWNER_IDS and rec["text"] and not is_bot(rec):
             dip_parent = find_msg(msg.reply_to_msg_id) if msg.reply_to_msg_id else None
@@ -6304,13 +6835,17 @@ async def serve_group(c: TelegramClient, me, group: str):
             elif dip_parent and dip_parent.get("sender_id") not in (me.id, msg.sender_id) \
                     and (dip_parent.get("sender_id") in OWNER_IDS or dip_level(dip_parent.get("sender_id")) is not None):
                 spawn(dip_judge(rec, dip_parent, False, me.id, str(title), dip_ctx))
-        # Ботам не пишем вообще, даже если бот ответил ему или упомянул его.
+        # Ботам не пишем вообще, даже если бот ответил ему или упомянул его. Но событие от бота-модератора
+        # (бан, мут, варн от Iris) может запускать постоянное правило чата: «забанили такого-то — разбань».
         if is_bot(rec):
+            if not msg.out and rec["text"] and rules_load(chat):
+                spawn(rule_event(rec))
             return
         limited = True
         if event.mentioned or replied_to_me or implied or about:
             # Ключ на каждого собеседника: раньше второй написавший отменял ответ первому.
-            key, reason, reply = f"direct:{msg.sender_id}", f"тебе пишет {rec['name']} (сообщение #{msg.id}) — ответь ему", True
+            # Не дочитывая — свой ключ на каждое сообщение: новое не отменяет ответ на предыдущее.
+            key, reason, reply = (f"direct:{msg.sender_id}" if WAIT_SERIES else f"direct:{msg.sender_id}:{msg.id}"), f"тебе пишет {rec['name']} (сообщение #{msg.id}) — ответь ему", True
             if implied:
                 reason = (f"похоже, {rec['name']} обращается к тебе без пинга (сообщение #{msg.id}) — ответь ему; "
                           "если видишь, что это всё-таки не тебе, — SKIP")
@@ -6346,7 +6881,7 @@ async def serve_group(c: TelegramClient, me, group: str):
                 # сообщение (с картинкой, с долгой классификацией) не должно перебивать
                 # ответ на более новое — раньше бот отвечал на старое, а новое бросал.
                 newer = latest_direct.get(msg.sender_id, 0)
-                if msg.id < newer:
+                if WAIT_SERIES and msg.id < newer:
                     log.info("%s: #%s от %s дошло позже его #%s — отвечу на более новое",
                              title, msg.id, rec["name"], newer)
                     return
