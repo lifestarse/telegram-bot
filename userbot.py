@@ -1323,14 +1323,33 @@ CHAT_TOOL_DECL = {
             "required": ["text"]}},
     "set_moderation": {
         "name": "set_moderation",
-        "description": "Включает или выключает модерацию в этом чате: бот сам следит за сообщениями и тем, кто явно "
-                       "нарушает правила, отвечает командой модератора (по умолчанию «Варн», её выполняет бот Iris). "
-                       "Для поручений вроде «следи за чатом и давай варн тем, кто плохо себя ведёт».",
+        "description": "Модерация этого чата: включает или выключает её и задаёт команды модератора. Бот сам следит за "
+                       "сообщениями и тем, кто явно нарушает правила, отвечает командой модератора (её выполняет "
+                       "бот-модератор чата, обычно Iris). Для поручений вроде «следи за чатом и давай варн тем, кто "
+                       "плохо себя ведёт», «за спам сразу бан», «варн у нас пишется так-то». Команды сохраняй ТОЧНО "
+                       "так, как их пишут админы этого чата: сначала найди их через search_chat_history (запросы "
+                       "«варн», «мут», «бан», «warn», «ban» — что админы пишут ответом на сообщение нарушителя и на "
+                       "что отвечает бот-модератор). Если по истории не ясно — спроси у админа, какими командами здесь "
+                       "дают варн, мут и бан, и сохрани его ответ. Не выдумывай команды. Без параметров — просто "
+                       "показать текущие настройки.",
         "parameters": {"type": "object", "properties": {
-            "enabled": {"type": "boolean", "description": "Включить (true) или выключить (false)"},
+            "enabled": {"type": "boolean", "description": "Включить (true) или выключить (false). Не указывай, если "
+                        "меняешь только команды или правила"},
             "rules": {"type": "string", "description": "За что наказывать, своими словами (необязательно)"},
-            "command": {"type": "string", "description": "Команда модератора: «Варн» (по умолчанию) или «Мут»"}},
-            "required": ["enabled"]}},
+            "command": {"type": "string", "description": "Общая команда на все нарушения: «Варн» (по умолчанию) или «Мут»"},
+            "commands": {"type": "object", "description": "Точные фразы команд этого чата, как их пишут админы. "
+                         "{причина} внутри фразы заменится причиной; без неё причина пойдёт второй строкой.",
+                         "properties": {"warn": {"type": "string", "description": "Варн / предупреждение"},
+                                        "mute": {"type": "string", "description": "Мут, например «Мут 1 час»"},
+                                        "ban": {"type": "string", "description": "Бан"}}},
+            "actions": {"type": "object", "description": "Какой командой отвечать на какое нарушение: warn, mute, ban "
+                        "или default (общая команда). Например, за спам и порно — ban, за оскорбления — warn.",
+                        "properties": {k: {"type": "string", "enum": ["warn", "mute", "ban", "default"],
+                                           "description": d} for k, d in (
+                            ("insult", "оскорбления и травля"), ("spam", "спам, флуд, реклама"), ("threat", "угрозы"),
+                            ("lewd", "пошлятина в тексте"), ("porn", "порно, откровенные картинки и видео"),
+                            ("gore", "расчленёнка и жестокость"), ("hate", "запрещённая символика"))}}},
+            "required": []}},
     "add_chat_rule": {
         "name": "add_chat_rule",
         "description": "Сохраняет ПОСТОЯННОЕ правило поведения в этом чате — для поручений на будущее: «всегда…», "
@@ -1355,15 +1374,17 @@ CHAT_TOOL_DECL = {
 CHAT_TOOLS_NOTE = ("\n\nУ тебя есть инструменты этого чата: search_chat_history — поиск по всей его истории; "
                    "post_message — написать в чат (в том числе ответом на сообщение другого человека, по номеру из "
                    "ленты); schedule_message / list_scheduled / cancel_scheduled — запланировать сообщение на время, "
-                   "посмотреть и отменить планы; set_moderation — включить или выключить слежку за порядком (варны нарушителям); "
+                   "посмотреть и отменить планы; set_moderation — слежка за порядком и команды модератора этого чата (варн, мут, бан); "
                    "add_chat_rule / list_chat_rules / remove_chat_rule — постоянные правила. ВАЖНО: поручение на будущее "
                    "(«если он просит… — кидай варн», «всегда…», «каждый раз…») — это правило: сохрани его через "
                    "add_chat_rule и сейчас НИЧЕГО по нему не делай (никого не варнь), только подтверди. "
                    "post_message — только чтобы написать ДРУГОМУ человеку или в чат по поручению (например, «варн» "
                    "ответом на чужое сообщение); самому просившему отвечай обычным текстом ответа, не через "
-                   "post_message, и себя не отмечай. Время в планах — местное. Команды модератора (их исполняет бот Iris): «Варн», "
-                   "«Мут 1 час», «Бан», «Кик» — пишутся через post_message ОТВЕТОМ (reply_to) на сообщение нарушителя из "
-                   "ленты, слово целиком и без лишнего текста (не «вар», а «Варн»; причину можно второй строкой). Если его "
+                   "post_message, и себя не отмечай. Время в планах — местное. Команды модератора — ровно те, что "
+                   "сохранены для этого чата (они ниже); если не сохранены — для бота Iris это «Варн», «Мут 1 час», "
+                   "«Бан», «Кик», а если в чате другой бот-модератор — найди точную фразу через search_chat_history. "
+                   "Пишутся через post_message ОТВЕТОМ (reply_to) на сообщение нарушителя из "
+                   "ленты, целиком и без лишнего текста (не «вар», а «Варн»; причину можно второй строкой). Если его "
                    "сообщения в ленте нет — найди его через search_chat_history по автору. Сделал — больше ничего в чат не "
                    "пиши, только короткий ответ просившему.")
 PLANS_MAX = int(os.getenv("USERBOT_PLANS_MAX", "20"))
@@ -1371,6 +1392,25 @@ MOD_PER_HOUR = int(os.getenv("USERBOT_MOD_PER_HOUR", "6"))          # наказ
 MOD_PERSON_GAP = int(os.getenv("USERBOT_MOD_PERSON_GAP", "21600"))  # одного человека — не чаще раза в 6 часов
 MOD_SURE = float(os.getenv("USERBOT_MOD_SURE", "0.85"))
 MOD_CMD = re.compile(r"^\s*(варн|мут|бан|кик|анварн|снять варн)\b", re.IGNORECASE)
+# Команды модерации по видам нарушений. Точные фразы у каждого чата свои (Iris, Rose, свой бот…): их выясняет
+# модель по просьбе админа — по истории чата или спросив его — и сохраняет через set_moderation.
+MOD_ACTIONS = ("warn", "mute", "ban")
+MOD_ACTION_RU = {"warn": "варн", "mute": "мут", "ban": "бан"}
+MOD_PHRASE_DEFAULT = {"warn": "Варн", "mute": "Мут 1 час", "ban": "Бан"}   # команды Iris, если своих нет
+MOD_KINDS = {"insult": "оскорбления и травля", "spam": "спам, флуд, реклама", "threat": "угрозы",
+             "lewd": "пошлятина в тексте", "porn": "порно, откровенные картинки и видео",
+             "gore": "расчленёнка и жестокость", "hate": "запрещённая символика"}
+MOD_REASON_KIND = {"Оскорбления": "insult", "Спам": "spam", "Угрозы": "threat", "Пошлятина": "lewd",
+                   "Порнография": "porn", "Откровенная картинка": "porn", "Откровенное видео": "porn",
+                   "Жесть": "gore", "Запрещённая символика": "hate"}
+_MOD_WORDS = {"warn": "warn", "варн": "warn", "предупреждение": "warn", "mute": "mute", "мут": "mute",
+              "ban": "ban", "бан": "ban"}
+
+
+def _mod_phrase(text) -> str:
+    """Команда модератора, как её пишут в чате: первая строка, до 80 знаков."""
+    lines = str(text or "").strip().splitlines()
+    return lines[0].strip()[:80] if lines else ""
 MOD_RETRIES = (60, 180, 600)   # через сколько секунд перепроверять, если модели были недоступны
 MOD_VIDEO_MAX = int(float(os.getenv("USERBOT_MOD_VIDEO_MB", "20")) * 1_000_000)  # ролик крупнее — по превью
 # Форматы, которые модель решений берёт целиком (её список); остальные ролики — по превью.
@@ -5430,20 +5470,36 @@ async def serve_group(c: TelegramClient, me, group: str):
             plans_save(left)
             log.info("%s: план #%s отменён (%s)", title, plan_id, by_name)
             return f"План #{plan_id} отменён."
-        async def set_moderation(enabled: bool, rules: str = "", command: str = "") -> str:
-            mod["on"] = bool(enabled)
+        async def set_moderation(enabled: bool | None = None, rules: str = "", command: str = "",
+                                 commands: dict | None = None, actions: dict | None = None) -> str:
+            if enabled is not None:
+                mod["on"] = bool(enabled)
             if rules and str(rules).strip():
                 mod["rules"] = str(rules).strip()[:400]
             if command and re.fullmatch(r"(?i)\s*(варн|warn|мут|mute|пред)\s*", str(command)):
                 mod["cmd"] = str(command).strip().capitalize()
+            for key, phrase in (commands if isinstance(commands, dict) else {}).items():
+                action = _MOD_WORDS.get(str(key).strip().lower())
+                if action and _mod_phrase(phrase):
+                    mod["phrases"][action] = _mod_phrase(phrase)
+            for kind, action in (actions if isinstance(actions, dict) else {}).items():
+                action = str(action or "").strip().lower()
+                if kind in MOD_KINDS and action in _MOD_WORDS:
+                    mod["actions"][kind] = _MOD_WORDS[action]
+                elif kind in MOD_KINDS:
+                    mod["actions"].pop(kind, None)   # default / пусто — общая команда
             mod_save()
-            log.info("%s: модерация %s по поручению %s (команда %s; правила: %s)", title, "включена" if mod["on"] else
-                     "выключена", by_name, mod["cmd"], mod["rules"][:100])
-            return ("Модерация включена: нарушителям буду отвечать «" + mod["cmd"] + "». Правила: " + mod["rules"]
+            log.info("%s: модерация %s по поручению %s (команда %s; фразы %s; что за что %s; правила: %s)", title,
+                     "включена" if mod["on"] else "выключена", by_name, mod["cmd"], mod["phrases"], mod["actions"],
+                     mod["rules"][:100])
+            plan = "; ".join(f"{label} — «{mod_command_for(kind)}»" for kind, label in MOD_KINDS.items())
+            return (("Модерация включена. Правила: " + mod["rules"]
                     + (f". Не больше {MOD_PER_HOUR} в час" if MOD_PER_HOUR else ". Без лимита в час")
                     + (f", одного человека — не чаще раза в {MOD_PERSON_GAP // 3600} ч; " if MOD_PERSON_GAP >= 3600 else
                        ", за каждое нарушение; ")
-                    + "админов, хозяина и тех, чьи поручения выполняю, не трогаю.") if mod["on"] else "Модерация выключена."
+                    + "админов, хозяина и тех, чьи поручения выполняю, не трогаю.") if mod["on"] else "Модерация выключена.") \
+                + f" Что за что отвечаю: {plan}." \
+                + ("" if mod["phrases"] else " Своих команд чата не сохранено — это команды бота Iris по умолчанию.")
         async def add_chat_rule(text: str) -> str:
             if len(rules_load(chat)) >= RULES_MAX:
                 return "Правил уже слишком много — сначала отмени ненужные."
@@ -5493,8 +5549,12 @@ async def serve_group(c: TelegramClient, me, group: str):
                 plans_save(items)
     spawn(plans_loop())
 
+    _phrases = style.get("mod_phrases") if isinstance(style.get("mod_phrases"), dict) else {}
+    _actions = style.get("mod_actions") if isinstance(style.get("mod_actions"), dict) else {}
     mod = {"on": bool(style.get("moderate")), "rules": str(style.get("mod_rules") or MOD_RULES_DEFAULT),
-           "cmd": str(style.get("mod_cmd") or "Варн")}
+           "cmd": str(style.get("mod_cmd") or "Варн"),
+           "phrases": {k: _mod_phrase(v) for k, v in _phrases.items() if k in MOD_ACTIONS and _mod_phrase(v)},
+           "actions": {k: v for k, v in _actions.items() if k in MOD_KINDS and v in MOD_ACTIONS}}
     mod_times: deque = deque()
     mod_last: dict = {}
     modlog_file = DATA / f"modlog_{path.stem}.json"
@@ -5504,8 +5564,28 @@ async def serve_group(c: TelegramClient, me, group: str):
             st = json.loads(style_file.read_text()) if style_file.exists() else {}
         except (OSError, ValueError):
             st = {}
-        st.update({"moderate": mod["on"], "mod_rules": mod["rules"], "mod_cmd": mod["cmd"]})
+        st.update({"moderate": mod["on"], "mod_rules": mod["rules"], "mod_cmd": mod["cmd"],
+                   "mod_phrases": mod["phrases"], "mod_actions": mod["actions"]})
         style_file.write_text(json.dumps(st, ensure_ascii=False))
+
+    def mod_command_for(kind: str) -> str:
+        """Чем ответить на нарушение этого вида: его команда, иначе общая команда модерации."""
+        action = mod["actions"].get(kind)
+        if action:
+            return mod["phrases"].get(action) or MOD_PHRASE_DEFAULT[action]
+        return mod["phrases"].get(_MOD_WORDS.get(mod["cmd"].lower(), "")) or mod["cmd"]
+
+    def mod_note() -> str:
+        """Для модели: какие команды модератора сохранены в этом чате (или что их надо выяснить)."""
+        if not mod["phrases"]:
+            return ("\nКоманды модератора для этого чата ещё не сохранены. Прежде чем писать команду или включать "
+                    "модерацию, выясни, как их пишут здесь: search_chat_history по «варн», «мут», «бан» — что админы "
+                    "пишут ответом на сообщение нарушителя; не ясно — спроси у админа и сохрани через set_moderation.")
+        cmds = ", ".join(f"{MOD_ACTION_RU[a]} — «{mod['phrases'][a]}»" if a in mod["phrases"] else
+                         f"{MOD_ACTION_RU[a]} — не выяснена (у Iris «{MOD_PHRASE_DEFAULT[a]}»)" for a in MOD_ACTIONS)
+        acts = ", ".join(f"{MOD_KINDS[k]} — {MOD_ACTION_RU[a]}" for k, a in mod["actions"].items())
+        return (f"\nКоманды модератора в этом чате (пиши их ровно так): {cmds}."
+                + (f" Сама модерация отвечает: {acts}; на остальное — «{mod_command_for('')}»." if acts else ""))
 
     mod_pics: dict = {}   # id файла → (причина, уверенность) или None: один и тот же стикер не проверяем дважды
 
@@ -5685,20 +5765,22 @@ async def serve_group(c: TelegramClient, me, group: str):
         got = {"bad": score}
         mod_last[sid] = now
         mod_times.append(now)
+        cmd = mod_command_for(MOD_REASON_KIND.get(reason, ""))
+        line = cmd.replace("{причина}", reason) if "{причина}" in cmd else f"{cmd}\n{reason}"
         try:
-            m = await c.send_message(entity, f"{mod['cmd']}\n{reason}", reply_to=rec["id"], parse_mode=None)
-            record_sent(m, f"{mod['cmd']} {reason}")
+            m = await c.send_message(entity, line, reply_to=rec["id"], parse_mode=None)
+            record_sent(m, line.replace("\n", " "))
         except Exception as exc:  # noqa: BLE001
             log.warning("%s: модерация: команду не отправил: %s", title, str(exc)[:100])
             return
-        log.info("%s: модерация: %s → %s за #%s (%s, %.2f): %r", title, mod["cmd"], rec.get("name"), rec["id"], reason,
+        log.info("%s: модерация: %s → %s за #%s (%s, %.2f): %r", title, cmd, rec.get("name"), rec["id"], reason,
                  got["bad"], text[:100])
         try:
             items = json.loads(modlog_file.read_text()) if modlog_file.exists() else []
         except (OSError, ValueError):
             items = []
         items = (items + [{"t": int(now), "who": rec.get("name"), "id": sid, "msg": rec["id"], "why": reason,
-                           "score": round(got["bad"], 2), "text": text[:200], "cmd": mod["cmd"]}])[-200:]
+                           "score": round(got["bad"], 2), "text": text[:200], "cmd": cmd}])[-200:]
         modlog_file.write_text(json.dumps(items, ensure_ascii=False))
 
     event_times: deque = deque()
@@ -5810,7 +5892,7 @@ async def serve_group(c: TelegramClient, me, group: str):
         system = (f"Ты — участник чата «{title}», тебя зовут {ME['name']}. " + (role or "")
                   + ((loosen(OBEY) if loose else OBEY) if HELP_MASTER.get() else
                      COMPLY.format(who="админ этого чата" if sid in chat_admins else "человек, чьи поручения ты выполняешь")
-                     if complies(sid) else HELPER) + (LOOSE_NOTE if loose else "") + CHAT_TOOLS_NOTE +
+                     if complies(sid) else HELPER) + (LOOSE_NOTE if loose else "") + CHAT_TOOLS_NOTE + mod_note() +
                   ("" if role or "женском роде" in (PERSONA_FILE.read_text(encoding="utf-8") if PERSONA_FILE.exists() else "")
                    else " О себе пиши в мужском роде.") +
                   "\n\nСейчас он дал тебе ЗАДАЧУ. Выполни её полностью и качественно, как сильный помощник: отвечай "
@@ -6602,7 +6684,9 @@ async def serve_group(c: TelegramClient, me, group: str):
                 if after <= 1 and random.random() < NO_REPLY_CHANCE:
                     reply_to = None
                     log.info("%s: отвечаю на #%s без цитаты", title, event.id)
-            if text and MOD_CMD.match(text) and not reply_to:
+            if text and not reply_to and (MOD_CMD.match(text) or any(
+                    p.split("{")[0].strip() and text.lower().startswith(p.split("{")[0].strip().lower())
+                    for p in mod["phrases"].values())):
                 reply_to = to_id or event.id   # «Варн» без ответа на сообщение Iris не поймёт
             sent = []
             if text:
