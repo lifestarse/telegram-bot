@@ -1,4 +1,5 @@
 """Единая схема настроек: поля, единицы, границы и значения по умолчанию."""
+import re
 
 
 # ---------- настройки поведения ----------
@@ -89,11 +90,17 @@ SETTINGS = [
         ("USERBOT_ASSIST_PER_HOUR", "Задач помощника в час", "0 — без ограничения.", "int", 0, 300, 20),
         ("USERBOT_DM_PER_HOUR", "Ответов в личке одному человеку в час", "", "int", 1, 200, 30),
     ]),
+    ("Модерация", [
+        ("USERBOT_MOD_PER_HOUR", "Наказаний в час на один чат, не больше", "Модерация включается отдельно в каждом чате (раздел «Чаты»). 0 — без ограничения.", "int", 0, 120, 6),
+        ("USERBOT_MOD_PERSON_GAP", "Одного человека — не чаще, чем раз в", "Минут между наказаниями одному и тому же человеку. 360 — шесть часов, 0 — за каждое нарушение.", "min", 0, 10080, 360),
+        ("USERBOT_MOD_SURE", "Насколько бот должен быть уверен в нарушении", "Ниже — наказывает чаще и чаще ошибается, выше — только за явное.", "pct", 50, 99, 85),
+    ]),
 ]
 
 
 # Поля, добавленные позже: в сохранённых раньше шаблонах их нет, и применение такого шаблона не должно их сбрасывать.
-TEMPLATE_KEEP = {"USERBOT_DRAW", "USERBOT_DRAW_CHANCE", "USERBOT_DRAW_PER_HOUR", "USERBOT_GREET"}
+TEMPLATE_KEEP = {"USERBOT_DRAW", "USERBOT_DRAW_CHANCE", "USERBOT_DRAW_PER_HOUR", "USERBOT_GREET",
+                 "USERBOT_MOD_PER_HOUR", "USERBOT_MOD_PERSON_GAP", "USERBOT_MOD_SURE"}
 _SET = {k: (kind, lo, hi, dflt) for _g, items in SETTINGS for k, _t, _h, kind, lo, hi, dflt in items}
 
 
@@ -103,6 +110,30 @@ CHAT_FLAGS = [("loose", "Снять запреты на тон в этом ча�
               ("listen_admins", "Выполнять поручения админов этого чата (написать, ответить, позвать кого-то)", False),
               ("youtube", "Делиться роликами с YouTube в тему (видео и шортсы, не больше 4 в час)", False),
               ("moderate", "Модерация: сам отвечает «Варн» на явные нарушения (спам, угрозы, травля, плохие картинки; не больше 6 в час)", False)]
+
+
+# Модерация в каждом чате: за что наказывать и какой командой (команды выполняет бот-модератор чата).
+# Те же значения, что понимает userbot.py: правила по умолчанию — MOD_RULES_DEFAULT, команды — в set_moderation.
+MOD_RULES_DEFAULT = ("прямые грубые оскорбления и травля конкретного человека, угрозы, спам и флуд, реклама, "
+                     "порнография")
+MOD_COMMANDS = ["Варн", "Мут", "Пред"]
+
+
+def mod_state(style: dict) -> dict:
+    cmd = str(style.get("mod_cmd") or "Варн").strip().capitalize()
+    return {"rules": str(style.get("mod_rules") or ""), "cmd": cmd if cmd in MOD_COMMANDS else "Варн"}
+
+
+def mod_apply(style: dict, chat: dict) -> None:
+    """Правила и команда модерации из админки или шаблона. Пустые правила — правила по умолчанию."""
+    if "mod_rules" in chat:
+        text = re.sub(r"\s+", " ", str(chat.get("mod_rules") or "")).strip()[:400]
+        if text:
+            style["mod_rules"] = text
+        else:
+            style.pop("mod_rules", None)
+    if str(chat.get("mod_cmd", "")).strip().capitalize() in MOD_COMMANDS:
+        style["mod_cmd"] = str(chat["mod_cmd"]).strip().capitalize()
 
 
 ATTITUDE_NAMES = ["0 — тепло и дружелюбно", "1 — приветливо, с лёгкой иронией", "2 — прохладно и насмешливо",

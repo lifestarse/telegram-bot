@@ -7,7 +7,7 @@ import os
 import re
 from .core import MAIN, _data, _dir, _env_read, _env_write, _err, _instance, _json_file, _owner_id, _restart_if_running, bp
 from .people import _chat_key, _chosen_chats, _people
-from .settings_schema import CHAT_FLAGS, TEMPLATE_KEEP, _SET
+from .settings_schema import CHAT_FLAGS, TEMPLATE_KEEP, _SET, mod_apply
 
 
 # ---------- шаблоны характера ----------
@@ -75,6 +75,7 @@ def _tpl_snapshot(name: str) -> dict:
         key = _chat_key(c)
         style = _json_file(d / f"style_{key}.json", {})
         chats[key] = {"flags": {f: bool(style.get(f, dflt)) for f, _t, dflt in CHAT_FLAGS},
+                      "mod_rules": str(style.get("mod_rules") or ""), "mod_cmd": str(style.get("mod_cmd") or "Варн"),
                       "rules": _json_file(d / f"rules_{key}.json", [])}
     return {"persona": persona.read_text(encoding="utf-8") if persona.exists() else "",
             "env": {k: env[k] for k in _SET if k in env},
@@ -112,6 +113,7 @@ def _tpl_apply(name: str, snap: dict) -> None:
         for flag, _t, _d in CHAT_FLAGS:
             if flag in (chat.get("flags") or {}):
                 style[flag] = bool(chat["flags"][flag])
+        mod_apply(style, chat)   # в старых шаблонах модерации нет — тогда её правила не трогаем
         f.write_text(json.dumps(style, ensure_ascii=False))
         if isinstance(chat.get("rules"), list):
             (d / f"rules_{key}.json").write_text(json.dumps(chat["rules"], ensure_ascii=False), encoding="utf-8")
