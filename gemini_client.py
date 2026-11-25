@@ -464,8 +464,11 @@ decide_blocked = ContextVar("decide_blocked", default=False)   # последн�
 
 
 async def decide(text: str, questions: dict[str, str], timeout: float = 8,
-                 image: tuple[bytes, str] | None = None) -> dict[str, float] | None:
-    """image — (байты, mime): вопрос задаётся про картинку (модель решений видит изображения)."""
+                 image: tuple[bytes, str] | None = None, video: tuple[bytes, str] | None = None,
+                 fps: float | None = None, tries: int | None = None) -> dict[str, float] | None:
+    """image — (байты, mime): вопрос задаётся про картинку (модель решений видит изображения).
+    video — (байты, mime): про ролик целиком, кадр за кадром; fps — сколько кадров в секунду брать.
+    tries — на скольких ключах пробовать, не больше: тяжёлый ролик незачем гонять по всем ключам."""
     global _decide_http, _decide_next
     decide_blocked.set(False)
     if not DECISION_MODEL or not GEMINI_KEYS or not questions:
@@ -477,23 +480,43 @@ async def decide(text: str, questions: dict[str, str], timeout: float = 8,
     except Exception:  # noqa: BLE001
         return None
     inp = text[-12000:]
-    if image:
+    if image or video:
         import base64
-        inp = [{"type": "text", "text": text[-4000:] or "Картинка:"},
-               {"type": "image", "mime_type": image[1], "data": base64.b64encode(image[0]).decode()}]
+        inp = [{"type": "text", "text": text[-4000:] or "Картинка:"}]
+        if image:
+            inp.append({"type": "image", "mime_type": image[1], "data": base64.b64encode(image[0]).decode()})
+        if video:
+            # Только кадры, без звука и речи: грубые слова в звуке Google режет как «sensitive words»,
+            # а модерация читает любой отказ как откровенную картинку.
+            processing = {"type": "static", "content_layers": ["frames"]}
+            if fps:
+                processing["fps"] = fps
+            inp.append({"type": "video", "mime_type": video[1], "data": base64.b64encode(video[0]).decode(),
+                        "processing": processing})
     body = {"model": DECISION_MODEL, "input": inp,
             "questions": {k: {"type": "noul", "instructions": v} for k, v in questions.items()}}
+    attempts = 0
     for step in range(len(GEMINI_KEYS)):
         index = (_decide_next + step) % len(GEMINI_KEYS)
         if not key_alive(index):
             continue
+        if tries and attempts >= tries:
+            break
+        attempts += 1
         try:
             r = await _decide_http.post("https://generativelanguage.googleapis.com/v1beta/decisions", json=body,
                                         headers={"x-goog-api-key": GEMINI_KEYS[index]}, timeout=timeout)
             if r.status_code == 200:
-                answers = r.json().get("answers") or {}
+                payload = r.json()
+                answers = payload.get("answers") or {}
                 _track(DECISION_MODEL, index, "ok")
                 _decide_next = (index + 1) % len(GEMINI_KEYS)
+                block = (payload.get("prompt_feedback") or {}).get("block_reason")
+                if block and not answers:
+                    # Отказ бывает и таким: 200, ответов нет, причина — в prompt_feedback (так описано в справке API).
+                    decide_blocked.set(True)
+                    log.info("%s: ключ #%d: вход заблокирован (%s)", DECISION_MODEL, index + 1, block)
+                    return None
                 return {k: float(v.get("noul", 0.5)) for k, v in answers.items()}
             _track(DECISION_MODEL, index, "quota" if r.status_code == 429 else "err")
             log.info("%s: ключ #%d ответил %d: %s", DECISION_MODEL, index + 1, r.status_code, r.text[:120])
