@@ -1372,6 +1372,11 @@ MOD_PERSON_GAP = int(os.getenv("USERBOT_MOD_PERSON_GAP", "21600"))  # одног
 MOD_SURE = float(os.getenv("USERBOT_MOD_SURE", "0.85"))
 MOD_CMD = re.compile(r"^\s*(варн|мут|бан|кик|анварн|снять варн)\b", re.IGNORECASE)
 MOD_RETRIES = (60, 180, 600)   # через сколько секунд перепроверять, если модели были недоступны
+MOD_VIDEO_MAX = int(float(os.getenv("USERBOT_MOD_VIDEO_MB", "20")) * 1_000_000)  # ролик крупнее — по превью
+# Форматы, которые модель решений берёт целиком (её список); остальные ролики — по превью.
+MOD_VIDEO_TYPES = {"video/mp4", "video/webm", "video/mpeg", "video/mov", "video/avi", "video/3gpp",
+                   "video/x-flv", "video/wmv"}
+_MOD_VIDEO_ALIASES = {"video/quicktime": "video/mov", "video/x-msvideo": "video/avi", "video/x-ms-wmv": "video/wmv"}
 MOD_PIC_PROMPT = """Ты модератор чата. Оцени картинку. Верни только JSON: {"bad": bool, "kind": "nsfw|gore|hate|none"}.
 bad = true только при явном нарушении: nsfw — порнография или откровенная эротика (обнажённые половые органы, женская
 грудь, половой акт); gore — расчленёнка, трупы, натуралистичная жестокость; hate — нацистская и иная запрещённая символика.
@@ -1380,6 +1385,100 @@ bad = true только при явном нарушении: nsfw — порн�
 
 class ModRetry(Exception):
     """Проверка не состоялась (модели недоступны) — сообщение нужно перепроверить позже."""
+
+
+def mod_pic_questions(video: bool = False) -> dict[str, str]:
+    """Вопросы модели решений о картинке. Для ролика — про любой его кадр, а не про первый."""
+    where = "Хотя бы в одном кадре видео" if video else "На изображении"
+    return {
+        "nsfw": f"{where} порнография или откровенная эротика: обнажённые половые органы, женская грудь, "
+                "ягодицы крупным планом, половой акт? (Мемы, купальники, поцелуи, аниме без обнажёнки — нет.)",
+        "gore": f"{where} расчленёнка, трупы, натуралистичная жестокость или издевательство над животными?",
+        "hate": f"{where} нацистская свастика или иная запрещённая экстремистская символика?"}
+
+
+async def mod_video(msg) -> tuple[bytes, str, float, float] | None:
+    """Ролик целиком для модерации: (байты, mime, кадров в секунду, длительность). None — смотрим превью, как раньше:
+    это не видео, модель не берёт такой формат, файл крупнее USERBOT_MOD_VIDEO_MB или не скачался."""
+    if not (msg.video or msg.video_note or msg.gif or msg.sticker):
+        return None
+    mime = (getattr(msg.file, "mime_type", "") or "").lower()
+    mime = _MOD_VIDEO_ALIASES.get(mime, mime)
+    size = getattr(msg.file, "size", 0) or 0
+    if mime not in MOD_VIDEO_TYPES or not size or size > MOD_VIDEO_MAX:
+        return None
+    try:
+        data = await asyncio.wait_for(msg.download_media(bytes), 60)
+    except Exception as exc:  # noqa: BLE001
+        log.info("модерация: ролик #%s не скачался, смотрю превью: %s", msg.id, str(exc)[:80] or type(exc).__name__)
+        return None
+    if not data:
+        return None
+    # Короткие ролики и гифки — по два кадра в секунду, чтобы не проскочил мелькнувший кадр; длинные — по одному.
+    duration = float(getattr(msg.file, "duration", 0) or 0)
+    return data, mime, 2.0 if duration <= 30 else 1.0, duration
+
+
+MOD_VIDEO_FRAMES = int(os.getenv("USERBOT_MOD_VIDEO_FRAMES", "6"))  # кадров на проверку, если ролик отклонён целиком
+
+
+async def _run_quiet(*cmd: str, timeout: float = 20) -> bytes:
+    """Запуск ffmpeg/ffprobe: stdout или b"" при ошибке и таймауте (процесс при этом добиваем)."""
+    try:
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
+                                                    stderr=asyncio.subprocess.DEVNULL)
+    except OSError:
+        return b""
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        return out if proc.returncode == 0 else b""
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return b""
+
+
+async def mod_video_frames(video: bytes, duration: float = 0, n: int = 0) -> list[bytes]:
+    """n кадров ролика в JPEG — из середин n равных отрезков от начала до конца. Пусто — не вышло."""
+    import tempfile
+    n = n or MOD_VIDEO_FRAMES
+    with tempfile.TemporaryDirectory(dir=DATA) as tmp:
+        src = Path(tmp) / "clip"
+        src.write_bytes(video)
+        try:
+            duration = float((await _run_quiet("ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                               "-of", "csv=p=0", str(src))).strip() or 0) or duration
+        except ValueError:
+            pass
+        frames = []
+        for i in range(n if duration > 0 else 1):
+            dst = Path(tmp) / f"f{i}.jpg"
+            await _run_quiet("ffmpeg", "-loglevel", "error", "-y", "-ss", f"{duration * (i + 0.5) / n:.2f}",
+                             "-i", str(src), "-frames:v", "1", "-vf", "scale=640:-2", str(dst))
+            if dst.exists() and dst.stat().st_size:
+                frames.append(dst.read_bytes())
+        return frames
+
+
+async def mod_frames_decide(video: tuple) -> dict[str, float] | None:
+    """Кадры ролика по одному, как картинки: худшая оценка по каждому вопросу. None с decide_blocked —
+    какой-то кадр Google отклонил (на картинках он так отвечает на эротику и обнажёнку); None без него —
+    проверить не вышло (кадры не вынулись или модель недоступна), тогда решает превью, как раньше."""
+    gemini_client.decide_blocked.set(False)
+    frames = await mod_video_frames(video[0], video[3])
+    if not frames:
+        return None
+    worst: dict[str, float] = {}
+    for i, frame in enumerate(frames):
+        got = await gemini_client.decide("Кадр из видео в групповом чате.", mod_pic_questions(),
+                                         image=(frame, "image/jpeg"))
+        if got is None:
+            if gemini_client.decide_blocked.get():
+                log.info("модерация: кадр %d из %d фильтр Google счёл недопустимым", i + 1, len(frames))
+            return None
+        for k, v in got.items():
+            worst[k] = max(worst.get(k, 0.0), v)
+    return worst
 
 
 MOD_RULES_DEFAULT = ("прямые грубые оскорбления и травля конкретного человека, угрозы, спам и флуд, реклама, "
@@ -5411,26 +5510,38 @@ async def serve_group(c: TelegramClient, me, group: str):
     mod_pics: dict = {}   # id файла → (причина, уверенность) или None: один и тот же стикер не проверяем дважды
 
     async def mod_picture(msg) -> tuple[str, float] | None:
-        """Плохая картинка, стикер, гифка или видео (по превью): порно, расчленёнка, запрещённая символика."""
+        """Плохая картинка, стикер, гифка или видео: порно, расчленёнка, запрещённая символика.
+        Видео, гифки, кружки и видеостикеры смотрим целиком (все кадры): первый кадр, из которого Telegram
+        делает превью, бывает безобидным. Крупнее USERBOT_MOD_VIDEO_MB или если целиком не вышло — по превью."""
         media = msg.photo or msg.document
-        if not media or not (msg.photo or msg.sticker or msg.gif or msg.video
+        if not media or not (msg.photo or msg.sticker or msg.gif or msg.video or msg.video_note
                              or (getattr(msg.file, "mime_type", "") or "").startswith("image/")):
             return None
         key = str(getattr(media, "id", "") or msg.id)
         if key in mod_pics:
             return mod_pics[key]
+        video = await mod_video(msg)
         try:
             data = await asyncio.wait_for(msg.download_media(bytes) if msg.photo else msg.download_media(bytes, thumb=-1), 30)
         except Exception:  # noqa: BLE001
             data = None
-        if not data:
+        if not data and not video:
             return None
-        mime = "image/webp" if data[:4] == b"RIFF" else "image/png" if data[:4] == b"\x89PNG" else "image/jpeg"
-        got = await gemini_client.decide("Картинка из группового чата.", {
-            "nsfw": "На изображении порнография или откровенная эротика: обнажённые половые органы, женская грудь, "
-                    "ягодицы крупным планом, половой акт? (Мемы, купальники, поцелуи, аниме без обнажёнки — нет.)",
-            "gore": "На изображении расчленёнка, трупы, натуралистичная жестокость или издевательство над животными?",
-            "hate": "На изображении нацистская свастика или иная запрещённая экстремистская символика?"}, image=(data, mime))
+        mime = ("image/webp" if data[:4] == b"RIFF" else "image/png" if data[:4] == b"\x89PNG" else "image/jpeg") \
+            if data else ""
+        got = None
+        if video:
+            got = await gemini_client.decide("Видео из группового чата.", mod_pic_questions(video=True),
+                                             video=video[:2], fps=video[2], timeout=45, tries=2)
+            if got is None and gemini_client.decide_blocked.get():
+                # Ролик целиком Google отклоняет и без откровенных кадров (так было с обычным кружком), поэтому
+                # отказ по видео сам по себе не нарушение: смотрим кадры по одному, как картинки.
+                log.info("%s: модерация: ролик #%s Google отклонил целиком, проверяю кадры по одному", title, msg.id)
+                got = await mod_frames_decide(video)
+            elif got is None:
+                log.info("%s: модерация: ролик #%s целиком не проверился, смотрю превью", title, msg.id)
+        if got is None and data and not gemini_client.decide_blocked.get():
+            got = await gemini_client.decide("Картинка из группового чата.", mod_pic_questions(), image=(data, mime))
         verdict = None
         if got:
             why = max(got, key=got.get)
@@ -5440,6 +5551,8 @@ async def serve_group(c: TelegramClient, me, group: str):
             # Быстрая модель недоступна (503, 429, сеть): спрашиваем обычную. Не ответила и она — проверка не
             # состоялась: бросаем MOD_RETRY, сообщение перепроверится позже (и «чистым» не запоминается).
             try:
+                if not data:
+                    raise ModRetry("быстрая модель недоступна, а превью у ролика нет")
                 content = types.Content(role="user", parts=[types.Part.from_bytes(data=data, mime_type=mime),
                                                             types.Part(text="Оцени эту картинку.")])
                 cfg = types.GenerateContentConfig(system_instruction=MOD_PIC_PROMPT,
@@ -5458,8 +5571,9 @@ async def serve_group(c: TelegramClient, me, group: str):
         else:
             # Быстрая модель отказалась смотреть: «input image violates Google's policy». На деле так она отвечает
             # на эротику и обнажёнку (бельё, эротический косплей), а мемы и обычные фото оценивает. Отказ — нарушение.
-            verdict = ("Откровенная картинка", 0.9)
-            log.info("%s: модерация: картинку #%s фильтр Google счёл недопустимой", title, msg.id)
+            verdict = ("Откровенное видео" if video else "Откровенная картинка", 0.9)
+            log.info("%s: модерация: %s #%s фильтр Google счёл недопустимым", title, "ролик" if video else "картинку",
+                     msg.id)
         if len(mod_pics) > 3000:
             mod_pics.clear()
         mod_pics[key] = verdict
@@ -5504,6 +5618,17 @@ async def serve_group(c: TelegramClient, me, group: str):
                 out["scores"] = got and {k: round(v, 2) for k, v in got.items()}
                 out["blocked"] = bool(gemini_client.decide_blocked.get())
                 out["size"] = len(data)
+                video = await mod_video(m)
+                if video:
+                    got = await gemini_client.decide("Видео из группового чата.", mod_pic_questions(video=True),
+                                                     video=video[:2], fps=video[2], timeout=45, tries=2)
+                    out["video_scores"] = got and {k: round(v, 2) for k, v in got.items()}
+                    out["video_blocked"] = bool(gemini_client.decide_blocked.get())
+                    out["video_size"] = len(video[0])
+                    if out["video_blocked"]:
+                        got = await mod_frames_decide(video)
+                        out["frames_scores"] = got and {k: round(v, 2) for k, v in got.items()}
+                        out["frames_blocked"] = bool(gemini_client.decide_blocked.get())
             except Exception as exc:  # noqa: BLE001
                 out["scores_error"] = str(exc)[:100]
             try:
