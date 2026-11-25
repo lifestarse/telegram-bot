@@ -261,14 +261,46 @@ def _order(models: list[str], phase: str, ignore_cooldown: bool = False) -> list
     return ready
 
 
-def _fit_context(contents: list[types.Content], model: str) -> list[types.Content]:
+# У Gemma на бесплатном тарифе всего 16 000 входных токенов в минуту на модель
+# (квота GenerateContentInputTokensPerModelPerMinute-FreeTier, сверено 25.11.2026).
+# Запрос крупнее Google отклоняет целиком, сколько ни жди. Системный промпт
+# с описаниями инструментов основного бота сам по себе тянет на ~7.7k, а общий
+# предел истории — 50k, так что длинный чат на Gemma не проходил.
+GEMMA_INPUT_TPM = int(os.getenv("GEMMA_INPUT_TPM", "16000"))
+
+
+def _overhead_tokens(cfg) -> int:
+    """Сколько токенов запроса уходит не на историю: системный промпт и инструменты."""
+    if cfg is None:
+        return 0
+    total = 0
+    si = getattr(cfg, "system_instruction", None)
+    if isinstance(si, str):
+        total += config.estimate_tokens(si)
+    elif si is not None:
+        total += sum(config.estimate_tokens(p.text or "") for p in (getattr(si, "parts", None) or []))
+    for tool in getattr(cfg, "tools", None) or []:
+        for decl in getattr(tool, "function_declarations", None) or []:
+            data = decl.model_dump(exclude_none=True) if hasattr(decl, "model_dump") else decl
+            total += config.estimate_tokens(json.dumps(data, ensure_ascii=False, default=str))
+    return total
+
+
+def _fit_context(contents: list[types.Content], model: str, cfg=None) -> list[types.Content]:
     """Подрезает историю под конкретную модель.
 
     Слабые модели тонут в длинном диалоге: теряют, что уже сделали, и вместо
     вызова инструментов начинают сочинять объяснения. Сильным столько же
     контекста только на пользу, поэтому предел зависит от модели.
+
+    Gemma дополнительно упирается в минутную квоту входных токенов: историю
+    для неё режем, только когда иначе весь запрос в эту квоту не влезет.
     """
     limit = config.context_limit(model)
+    if "gemma" in (model or "").lower():
+        # Запас 15%: наша оценка токенов ошибается до ~10%, а токенизатор Gemma не тот, что у Gemini.
+        room = int(GEMMA_INPUT_TPM * 0.85) - _overhead_tokens(cfg)
+        limit = min(limit, max(room, 1000))
     total = 0
     keep_from = len(contents)
 
@@ -560,7 +592,7 @@ async def _request(
             try:
                 response = await client.aio.models.generate_content(
                     model=model,
-                    contents=_fit_context(contents, model),
+                    contents=_fit_context(contents, model, cfg or _CONFIG),
                     config=cfg or _CONFIG,
                 )
             except asyncio.CancelledError:
