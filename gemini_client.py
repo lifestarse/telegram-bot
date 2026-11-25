@@ -428,8 +428,14 @@ _decide_http = None
 _decide_next = 0
 
 
-async def decide(text: str, questions: dict[str, str], timeout: float = 8) -> dict[str, float] | None:
+decide_blocked = ContextVar("decide_blocked", default=False)   # последний decide() отклонён фильтром входа
+
+
+async def decide(text: str, questions: dict[str, str], timeout: float = 8,
+                 image: tuple[bytes, str] | None = None) -> dict[str, float] | None:
+    """image — (байты, mime): вопрос задаётся про картинку (модель решений видит изображения)."""
     global _decide_http, _decide_next
+    decide_blocked.set(False)
     if not DECISION_MODEL or not GEMINI_KEYS or not questions:
         return None
     try:
@@ -438,7 +444,12 @@ async def decide(text: str, questions: dict[str, str], timeout: float = 8) -> di
             _decide_http = httpx.AsyncClient(timeout=timeout)
     except Exception:  # noqa: BLE001
         return None
-    body = {"model": DECISION_MODEL, "input": text[-12000:],
+    inp = text[-12000:]
+    if image:
+        import base64
+        inp = [{"type": "text", "text": text[-4000:] or "Картинка:"},
+               {"type": "image", "mime_type": image[1], "data": base64.b64encode(image[0]).decode()}]
+    body = {"model": DECISION_MODEL, "input": inp,
             "questions": {k: {"type": "noul", "instructions": v} for k, v in questions.items()}}
     for step in range(len(GEMINI_KEYS)):
         index = (_decide_next + step) % len(GEMINI_KEYS)
@@ -457,6 +468,7 @@ async def decide(text: str, questions: dict[str, str], timeout: float = 8) -> di
             if r.status_code == 401:
                 note_key_error(index, RuntimeError(f"401 {r.text[:160]}"))
             if r.status_code == 400:
+                decide_blocked.set("blocked" in r.text.lower())
                 return None
         except Exception as exc:  # noqa: BLE001
             _track(DECISION_MODEL, index, "err")
