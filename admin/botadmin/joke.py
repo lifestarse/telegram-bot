@@ -20,6 +20,8 @@ JOKE_MAX = 50          # людей в списке, не больше
 JOKE_MSGS = 60         # их сообщений в журнале, не больше (самые свежие)
 JOKE_DAYS = 2          # и не старше стольких суток
 JOKE_BEFORE = 5        # сколько их последних сообщений показать, даже если они старше видимого журнала
+JOKE_MODELS = 10       # своих моделей у человека, не больше
+_MODEL_NAME = re.compile(r"[\w.\-/:]{1,60}")   # как названия моделей в журнале: без пробелов и кавычек
 _MODELS = ("gemini-3.1-flash-lite", "gemma-4-26b-a4b-it")   # (ответила, ошибка ключа) — если в журнале ещё нет своих
 _ANSWER = re.compile(r"^\S+ \S+  модель ([\w.\-]+): '")
 _KEY_FAIL = re.compile(r"^\S+ \S+  ([\w.\-]+): ошибка на ключе")
@@ -35,8 +37,25 @@ def _uid(value) -> str | None:
     return str(int(s))
 
 
+def _model_list(value) -> list[str] | None:
+    """Названия моделей из строки («a, b c») или списка; None — если какое-то название не подходит."""
+    parts = re.split(r"[\s,;]+", value) if isinstance(value, str) else value if isinstance(value, list) else None
+    if parts is None:
+        return None
+    out: list[str] = []
+    for p in (str(x).strip() for x in parts):
+        if not p:
+            continue
+        if not _MODEL_NAME.fullmatch(p):
+            return None
+        if p not in out:
+            out.append(p)
+    return out
+
+
 def _state(name: str) -> dict:
-    """{"users": [id…], "in_log": показывать ли и в обычном журнале (по умолчанию да)}."""
+    """{"users": [id…], "in_log": показывать ли и в обычном журнале (по умолчанию да),
+    "models": {id: [названия моделей]} — свои модели у человека; у кого нет — модели этого бота из журнала}."""
     got = _json_file(_data(name) / JOKE_FILE, {})
     got = got if isinstance(got, dict) else {}
     users = got.get("users")
@@ -45,19 +64,39 @@ def _state(name: str) -> dict:
         u = _uid(u)
         if u is not None and u not in out:
             out.append(u)
-    return {"users": out[:JOKE_MAX], "in_log": got.get("in_log") is not False}
+    users = out[:JOKE_MAX]
+    models = got.get("models") if isinstance(got.get("models"), dict) else {}
+    own = {}
+    for k, v in models.items():
+        lst = _model_list(v)
+        if _uid(k) in users and lst:
+            own[_uid(k)] = lst[:JOKE_MODELS]
+    return {"users": users, "in_log": got.get("in_log") is not False, "models": own}
 
 
 def _users(name: str) -> list[str]:
     return _state(name)["users"]
 
 
-def _save(name: str, users: list[str], in_log: bool = True) -> None:
+def _save(name: str, users: list[str], in_log: bool = True, models: dict | None = None) -> None:
     f = _data(name) / JOKE_FILE
     f.parent.mkdir(parents=True, exist_ok=True)
     tmp = f.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"users": users, "in_log": bool(in_log)}, ensure_ascii=False), encoding="utf-8")
+    own = {u: m for u, m in (models or {}).items() if u in users and m}   # убранный из шутки — и его модели
+    tmp.write_text(json.dumps({"users": users, "in_log": bool(in_log), "models": own}, ensure_ascii=False),
+                   encoding="utf-8")
     tmp.replace(f)
+
+
+def _pick(msg: dict, own: list[str] | None, default: tuple[str, str]) -> tuple[str, str]:
+    """(модель ответа, модель с ошибкой ключа) для этого сообщения: из своих моделей человека — случайно, но при
+    обновлении та же; ошибка ключа — на другой из его моделей, если их несколько. Без своих — модели бота."""
+    if not own:
+        return default
+    rnd = random.Random(f"{msg['chat']}:{msg['id']}:model")
+    ans = rnd.choice(own)
+    rest = [m for m in own if m != ans]
+    return ans, rnd.choice(rest) if rest else ans
 
 
 def _models(real: list[dict]) -> tuple[str, str]:
@@ -181,11 +220,14 @@ def _names(name: str, users: list[str]) -> dict[str, str]:
     return {k: str(v[1]) for k, v in out.items()}
 
 
-def mix(name: str, real: list[dict], users: list[str] | None = None) -> list[dict]:
+def mix(name: str, real: list[dict], users: list[str] | None = None, own: dict | None = None) -> list[dict]:
     """Настоящие строки журнала (с "ts") + придуманные, по времени. Придуманные — за то время, что видно из настоящего
     журнала, и ещё JOKE_BEFORE последних до него (в живом чате журнал покрывает минуты — иначе тот, кто давно молчит,
     в нём не появился бы вовсе). Не старше JOKE_DAYS."""
-    users = _users(name) if users is None else users
+    if users is None:
+        st = _state(name)
+        users, own = st["users"], st["models"]
+    own = own or {}
     if not users:
         return list(real)
     since = (_now() - timedelta(days=JOKE_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
@@ -198,7 +240,7 @@ def mix(name: str, real: list[dict], users: list[str] | None = None) -> list[dic
             got = [g for g in got if str(g[0]["date"])[:19] < first][-JOKE_BEFORE:] + seen
         models = _models(real)
         for msg, trig, title in got:
-            fake += _fake(msg, trig, title, models)
+            fake += _fake(msg, trig, title, _pick(msg, own.get(str(msg["sender_id"])), models))
     except (sqlite3.Error, ValueError, OverflowError):
         pass
     # sorted устойчива: настоящие строки сохраняют свой порядок, придуманные встают между ними по времени
@@ -209,7 +251,7 @@ def mix_log(name: str, real: list[dict]) -> list[dict]:
     """Для обычного журнала: подмешать, если включено. Любая ошибка здесь не должна ломать настоящий журнал."""
     try:
         st = _state(name)
-        return mix(name, real, st["users"]) if st["in_log"] else real
+        return mix(name, real, st["users"], st["models"]) if st["in_log"] else real
     except Exception:  # noqa: BLE001
         return real
 
@@ -218,7 +260,7 @@ def mix_log(name: str, real: list[dict]) -> list[dict]:
 def joke(token):
     name = _instance(token)
     st = _state(name)
-    users, in_log = st["users"], st["in_log"]
+    users, in_log, own = st["users"], st["in_log"], st["models"]
     if request.method == "POST":
         body = request.get_json(silent=True)
         if not isinstance(body, dict):
@@ -237,11 +279,22 @@ def joke(token):
             users = [u for u in users if u != gone]
         if isinstance(body.get("in_log"), bool):
             in_log = body["in_log"]
-        _save(name, users, in_log)
-    lines = mix(name, _journal(name, _count(250)), users)
+        if isinstance(body.get("models"), dict):   # {"id": кто, "list": "модель1, модель2"}; пусто — модели бота
+            who = _uid(body["models"].get("id"))
+            if who is None or who not in users:
+                return _err("Этого человека нет в списке")
+            lst = _model_list(body["models"].get("list") or "")
+            if lst is None:
+                return _err("Название модели — латиница, цифры и . - _ / : без пробелов и кавычек")
+            if len(lst) > JOKE_MODELS:
+                return _err(f"Не больше {JOKE_MODELS} моделей на человека")
+            own = {**own, who: lst}
+        _save(name, users, in_log, own)
+        own = _state(name)["models"]
+    lines = mix(name, _journal(name, _count(250)), users, own)
     names = _names(name, users)
     out = {"ok": True, "lines": [{"t": x["t"], "lvl": x["lvl"]} for x in lines], "in_log": in_log,
-           "users": [{"id": u, "name": names.get(u, "")} for u in users]}
+           "users": [{"id": u, "name": names.get(u, ""), "models": own.get(u, [])} for u in users]}
     if request.args.get("people"):   # для выбора, кого добавить — только при открытии вкладки (это долгий запрос)
         # все, и те, кто уже в списке: страница сама их скрывает и возвращает в выбор, когда их уберут
         out["people"] = [{"id": p["id"], "name": p["name"]} for p in _people(name)][:1500]

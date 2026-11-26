@@ -62,7 +62,7 @@ class JokeLogTest(unittest.TestCase):
 
     def test_messages_look_like_the_bot_wrote_them(self):
         d = self.c.post("/ext/t/api/joke", json={"add": "777"}).get_json()
-        self.assertEqual(d["users"], [{"id": "777", "name": "Шутник (@joker)"}])
+        self.assertEqual(d["users"], [{"id": "777", "name": "Шутник (@joker)", "models": []}])
         text = [x["t"] for x in d["lines"]]
         said = [t for t in text if "MOOD:" in t]
         self.assertEqual(len(said), 2, "два сообщения в окне журнала, в своём чате")
@@ -82,7 +82,7 @@ class JokeLogTest(unittest.TestCase):
         self.assertEqual(self.c.post("/ext/t/api/joke", data="add=1").status_code, 400)
         self.c.post("/ext/t/api/joke", json={"add": "777"})
         self.c.post("/ext/t/api/joke", json={"add": "777"})
-        self.assertEqual(json.loads((self.data / "joke_log.json").read_text(encoding="utf-8")), {"users": ["777"], "in_log": True})
+        self.assertEqual(json.loads((self.data / "joke_log.json").read_text(encoding="utf-8")), {"users": ["777"], "in_log": True, "models": {}})
         d = self.c.post("/ext/t/api/joke", json={"remove": "777"}).get_json()
         self.assertEqual(d["users"], [])
         self.assertFalse(any("MOOD:" in x["t"] for x in d["lines"]))
@@ -91,7 +91,7 @@ class JokeLogTest(unittest.TestCase):
         for bad in ("--5", "²", "9" * 25, ""):
             self.c.post("/ext/t/api/joke", json={"add": bad})
         self.c.post("/ext/t/api/joke", json={"add": "0777"})
-        self.assertEqual(json.loads((self.data / "joke_log.json").read_text(encoding="utf-8")), {"users": ["777"], "in_log": True})
+        self.assertEqual(json.loads((self.data / "joke_log.json").read_text(encoding="utf-8")), {"users": ["777"], "in_log": True, "models": {}})
         # испорченный вручную файл не ломает вкладку
         (self.data / "joke_log.json").write_text(json.dumps({"users": ["--5", "9" * 25, "777", "0777"]}), encoding="utf-8")
         d = self.c.get("/ext/t/api/joke").get_json()
@@ -153,6 +153,29 @@ class JokeLogTest(unittest.TestCase):
         self.assertTrue(all("модель gemini-3.8-live: " in t for t in mine), mine)
         fails = [t for t in text if "ошибка на ключе #1: 503 UNAVAILABLE. {" in t]
         self.assertTrue(all("gemma-4-31b-it: " in t for t in fails), fails)
+
+    def test_own_models_per_person(self):
+        self.c.post("/ext/t/api/joke", json={"add": "777"})
+        self.c.post("/ext/t/api/joke", json={"add": "500"})
+        bad = self.c.post("/ext/t/api/joke", json={"models": {"id": "777", "list": "gpt 'x'"}})
+        self.assertEqual(bad.status_code, 400)
+        self.assertEqual(self.c.post("/ext/t/api/joke", json={"models": {"id": "1", "list": "a"}}).status_code, 400)
+        d = self.c.post("/ext/t/api/joke", json={"models": {"id": "777", "list": "grok-9, claude-opus-7\nclaude-opus-7"}}).get_json()
+        self.assertEqual(d["users"][0]["models"], ["grok-9", "claude-opus-7"])
+        self.assertEqual(d["users"][1]["models"], [])
+        text = [x["t"] for x in d["lines"]]
+        joker = [t for t in text if "MOOD:" in t and ("я бот" in t or "второе" in t)]
+        self.assertTrue(joker and all("модель grok-9: " in t or "модель claude-opus-7: " in t for t in joker), joker)
+        vasya = [t for t in text if "MOOD:" in t and "кто тут бот" in t]
+        self.assertTrue(vasya and all("модель gemini-3.1-flash-lite: " in t for t in vasya), "у Васи — модели бота")
+        self.assertEqual(d["lines"], self.c.get("/ext/t/api/joke").get_json()["lines"], "при обновлении — те же")
+        self.assertTrue(any("модель grok-9: " in t or "модель claude-opus-7: " in t for t in self._log()), "и в обычном")
+        d = self.c.post("/ext/t/api/joke", json={"models": {"id": "777", "list": ""}}).get_json()
+        self.assertEqual(d["users"][0]["models"], [], "пусто — снова модели бота")
+        self.c.post("/ext/t/api/joke", json={"models": {"id": "777", "list": "grok-9"}})
+        self.c.post("/ext/t/api/joke", json={"remove": "777"})
+        self.c.post("/ext/t/api/joke", json={"add": "777"})
+        self.assertEqual(self.c.get("/ext/t/api/joke").get_json()["users"][-1]["models"], [], "убрали — модели забыты")
 
     def test_registered_everywhere(self):
         html = (ROOT / "admin/ext_admin.html").read_text(encoding="utf-8")
