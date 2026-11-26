@@ -89,6 +89,8 @@
   .bar { height:8px; border-radius:99px; background:#0b101c; border:1px solid var(--line); overflow:hidden; margin:4px 0 2px; }
   .bar i { display:block; height:100%; background:var(--acc); }
   .bar i.hot { background:#ffc857; } .bar i.full { background:var(--bad); }
+  #wipe-status:empty { display:none; } #wipe-status { border:1px solid var(--line); border-radius:12px; padding:10px 14px; margin:10px 0; }
+  #wipe-status ul { margin:6px 0; padding-left:20px; } #wipe-status .log { max-height:180px; }
   .use { padding:9px 0; border-bottom:1px dashed var(--line); } .use:last-child { border-bottom:0; }
   .use .top { display:flex; justify-content:space-between; gap:10px; } .use .top b { overflow-wrap:anywhere; font-weight:600; }
   .use .top span { flex:none; font-variant-numeric:tabular-nums; }
@@ -369,6 +371,17 @@
     </div>
     <pre id="log" class="log">Нажмите «Обновить».</pre>
   </section>
+
+  <section id="s-wipe">
+    <h2>Очистка аккаунта</h2>
+    <p class="dim">⚠ Удаляет отмеченное во всех чатах за всю историю аккаунта. Отменить удаление нельзя. Работа идёт в самом боте и может занять часы: Telegram заставляет делать паузы. Чаты, где работает бот, он не покидает — уберите их в разделе «Чаты», если нужно. Секретные чаты есть только на телефоне, до них бот не дотягивается.</p>
+    <div id="wipe-opts"></div>
+    <h3>Подтверждение</h3>
+    <p class="dim">Введите @ник аккаунта. Потом бот напишет в «Избранное» этого аккаунта, что будет удалено, и код — ответьте там на его сообщение, и только тогда очистка начнётся.</p>
+    <input id="wipe-user" type="text" autocomplete="off" spellcheck="false" aria-label="@ник аккаунта для подтверждения">
+    <button id="b-wipe" class="bad">Удалить выбранное</button>
+    <div id="wipe-status" role="status" aria-live="polite"></div>
+  </section>
 </main>
 <div id="modal" class="modal" hidden>
   <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="modal-title">
@@ -397,6 +410,7 @@ const TABS = [
   ['dip', 'Дипломатия', ['s-dip']],
   ['assist', 'Помощник', ['s-assist', 's-browser']],
   ['stats', 'Расход и журнал', ['s-usage', 's-log']],
+  ['wipe', 'Очистка', ['s-wipe']],
 ];
 const TAB_KEY = 'tab:' + location.pathname;
 let tabNow = (location.hash.match(/tab=(\w+)/) || [])[1] || localStorage.getItem(TAB_KEY) || '';
@@ -421,7 +435,7 @@ function drawTabs() {
 
 // Страница настроек основного бота (/userbot/settings/): только разделы поведения, остальное скрыто и не запрашивается.
 const ONLY = location.pathname.startsWith('/userbot/settings');
-const ONLY_API = ['state', 'settings', 'rule', 'role', 'persona', 'templates', 'template', 'diplomacy', 'say', 'eleven', 'main_chats', 'listen', 'assist', 'usage', 'log', 'user_find', 'browser/start', 'browser/state', 'browser/act', 'browser/stop'];
+const ONLY_API = ['state', 'settings', 'rule', 'role', 'persona', 'templates', 'template', 'diplomacy', 'say', 'eleven', 'main_chats', 'listen', 'assist', 'usage', 'log', 'user_find', 'browser/start', 'browser/state', 'browser/act', 'browser/stop', 'wipe', 'wipe/state', 'wipe/cancel'];
 if (ONLY) {
   document.title = 'Настройки юзербота';
   $('page-title').textContent = 'Настройки юзербота';
@@ -1002,7 +1016,61 @@ setInterval(() => { if ($('log-auto').checked && !document.hidden) loadLog(); },
 window.addEventListener('unhandledrejection', e => say('Ошибка страницы: ' + (e.reason && e.reason.message || e.reason), true));
 window.addEventListener('error', e => say('Ошибка страницы: ' + e.message, true));
 drawTabs();
-load().then(() => showTab(tabNow)).then(loadSettings).then(loadTemplates).then(loadDip).then(loadEleven).then(loadMainChats).then(() => showTab(tabNow)).then(loadUsage); setInterval(() => { if (!document.hidden) load(); }, 15000);
+// ---------- очистка аккаунта ----------
+const WIPE_COUNTS = { msgs_private: 'сообщений в личках', msgs_groups: 'моих сообщений в группах', posts: 'постов в каналах', scheduled: 'отложенных',
+  groups_cleared_all: 'групп очищено у всех', groups_hidden: 'групп скрыто у меня', left_groups: 'групп покинуто', left_channels: 'каналов покинуто',
+  bots: 'чатов с ботами', contacts: 'контактов', photos: 'фото профиля', stories: 'историй', kept_served: 'рабочих чатов бота оставлено',
+  kept_owned: 'своих групп и каналов оставлено', skipped: 'пропущено: нет прав или чат закрыт' };
+let wipeTimer = null, wipeBuilt = false, wipeActive = false;
+function wipeAgain(ms) { clearTimeout(wipeTimer); wipeTimer = setTimeout(function tick() { if (document.hidden) wipeTimer = setTimeout(tick, 3000); else loadWipe(); }, ms); }
+async function loadWipe() {
+  let d;
+  try { d = await api('wipe/state'); } catch (e) { d = { ok: false }; }
+  if (!d.ok) { if (wipeActive || !wipeBuilt) wipeAgain(10000); return; }   // сбой связи — ход работы не замирает
+  if (!wipeBuilt) {
+    wipeBuilt = true;
+    const box = $('wipe-opts'); let group = '';
+    d.options.forEach(o => {
+      if (o.group !== group) { group = o.group; box.append(el('h3', '', group)); }
+      const l = el('label', 'sw'); const i = el('input'); i.type = 'checkbox'; i.dataset.opt = o.id;
+      const t = el('span', '', o.title); if (o.hint) { t.append(document.createElement('br')); t.append(el('span', 'dim', o.hint)); }
+      l.append(i, t); box.append(l);
+    });
+  }
+  $('wipe-user').placeholder = d.need ? 'Введите ' + d.need : 'Бот ещё не знает свой аккаунт';
+  const st = d.state || {}, box = $('wipe-status'), when = t => t ? new Date(t * 1000).toLocaleTimeString() : '';
+  const active = st.status === 'waiting' || st.status === 'running';
+  $('b-wipe').disabled = st.status === 'running';
+  const parts = [];
+  const head = { waiting: '⏳ Ждём подтверждения в «Избранном» аккаунта до ' + when(st.expires) + '. Ответьте там на сообщение бота: УДАЛИТЬ и код.',
+    running: '🧹 Идёт очистка' + (st.current ? ': ' + st.current : '') + (st.total ? ` — чатов ${st.done_n || 0} из ${st.total}` : ''),
+    done: '✅ Очистка закончена ' + when(st.finished), cancelled: '⏹ Остановлено ' + when(st.finished || st.ts),
+    expired: 'Запрос истёк: подтверждения не было. Можно отправить заново.', error: '⚠ Очистка прервалась: ' + (st.error || '') }[st.status];
+  if (head) parts.push(el('b', '', head));
+  if (st.status === 'running' && st.flood_until && st.flood_until * 1000 > Date.now()) parts.push(el('p', 'dim', 'Telegram попросил паузу до ' + when(st.flood_until) + ' — бот подождёт и продолжит сам.'));
+  if (st.status === 'running' && st.total) { const bar = el('div', 'bar'); const i = el('i'); i.style.width = Math.round(100 * (st.done_n || 0) / st.total) + '%'; bar.append(i); parts.push(bar); }
+  const cnt = Object.entries(st.counts || {}).filter(([, v]) => v);
+  if (cnt.length) { const ul = el('ul'); cnt.forEach(([k, v]) => ul.append(el('li', '', (WIPE_COUNTS[k] || k) + ': ' + v))); parts.push(ul); }
+  if (active) { const b = el('button', 'ghost', st.status === 'running' ? 'Остановить очистку' : 'Отменить запрос');
+    b.onclick = async () => { b.disabled = true; const r = await api('wipe/cancel', {}); say(r.ok ? 'Останавливаю' : (r.error || 'Не получилось'), !r.ok); loadWipe(); }; parts.push(b); }
+  if ((st.log || []).length) { const det = el('details'); det.append(el('summary', '', 'Что сделано')); det.append(el('pre', 'log', st.log.map(([t, x]) => when(t) + '  ' + x).join('\n'))); parts.push(det); }
+  if (active && !d.listens) parts.push(el('p', 'dim', 'Бот сейчас не запущен — после запуска очистка продолжится сама.'));
+  box.replaceChildren(...parts);
+  wipeActive = active;
+  clearTimeout(wipeTimer);
+  if (active) wipeAgain(3000);
+}
+$('b-wipe').onclick = async () => {
+  const opts = [...document.querySelectorAll('#wipe-opts input[data-opt]')].filter(i => i.checked).map(i => i.dataset.opt);
+  if (!opts.length) { say('Отметьте, что удалить', true); return; }
+  if (!confirm('Отправить запрос на очистку? Начнётся она только после вашего ответа в «Избранном» Telegram, но удалённое потом не вернуть.')) return;
+  const b = $('b-wipe'); b.disabled = true;
+  const r = await api('wipe', { opts, username: $('wipe-user').value });
+  b.disabled = false;
+  if (r.ok) { say('Запрос отправлен — откройте «Избранное» в Telegram'); $('wipe-user').value = ''; } else say(r.error || 'Не получилось', true);
+  loadWipe();
+};
+load().then(() => showTab(tabNow)).then(loadSettings).then(loadTemplates).then(loadDip).then(loadEleven).then(loadMainChats).then(() => showTab(tabNow)).then(loadUsage); loadWipe(); setInterval(() => { if (!document.hidden) load(); }, 15000);
 </script>
 </body>
 </html>
