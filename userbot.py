@@ -1391,6 +1391,11 @@ PLANS_MAX = int(os.getenv("USERBOT_PLANS_MAX", "20"))
 MOD_PER_HOUR = int(os.getenv("USERBOT_MOD_PER_HOUR", "6"))          # наказаний в час на чат, не больше
 MOD_PERSON_GAP = int(os.getenv("USERBOT_MOD_PERSON_GAP", "21600"))  # одного человека — не чаще раза в 6 часов
 MOD_SURE = float(os.getenv("USERBOT_MOD_SURE", "0.85"))
+# Новичок — его первые MOD_NEW_MSGS сообщений в чате (по базе юзербота). Рекламу шлют свежие аккаунты, и модель уверенно
+# называет её рекламой, но «явным и серьёзным нарушением» считает лишь половину. Поэтому новичку хватает оценки рекламы
+# от MOD_NEW_SPAM, без вопроса о серьёзности. 0 — правило выключено.
+MOD_NEW_MSGS = int(os.getenv("USERBOT_MOD_NEW_MSGS", "3"))
+MOD_NEW_SPAM = float(os.getenv("USERBOT_MOD_NEW_SPAM", "0.8"))
 MOD_CMD = re.compile(r"^\s*(варн|мут|бан|кик|анварн|снять варн)\b", re.IGNORECASE)
 # Команды модерации по видам нарушений. Точные фразы у каждого чата свои (Iris, Rose, свой бот…): их выясняет
 # модель по просьбе админа — по истории чата или спросив его — и сохраняет через set_moderation.
@@ -5752,7 +5757,15 @@ async def serve_group(c: TelegramClient, me, group: str):
             "spam": "Это спам, флуд или реклама?", "threat": "Это угроза?", "nsfw": "Это порнография или пошлятина?"})
         if got is None and not gemini_client.decide_blocked.get():
             raise ModRetry("быстрая модель недоступна")
-        if not got or got.get("bad", 0) < MOD_SURE:
+        if not got:
+            return
+        if MOD_NEW_MSGS and got.get("spam", 0) >= MOD_NEW_SPAM \
+                and len(ubdb.recent_by(chat, sid, rec["id"], MOD_NEW_MSGS)) < MOD_NEW_MSGS:
+            log.info("%s: модерация: #%s — новичок с рекламой (%.2f), серьёзность не спрашиваю", title, rec["id"],
+                     got["spam"])
+            await mod_punish(rec, "Спам", got["spam"], text)
+            return
+        if got.get("bad", 0) < MOD_SURE:
             return
         why = max(("insult", "spam", "threat", "nsfw"), key=lambda k: got.get(k, 0))
         if got.get(why, 0) < 0.7:

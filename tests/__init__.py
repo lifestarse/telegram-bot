@@ -33,3 +33,6 @@ if not LIVE:
 
 # Свой обработчик логов до userbot: его basicConfig тогда ничего не делает и не открывает userbot.log.
 logging.basicConfig(level=logging.WARNING)
+# Асинхронные тесты идут в отладочном режиме asyncio, и он предупреждает о каждом шаге дольше 0.1 с
+# (база SQLite, разбор кода). Для тестов это шум; ошибки asyncio по-прежнему видны.
+logging.getLogger("asyncio").setLevel(logging.ERROR)
