@@ -4,9 +4,10 @@
 Источники:
   • список званий («⭐⭐⭐ Главные подсосы / 🏐 Саша …») — полный снимок на свой момент, заменяет прежний;
   • «✅ X назначен(а) <звание> [N]» и «❎ Модератор X разжалован(а)» — изменения после снимка.
-Кого именно назначили, узнаём по цепочке ответов (событие → команда модератора → сообщение того, кого назначили), а если
-цепочки нет — по имени среди тех, кто писал в чат. Имя, которое не удалось однозначно связать с человеком, тоже
-запоминается: такого человека узнаём по имени.
+Кого именно назначили, узнаём по ссылке на человека в сообщении Iris, по цепочке ответов (событие → команда
+модератора → сообщение того, кого назначили) или по имени среди тех, кто писал в чат. От наказаний освобождает только
+узнанный id: имя, которое не удалось связать с одним человеком, лишь показывается в админке — иначе от варна ушёл бы
+любой тёзка или тот, кто взял имя модератора. Если такого всё же накажут, Iris откажет, и бот запомнит его по id.
 """
 import re
 import unicodedata
@@ -58,23 +59,22 @@ def parse_event(text) -> tuple | None:
 
 
 class Staff:
-    """people: id → {"name", "rank", "title"}; names: имя (norm) → {"name", "rank", "title"} для не узнанных по id."""
+    """people: id → {"name", "rank", "title"}; names: имя (norm) → то же для не узнанных по id (только для показа);
+    upto — id последнего учтённого сообщения бота-модератора."""
 
     def __init__(self, data: dict | None = None):
         data = data if isinstance(data, dict) else {}
-        self.people = {int(k): v for k, v in (data.get("people") or {}).items() if str(k).lstrip("-").isdigit()}
-        self.names = dict(data.get("names") or {})
+        people = data.get("people") if isinstance(data.get("people"), dict) else {}
+        self.people = {int(k): v for k, v in people.items() if str(k).lstrip("-").isdigit() and isinstance(v, dict)}
+        self.names = dict(data.get("names")) if isinstance(data.get("names"), dict) else {}
+        self.upto = int(data.get("upto") or 0) if str(data.get("upto") or 0).isdigit() else 0
 
     def to_json(self) -> dict:
-        return {"people": {str(k): v for k, v in self.people.items()}, "names": self.names}
+        return {"people": {str(k): v for k, v in self.people.items()}, "names": self.names, "upto": self.upto}
 
-    def has(self, sender_id, name="", writers=None) -> bool:
-        """Должностное ли лицо. Узнанного только по имени признаём, лишь если под этим именем в чате писал один
-        человек — он сам (writers — id всех, кто писал под этим именем): иначе любой «Саша» или тот, кто взял имя
-        модератора, уходил бы от наказания."""
-        if sender_id in self.people:
-            return True
-        return bool(norm(name)) and norm(name) in self.names and set(writers or ()) == {sender_id}
+    def has(self, sender_id) -> bool:
+        """Должностное ли лицо — только по узнанному id."""
+        return sender_id in self.people
 
     def __len__(self) -> int:
         return len(self.people) + len(self.names)
@@ -112,6 +112,8 @@ class Staff:
         """Учесть сообщение бота-модератора. links — ссылки на людей в нём по порядку: [(имя norm, id)].
         Возвращает, что изменилось (для журнала), или None."""
         text = rec.get("text") or ""
+        if isinstance(rec.get("id"), int):
+            self.upto = max(self.upto, rec["id"])
         by_name: dict = {}
         for key, uid in links or []:
             by_name.setdefault(key, []).append(uid)

@@ -724,7 +724,7 @@ async function loadSettings() {
       // Должностные лица по сообщениям Iris (список званий, назначения, разжалования): их модерация не трогает.
       if ((m.staff || []).length) {
         d.append(el('p', 'dim', 'Должностные лица чата по сообщениям Iris — их не наказывает:'));
-        const ul = el('ul', 'dim'); m.staff.forEach(p => ul.append(el('li', '', '⭐'.repeat(Math.max(0, Math.min(10, p.rank))) + ' ' + (p.title || '') + ' — ' + (p.name || 'ID ' + p.id) + (p.id ? '' : ' (узнаёт по имени)'))));
+        const ul = el('ul', 'dim'); m.staff.forEach(p => ul.append(el('li', '', '⭐'.repeat(Math.max(0, Math.min(10, p.rank))) + ' ' + (p.title || '') + ' — ' + (p.name || 'ID ' + p.id) + (p.id ? '' : ' — не узнан по id, пока может получить варн (откажет Iris — бот запомнит)'))));
         d.append(ul);
       }
       // Кого бот-модератор наказывать отказался («ранг модератора недостаточен», «администратор чата»): бот их больше не трогает.

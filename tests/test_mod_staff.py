@@ -79,12 +79,11 @@ class StaffTest(unittest.TestCase):
         self.assertEqual(s.people[10]["rank"], 5)
         self.assertTrue(s.has(11) and s.has(12), "имена по-ирисовски узнаны")
         self.assertTrue(s.has(1321832020), "id вместо имени")
-        self.assertTrue(s.has(999, "Moridin", {999}), "не писал в чат — узнаём по имени, если он под ним один")
-        self.assertFalse(s.has(999, "Moridin", {999, 1000}), "под этим именем пишут двое — по имени не признаём")
-        self.assertFalse(s.has(999, "Moridin"), "кто писал под именем — неизвестно")
+        self.assertFalse(s.has(999), "не писал в чат — только показываем, от наказаний освобождает лишь id")
+        self.assertIn("moridin", s.names)
         self.assertNotIn(13, s.people, "две «Саши» в списке — по имени одного человека не угадываем")
-        self.assertTrue(s.has(13, "Саша", {13}))
-        self.assertFalse(s.has(14, "Коля", {14}))
+        self.assertFalse(s.has(14))
+        self.assertEqual(s.upto, 1)
 
     def test_links_are_exact(self):
         s = modstaff.Staff()
@@ -123,8 +122,8 @@ class StaffTest(unittest.TestCase):
         s.feed({"id": 1, "text": LIST}, msgs(), resolver())
         again = modstaff.Staff(json.loads(json.dumps(s.to_json())))
         self.assertEqual(again.people, s.people)
-        self.assertTrue(again.has(1, "Moridin", {1}))
-        self.assertEqual(len(modstaff.Staff({"people": {"x": {}}, "names": None})), 0)
+        self.assertEqual((again.names, again.upto), (s.names, 1))
+        self.assertEqual(len(modstaff.Staff({"people": {"x": {}, "5": "мусор"}, "names": None, "upto": "x"})), 0)
 
 
 class DbTest(unittest.TestCase):
@@ -168,7 +167,7 @@ class ModerationTest(unittest.IsolatedAsyncioTestCase):
                              chat_admins=set(), feed=deque(), quick_decide=quick_decide, staff=staff,
                              staff_names={modstaff.norm("Moridin"): {999}, modstaff.norm("LarpLas🇦🇫"): {12},
                                           modstaff.norm("Саша"): {13, 15}})
-        for sid, name in ((12, "LarpLas🇦🇫"), (999, "Moridin")):
+        for sid, name in ((12, "LarpLas🇦🇫"), (10, "Максим Бойко")):
             await ns["mod_check"]({"id": 100 + next(n), "sender_id": sid, "name": name, "text": "Реклама торрентов",
                                    "media": "", "reply_to": None, "date": "2026-11-26T04:00:00+00:00"})
         self.assertEqual(ns["c"].sent, [], "должностных лиц не наказываем")
@@ -178,6 +177,70 @@ class ModerationTest(unittest.IsolatedAsyncioTestCase):
         await ns["mod_check"]({"id": 201, "sender_id": 15, "name": "Саша", "text": "Реклама торрентов", "media": "",
                                "reply_to": None, "date": "2026-11-26T04:00:00+00:00"})
         self.assertEqual(len(ns["c"].sent), 2, "обычную «Сашу» с именем как у модератора наказываем")
+
+
+class StartupTest(unittest.IsolatedAsyncioTestCase):
+    """Сборка при запуске: по истории, со ссылками из Telegram, сохранённое не теряется."""
+    IRIS = 707693258
+
+    @classmethod
+    def setUpClass(cls):
+        serve_group_tree()
+
+    def make(self, chat, saved=None, fetched=None):
+        import asyncio
+        import ubdb
+        folder = pathlib.Path(tempfile.mkdtemp(dir=u.DATA))
+        staff_file = folder / "mod_staff.json"
+        fetched = fetched if fetched is not None else {}
+
+        async def get_messages(entity, ids):
+            return [fetched.get(i) for i in ids]
+        ns = dict(vars(u))
+        ns.update(chat=chat, title="Чат", c=SimpleNamespace(get_messages=get_messages), entity="chat",
+                  staff=modstaff.Staff(saved), staff_names={}, staff_ready=asyncio.Event(), staff_upto=[0],
+                  staff_file=staff_file, find_msg=lambda i: ubdb.get(chat, i) if i else None,
+                  BOT_IDS={self.IRIS}, spawn=lambda coro: coro.close())
+        from tests.support import serve_group_parts
+        return serve_group_parts({"staff_seen", "staff_resolve", "staff_save", "staff_bot", "staff_load"}, ns)
+
+    def add(self, chat, i, text, sid=None, name="Iris | Чат-менеджер (@iris_cm_bot)"):
+        import ubdb
+        ubdb.add(chat, {"id": i, "date": "2026-11-26T04:00:00+00:00", "sender_id": sid or self.IRIS, "name": name,
+                        "text": text, "media": "", "reply_to": None})
+
+    async def test_all_events_after_list_count_and_links_win(self):
+        chat = "startup_a"
+        self.add(chat, 1, "привет", sid=500, name="Вася")
+        self.add(chat, 10, "⭐ Младшие\n🏐 Вася\n🏐 Незнакомец")
+        for i in range(150):
+            self.add(chat, 11 + i, f"✅ Человек{i}⁬ назначен(а) Младшим [1]")
+            self.add(chat, 1000 + i, "сообщение", sid=600 + i, name=f"Человек{i}")
+        self.add(chat, 2000, "⭐ Младшие\n🏐 Фальшивка", sid=4242, name="Шутник (@funnybot)")
+        link = SimpleNamespace(id=10, get_entities_text=lambda: [])
+        from telethon.tl.types import MessageEntityMentionName
+        link.get_entities_text = lambda: [(MessageEntityMentionName(0, 4, 500), "Вася"),
+                                          (MessageEntityMentionName(0, 10, 777), "Незнакомец")]
+        ns = self.make(chat, fetched={10: link})
+        await ns["staff_load"]()
+        st = ns["staff"]
+        self.assertTrue(st.has(777), "по ссылке из Telegram — даже не писавший в чат")
+        self.assertTrue(st.has(600) and st.has(749), "все 150 событий после списка учтены, и ранние тоже")
+        self.assertFalse(any(v["name"] == "Фальшивка" for v in st.people.values()), "не Iris — не учитываем")
+        self.assertTrue(ns["staff_ready"].is_set())
+        saved = json.loads(ns["staff_file"].read_text(encoding="utf-8"))
+        self.assertIn("777", saved["people"])
+
+    async def test_saved_list_kept_when_history_has_none(self):
+        chat = "startup_b"
+        self.add(chat, 5, "сообщение", sid=900, name="Петя")
+        self.add(chat, 7, "старое", sid=901, name="Старый")
+        self.add(chat, 50, "✅ Петя⁬ назначен(а) Младшим [1]")
+        ns = self.make(chat, saved={"people": {"321": {"name": "Модер", "rank": 3, "title": "Главные"}}, "upto": 40})
+        await ns["staff_load"]()
+        st = ns["staff"]
+        self.assertTrue(st.has(321), "список удалён из истории — сохранённый не теряем")
+        self.assertTrue(st.has(900), "новое событие после сохранённого учтено")
 
 
 @unittest.skipUnless(importlib.util.find_spec("flask"), "админка (flask) в этом окружении не установлена")

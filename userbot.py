@@ -3847,6 +3847,14 @@ async def send_gif(c: TelegramClient, entity, query: str, reply_to, bot: str = "
         return None
 
 
+_HISTORY_DONE: dict = {}
+
+
+def _history_done(chat: str) -> asyncio.Event:
+    """Событие «старая история этого чата докачана целиком» — по нему перечитывается то, что собирается по истории."""
+    return _HISTORY_DONE.setdefault(chat, asyncio.Event())
+
+
 async def backfill(c: TelegramClient, entity, path: Path) -> None:
     """Докачивает в базу всю старую историю (до самого первого сообщения), от новых
     к старым; после перезапуска продолжает с места остановки."""
@@ -3874,6 +3882,8 @@ async def backfill(c: TelegramClient, entity, path: Path) -> None:
     ubdb.add_many(chat, batch, replace=False)
     done.touch()
     log.info("%s: старая история скачана целиком (+%d, всего %d)", title, count, ubdb.bounds(chat)[2])
+    if count:
+        _history_done(chat).set()
 
 
 # ---------- личные сообщения ----------
@@ -6030,7 +6040,7 @@ async def serve_group(c: TelegramClient, me, group: str):
         return rec.get("sender_id") in BOT_IDS and "iris" in str(rec.get("name") or "").lower()
 
     def staff_has(rec: dict) -> bool:
-        return staff.has(rec.get("sender_id"), rec.get("name"), staff_names.get(modstaff.norm(rec.get("name"))))
+        return staff.has(rec.get("sender_id"))
 
     def staff_resolve(name: str):
         ids = staff_names.get(modstaff.norm(name)) or set()
@@ -6048,25 +6058,29 @@ async def serve_group(c: TelegramClient, me, group: str):
             for sid, name in await asyncio.to_thread(ubdb.sender_names, chat):
                 staff_seen({"sender_id": sid, "name": name})
             rows = [r for r in await asyncio.to_thread(ubdb.staff_msgs, chat) if staff_bot(r)]
-            if rows:
-                staff.people, staff.names = {}, {}   # собираем заново по истории
-            for r in rows:
-                staff.feed(r, find_msg, staff_resolve)
-                staff_upto[0] = max(staff_upto[0], r["id"])
-            # Последний список званий и события после него — ещё раз из Telegram, со ссылками на людей: так id точные,
-            # а не угаданные по имени. Не получилось — остаётся собранное по истории.
             last = max((i for i, r in enumerate(rows) if modstaff.parse_list(r["text"])), default=None)
             if last is not None:
-                tail = [rows[last]] + rows[last + 1:][-99:]   # сам список — всегда, события после него — последние
+                # Список званий — полный снимок: собираем заново с последнего списка, события до него не важны.
+                # Список и события после него — ещё раз из Telegram, со ссылками на людей: так id точные. Что не
+                # перечиталось (сбой, удалено, больше 1000), учитываем по истории, без ссылок.
+                seq = rows[last:]
+                ids = [seq[0]["id"]] + [r["id"] for r in seq[1:]][-999:]
                 try:
-                    got = await c.get_messages(entity, ids=[r["id"] for r in tail])
-                    if got and got[0] is not None:   # список в Telegram ещё есть — иначе остаётся собранное
-                        exact = modstaff.Staff()
-                        for r, m in zip(tail, got):
-                            exact.feed(r, find_msg, staff_resolve, _mention_ids(m) if m else None)
-                        staff.people, staff.names = exact.people, exact.names
+                    fresh = {m.id: m for m in await c.get_messages(entity, ids=ids) if m}
                 except Exception as exc:  # noqa: BLE001
+                    fresh = {}
                     log.info("%s: список званий из Telegram не перечитал: %s", title, str(exc)[:80])
+                rebuilt = modstaff.Staff()
+                for r in seq:
+                    rebuilt.feed(r, find_msg, staff_resolve, _mention_ids(fresh[r["id"]]) if r["id"] in fresh else None)
+                staff.people, staff.names, staff.upto = rebuilt.people, rebuilt.names, rebuilt.upto
+            else:
+                # Списка в истории нет (удалён или не докачан) — к сохранённому добавляем только новые события.
+                for r in rows:
+                    if r["id"] > staff.upto:
+                        staff.feed(r, find_msg, staff_resolve)
+            if rows:
+                staff_upto[0] = max(staff_upto[0], rows[-1]["id"])
             staff_save()
             if len(staff):
                 log.info("%s: должностных лиц по истории бота-модератора: %d (по id %d) — модерация их не трогает",
@@ -6088,6 +6102,12 @@ async def serve_group(c: TelegramClient, me, group: str):
             log.info("%s: должностные лица: %s (всего %d)", title, note, len(staff))
             staff_save()
     spawn(staff_load())
+
+    async def staff_after_backfill() -> None:
+        """Старая история докачалась (в ней может быть список званий) — пересобираем по ней."""
+        await _history_done(chat).wait()
+        await staff_load()
+    spawn(staff_after_backfill())
 
     event_times: deque = deque()
 
