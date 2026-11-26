@@ -6066,13 +6066,13 @@ async def serve_group(c: TelegramClient, me, group: str):
             last = max((i for i, r in enumerate(rows) if modstaff.parse_list(r["text"])), default=None)
             seq = rows[last:] if last is not None else []
             fresh: dict = {}
-            if seq and seq[0]["id"] != staff.base:   # в истории список новее (или другой), чем тот, с которого собрано
+            if seq and seq[0]["id"] > staff.base:   # в истории список новее того, с которого собрано
                 ids = [seq[0]["id"]] + [r["id"] for r in seq[1:]][-999:]
                 try:
                     fresh = {m.id: m for m in await c.get_messages(entity, ids=ids) if m}
                 except Exception as exc:  # noqa: BLE001
                     log.info("%s: список званий из Telegram не перечитал: %s", title, str(exc)[:80])
-            if seq and seq[0]["id"] != staff.base:
+            if seq and seq[0]["id"] > staff.base:
                 # Список званий — полный снимок: собираем заново с последнего списка, события до него не важны.
                 # Список и события после него — ещё раз из Telegram, со ссылками на людей: так id точные. Что не
                 # перечиталось (сбой, удалено, больше 1000), учитываем по истории, без ссылок.
