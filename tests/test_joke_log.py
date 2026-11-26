@@ -37,9 +37,10 @@ class JokeLogTest(unittest.TestCase):
                     "ts": "2026-11-26 09:59:58"},
                    {"t": "11-26 10:00:10  gemma: ошибка на ключе #1: 503", "lvl": "WARNING", "ts": "2026-11-26 10:00:10"},
                    {"t": "11-26 10:00:40  Литературная битва: злость 2.0", "lvl": "INFO", "ts": "2026-11-26 10:00:40"}]
+        self.journal = journal
         patch = {"_instance": lambda token: "x", "_data": lambda name: data, "_dir": lambda name: data,
                  "_env_read": lambda name: {"USERBOT_GROUP": "lit"},
-                 "_now": lambda: __import__("datetime").datetime(2026, 11, 26, 12, tzinfo=__import__("datetime").timezone.utc), "_journal": lambda name, n: list(journal),
+                 "_now": lambda: __import__("datetime").datetime(2026, 11, 26, 12, tzinfo=__import__("datetime").timezone.utc), "_journal": lambda name, n: list(self.journal),
                  "_people": lambda name: [{"id": "777", "name": "Шутник"}, {"id": "500", "name": "Вася"}],
                  "_chosen_chats": lambda name, env: [{"id": "-100", "username": "lit", "title": "Литературная битва"}]}
         for k, v in patch.items():
@@ -63,9 +64,9 @@ class JokeLogTest(unittest.TestCase):
         d = self.c.post("/ext/t/api/joke", json={"add": "777"}).get_json()
         self.assertEqual(d["users"], [{"id": "777", "name": "Шутник (@joker)"}])
         text = [x["t"] for x in d["lines"]]
-        said = [t for t in text if "модель gemma" in t]
+        said = [t for t in text if "MOOD:" in t]
         self.assertEqual(len(said), 2, "два сообщения в окне журнала, в своём чате")
-        self.assertIn("'я бот, а ты нет\\n\\nMOOD:", said[0])
+        self.assertIn("'я бот, а ты нет\\nMOOD:", said[0])
         self.assertTrue(any("#1 от Вася — это мне, хоть и без пинга" in t for t in text), "ответ на сообщение Васи")
         self.assertFalse(any("ПузоЖитель" in t and "это мне" in t for t in text), "на свои сообщения бот не «отвечает»")
         self.assertTrue(any("Литературная битва: злость" in t for t in text[1:-1]))
@@ -81,16 +82,16 @@ class JokeLogTest(unittest.TestCase):
         self.assertEqual(self.c.post("/ext/t/api/joke", data="add=1").status_code, 400)
         self.c.post("/ext/t/api/joke", json={"add": "777"})
         self.c.post("/ext/t/api/joke", json={"add": "777"})
-        self.assertEqual(json.loads((self.data / "joke_log.json").read_text(encoding="utf-8")), {"users": ["777"]})
+        self.assertEqual(json.loads((self.data / "joke_log.json").read_text(encoding="utf-8")), {"users": ["777"], "in_log": True})
         d = self.c.post("/ext/t/api/joke", json={"remove": "777"}).get_json()
         self.assertEqual(d["users"], [])
-        self.assertFalse(any("модель gemma" in x["t"] for x in d["lines"]))
+        self.assertFalse(any("MOOD:" in x["t"] for x in d["lines"]))
 
     def test_bad_ids_never_get_saved(self):
         for bad in ("--5", "²", "9" * 25, ""):
             self.c.post("/ext/t/api/joke", json={"add": bad})
         self.c.post("/ext/t/api/joke", json={"add": "0777"})
-        self.assertEqual(json.loads((self.data / "joke_log.json").read_text(encoding="utf-8")), {"users": ["777"]})
+        self.assertEqual(json.loads((self.data / "joke_log.json").read_text(encoding="utf-8")), {"users": ["777"], "in_log": True})
         # испорченный вручную файл не ломает вкладку
         (self.data / "joke_log.json").write_text(json.dumps({"users": ["--5", "9" * 25, "777", "0777"]}), encoding="utf-8")
         d = self.c.get("/ext/t/api/joke").get_json()
@@ -114,6 +115,44 @@ class JokeLogTest(unittest.TestCase):
         self.assertFalse(any("от Вася — это мне" in t and "#1 " not in t for t in text if "#5" in t))
         said = [t for t in text if "модель" in t and "ааа" in t][0]
         self.assertTrue(said.endswith("'") and len(said.split(": ", 1)[1]) <= 205, "как у бота: первые 200 знаков")
+
+    def _log(self):
+        from botadmin import system
+        for k, v in {"_instance": lambda token: "x", "_journal": lambda name, n: list(self.journal)}.items():
+            old = getattr(system, k)
+            setattr(system, k, v)
+            self.addCleanup(setattr, system, k, old)
+        return [x["t"] for x in self.c.get("/ext/t/api/log").get_json()["lines"]]
+
+    def test_regular_log_too_unless_switched_off(self):
+        self.assertEqual(len(self._log()), 3, "список пуст — обычный журнал как есть")
+        self.c.post("/ext/t/api/joke", json={"add": "777"})
+        self.assertTrue(any("'я бот, а ты нет" in t for t in self._log()), "по умолчанию и в обычном журнале")
+        d = self.c.post("/ext/t/api/joke", json={"in_log": False}).get_json()
+        self.assertFalse(d["in_log"])
+        self.assertTrue(any("'я бот, а ты нет" in x["t"] for x in d["lines"]), "на вкладке — всегда")
+        self.assertEqual(len(self._log()), 3)
+        self.assertEqual(self.c.get("/ext/t/api/joke").get_json()["users"][0]["id"], "777", "список не потерялся")
+
+    def test_quiet_person_still_shows(self):
+        """В живом чате журнал покрывает минуты: давно молчавший всё равно виден — последними сообщениями сверху."""
+        self.journal[:] = [{"t": "11-26 11:30:00  Литературная битва: злость 1.0", "lvl": "INFO", "ts": "2026-11-26 11:30:00"}]
+        text = [x["t"] for x in self.c.post("/ext/t/api/joke", json={"add": "777"}).get_json()["lines"]]
+        self.assertEqual(len([t for t in text if "MOOD:" in t]), 2)
+        self.assertTrue(text[-1].startswith("11-26 11:30:00"), "настоящий журнал — после них, как и было")
+
+    def test_models_are_this_bots_own(self):
+        self.journal.append({"t": "11-26 09:59:59  gemma-4-31b-it: ошибка на ключе #1: 503 UNAVAILABLE.",
+                             "lvl": "WARNING", "ts": "2026-11-26 09:59:59"})
+        self.journal.append({"t": "11-26 10:00:00  модель gemini-3.8-live: 'ок\\nMOOD: 2'", "lvl": "INFO",
+                             "ts": "2026-11-26 10:00:00"})
+        self.journal.sort(key=lambda x: x["ts"])
+        text = [x["t"] for x in self.c.post("/ext/t/api/joke", json={"add": "777"}).get_json()["lines"]]
+        mine = [t for t in text if "MOOD:" in t and ("я бот" in t or "второе" in t)]
+        self.assertEqual(len(mine), 2)
+        self.assertTrue(all("модель gemini-3.8-live: " in t for t in mine), mine)
+        fails = [t for t in text if "ошибка на ключе #1: 503 UNAVAILABLE. {" in t]
+        self.assertTrue(all("gemma-4-31b-it: " in t for t in fails), fails)
 
     def test_registered_everywhere(self):
         html = (ROOT / "admin/ext_admin.html").read_text(encoding="utf-8")

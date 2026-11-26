@@ -374,8 +374,12 @@
 
   <section id="s-joke">
     <h2>Шуточный журнал</h2>
-    <p class="dim">Тот же журнал бота, но сообщения людей из списка в нём выглядят так, будто их написал сам бот: «это мне», ошибки ключей, «модель …: '…'». Только показ на этой странице — в чатах ничего не меняется.</p>
+    <p class="dim">Тот же журнал бота, но сообщения людей из списка в нём выглядят так, будто их написал сам бот: «это мне», ошибки ключей, «модель …: '…'». Только показ — в чатах ничего не меняется.</p>
+    <label class="sw"><input id="joke-in-log" type="checkbox" checked><span>показывать и в обычном журнале (вкладка «Расход и журнал»)</span></label>
     <div id="joke-users"></div>
+    <div class="row">
+      <input id="joke-find" type="search" placeholder="Поиск: имя, @ник или id" aria-label="Поиск человека для шуточного журнала" autocomplete="off">
+    </div>
     <div class="row">
       <select id="joke-add" aria-label="Кого добавить в шуточный журнал"><option value="">Добавить человека…</option></select>
       <button id="b-joke-add" class="ghost">Добавить</button>
@@ -1045,17 +1049,37 @@ async function loadLog() {
 }
 $('b-log').onclick = loadLog; $('log-warn').onchange = loadLog;
 // ---------- шуточный журнал ----------
+let jokeUsers = [], jokeSelKey = '';
+// Выбор, кого добавить: все люди, кроме тех, кто уже в списке, с поиском по имени, @нику и id.
+// Список людей хранится целиком, поэтому убранный из шутки сразу снова есть в выборе.
+function drawJokeSel() {
+  const sel = $('joke-add'), q = $('joke-find').value.trim().toLowerCase().replace(/^@/, ''), was = sel.value;
+  const key = [jokePeople ? jokePeople.length : -1, q, ...jokeUsers.map(u => u.id)].join('|');
+  if (key === jokeSelKey) return;   // автообновление без перемен не трогает открытый список
+  jokeSelKey = key;
+  const taken = new Set(jokeUsers.map(u => u.id));
+  const found = (jokePeople || []).filter(p => !taken.has(p.id) && (!q || p.name.toLowerCase().includes(q) || p.id.includes(q))).slice(0, 300);
+  const first = el('option', '', !jokePeople ? 'Загрузка…' : q ? (found.length ? 'Найдено: ' + found.length : 'Никого не нашлось') : 'Добавить человека…');
+  first.value = '';
+  sel.replaceChildren(first, ...found.map(p => { const o = el('option', '', p.name + '  ·  ' + p.id); o.value = p.id; return o; }));
+  // выбранное остаётся выбранным и после автообновления; первый найденный — только при вводе в поиск
+  if (was && found.some(p => p.id === was)) sel.value = was;
+}
+$('joke-find').oninput = () => { $('joke-add').value = ''; drawJokeSel(); const sel = $('joke-add'); if (sel.options.length > 1 && $('joke-find').value.trim()) sel.selectedIndex = 1; };
+$('joke-find').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); $('b-joke-add').click(); } };
+$('joke-in-log').onchange = async () => {
+  const on = $('joke-in-log').checked; jokeGen++; const r = await api('joke', { in_log: on }); jokeGen++;
+  if (!r.ok) { $('joke-in-log').checked = !on; say(r.error || 'Не получилось', true); return; }
+  drawJoke(r); say(on ? 'Теперь и в обычном журнале' : 'Только на этой вкладке');
+};
 function drawJoke(d) {
-  if (d.people) {
-    jokePeople = d.people;
-    const sel = $('joke-add'), first = sel.options[0];
-    sel.replaceChildren(first, ...d.people.map(p => { const o = el('option', '', p.name); o.value = p.id; return o; }));
-  }
+  if (d.people) jokePeople = d.people;
+  jokeUsers = d.users;
+  if (typeof d.in_log === 'boolean') $('joke-in-log').checked = d.in_log;
+  drawJokeSel();
   $('joke-users').replaceChildren(...(d.users.length ? d.users.map(u => { const row = el('div', 'rule'); const b = el('button', 'ghost', 'Убрать');
     b.onclick = async () => { b.disabled = true; jokeGen++; const r = await api('joke', { remove: u.id }); jokeGen++;
       if (!r.ok) { b.disabled = false; say(r.error || 'Не получилось', true); return; }
-      const sel = $('joke-add');   // снова можно добавить — без перезагрузки страницы
-      if (![...sel.options].some(o => o.value === u.id)) { const o = el('option', '', u.name || 'ID ' + u.id); o.value = u.id; sel.append(o); }
       drawJoke(r); say('Убрано'); };
     row.append(el('span', '', u.name || 'ID ' + u.id), b); return row; }) : [el('p', 'dim', 'Список пуст — добавьте людей ниже.')]));
   const box = $('joke-log'), only = $('joke-warn').checked, stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
@@ -1069,6 +1093,7 @@ async function loadJoke(withPeople) {
   const gen = jokeGen;
   try {
     const d = await api('joke?n=250' + (withPeople ? '&people=1' : ''));
+    if (d.ok && d.people && !jokePeople) { jokePeople = d.people; drawJokeSel(); }   // люди для выбора нужны в любом случае
     if (gen !== jokeGen) return;   // пока шёл запрос, список изменили — ответ уже старый
     if (!d.ok) { if (!d.skipped) say(d.error || 'Шуточный журнал не загрузился', true); return; }
     drawJoke(d);
@@ -1079,7 +1104,7 @@ $('b-joke-add').onclick = async () => {
   const id = $('joke-add').value; if (!id) { say('Выберите человека', true); return; }
   const b = $('b-joke-add'); b.disabled = true; jokeGen++; const r = await api('joke', { add: id }); jokeGen++; b.disabled = false;
   if (!r.ok) { say(r.error || 'Не получилось', true); return; }
-  const sel = $('joke-add'); [...sel.options].forEach(o => { if (o.value === id) o.remove(); }); sel.value = '';
+  $('joke-find').value = '';
   drawJoke(r); say('Добавлено');
 };
 setInterval(() => { if ($('joke-auto').checked && !document.hidden && tabNow === 'joke') loadJoke(false); }, 5000);
