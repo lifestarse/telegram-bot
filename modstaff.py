@@ -68,17 +68,29 @@ class Staff:
     def to_json(self) -> dict:
         return {"people": {str(k): v for k, v in self.people.items()}, "names": self.names}
 
-    def has(self, sender_id, name="") -> bool:
-        return sender_id in self.people or (bool(norm(name)) and norm(name) in self.names)
+    def has(self, sender_id, name="", writers=None) -> bool:
+        """Должностное ли лицо. Узнанного только по имени признаём, лишь если под этим именем в чате писал один
+        человек — он сам (writers — id всех, кто писал под этим именем): иначе любой «Саша» или тот, кто взял имя
+        модератора, уходил бы от наказания."""
+        if sender_id in self.people:
+            return True
+        return bool(norm(name)) and norm(name) in self.names and set(writers or ()) == {sender_id}
 
     def __len__(self) -> int:
         return len(self.people) + len(self.names)
 
+    @staticmethod
+    def _link(links, name: str) -> int | None:
+        """id по ссылке на это имя. Ссылки идут в порядке сообщения: у двух «Саш» — по очереди, каждому своя."""
+        ids = links.get(norm(name)) if links else None
+        return ids.pop(0) if ids else None
+
     def _by_name(self, name: str, resolve, links=None) -> int | None:
         if name.strip().lstrip("-").isdigit():
             return int(name)   # Iris пишет id, если имени у человека нет
-        if links and norm(name) in links:
-            return links[norm(name)]   # имя в сообщении — ссылка на человека: id точный
+        sid = self._link(links, name)   # имя в сообщении — ссылка на человека: id точный
+        if sid is not None:
+            return sid
         sid = resolve(name)
         if sid is None:   # среди писавших не нашёлся или имя не одно — может, он уже был в списке под этим именем
             known = [k for k, v in self.people.items() if norm(v.get("name")) == norm(name)]
@@ -89,25 +101,31 @@ class Staff:
         """Кого касается событие: по цепочке ответов, если имя сходится, иначе по имени."""
         cmd = find_msg(rec.get("reply_to")) if rec.get("reply_to") else None
         who = find_msg(cmd.get("reply_to")) if cmd and cmd.get("reply_to") else None
-        if links and norm(name) in links:
-            return links[norm(name)]
+        sid = self._link(links, name)
+        if sid is not None:
+            return sid
         if who and who.get("sender_id") and (norm(who.get("name")) == norm(name) or str(who["sender_id"]) == name):
             return who["sender_id"]
         return self._by_name(name, resolve)
 
-    def feed(self, rec: dict, find_msg, resolve, links: dict | None = None) -> str | None:
-        """Учесть сообщение бота-модератора. links — ссылки на людей в нём: имя (norm) → id.
+    def feed(self, rec: dict, find_msg, resolve, links=None) -> str | None:
+        """Учесть сообщение бота-модератора. links — ссылки на людей в нём по порядку: [(имя norm, id)].
         Возвращает, что изменилось (для журнала), или None."""
         text = rec.get("text") or ""
+        by_name: dict = {}
+        for key, uid in links or []:
+            by_name.setdefault(key, []).append(uid)
+        links = by_name
         got = parse_list(text)
         if got:
             people, names = {}, {}
             twice = {norm(n) for _r, _t, n in got if [norm(x) for _a, _b, x in got].count(norm(n)) > 1}
             for rank, title, name in got:
                 entry = {"name": name, "rank": rank, "title": title}
-                sid = self._by_name(name, resolve, links)
-                if norm(name) in twice and not (links and norm(name) in links):
-                    sid = None   # два человека с одним именем: по имени не угадываем, узнаём обоих по имени
+                linked = self._link(links, name)
+                sid = linked if linked is not None else self._by_name(name, resolve)
+                if norm(name) in twice and linked is None:
+                    sid = None   # два человека с одним именем и без ссылки: по имени не угадываем
                 if sid is not None:
                     if rank > people.get(sid, {}).get("rank", 0):
                         people[sid] = entry

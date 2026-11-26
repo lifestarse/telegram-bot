@@ -79,16 +79,19 @@ class StaffTest(unittest.TestCase):
         self.assertEqual(s.people[10]["rank"], 5)
         self.assertTrue(s.has(11) and s.has(12), "имена по-ирисовски узнаны")
         self.assertTrue(s.has(1321832020), "id вместо имени")
-        self.assertTrue(s.has(999, "Moridin"), "не писал в чат — узнаём по имени")
+        self.assertTrue(s.has(999, "Moridin", {999}), "не писал в чат — узнаём по имени, если он под ним один")
+        self.assertFalse(s.has(999, "Moridin", {999, 1000}), "под этим именем пишут двое — по имени не признаём")
+        self.assertFalse(s.has(999, "Moridin"), "кто писал под именем — неизвестно")
         self.assertNotIn(13, s.people, "две «Саши» в списке — по имени одного человека не угадываем")
-        self.assertTrue(s.has(13, "Саша"))
-        self.assertFalse(s.has(14, "Коля"))
+        self.assertTrue(s.has(13, "Саша", {13}))
+        self.assertFalse(s.has(14, "Коля", {14}))
 
     def test_links_are_exact(self):
         s = modstaff.Staff()
-        s.feed({"id": 1, "text": LIST}, msgs(), resolver(), {"саша": 77, "moridin": 78})
+        s.feed({"id": 1, "text": LIST}, msgs(), resolver(), [("саша", 77), ("moridin", 78), ("саша", 88)])
         self.assertIn(78, s.people)
-        self.assertEqual(s.people[77]["rank"], 3, "по ссылке — точно, старшее звание")
+        self.assertEqual((s.people[77]["rank"], s.people[88]["rank"]), (3, 1), "две «Саши» — у каждой своя ссылка")
+        self.assertEqual(s.names, {}, "все узнаны по id")
 
     def test_snapshot_replaces_old(self):
         s = modstaff.Staff()
@@ -120,8 +123,21 @@ class StaffTest(unittest.TestCase):
         s.feed({"id": 1, "text": LIST}, msgs(), resolver())
         again = modstaff.Staff(json.loads(json.dumps(s.to_json())))
         self.assertEqual(again.people, s.people)
-        self.assertTrue(again.has(1, "Moridin"))
+        self.assertTrue(again.has(1, "Moridin", {1}))
         self.assertEqual(len(modstaff.Staff({"people": {"x": {}}, "names": None})), 0)
+
+
+class DbTest(unittest.TestCase):
+    def test_history_reads(self):
+        import ubdb
+        rows = [(1, 5, "Вася", "привет"), (2, 5, "Вася (@vasya)", "ещё"), (3, 9, "Iris | Чат-менеджер (@iris_cm_bot)", LIST),
+                (4, 9, "Iris | Чат-менеджер (@iris_cm_bot)", "✅ Вася⁬ назначен(а) Младшим [1]"),
+                (5, 9, "Iris | Чат-менеджер (@iris_cm_bot)", "⚠️ Ошибка"), (6, 5, "Вася", "❎ Модератор Вася разжалован(а)")]
+        for i, sid, name, text in rows:
+            ubdb.add("staff_db", {"id": i, "date": "2026-11-26T04:00:00+00:00", "sender_id": sid, "name": name,
+                                  "text": text, "media": "", "reply_to": None})
+        self.assertEqual(sorted(ubdb.sender_names("staff_db"))[:2], [(5, "Вася"), (5, "Вася (@vasya)")])
+        self.assertEqual([r["id"] for r in ubdb.staff_msgs("staff_db")], [3, 4, 6], "по порядку; кто прислал — решает бот")
 
 
 class MentionTest(unittest.TestCase):
@@ -130,8 +146,8 @@ class MentionTest(unittest.TestCase):
         msg = SimpleNamespace(get_entities_text=lambda: [
             (MessageEntityMentionName(0, 4, 77), "Саша"), (MessageEntityTextUrl(0, 7, "tg://user?id=78"), "Moridin"),
             (MessageEntityTextUrl(0, 4, "https://t.me/x"), "ссылка"), (MessageEntityBold(0, 3), "жир")])
-        self.assertEqual(u._mention_ids(msg), {"саша": 77, "moridin": 78})
-        self.assertEqual(u._mention_ids(SimpleNamespace()), {})
+        self.assertEqual(u._mention_ids(msg), [("саша", 77), ("moridin", 78)])
+        self.assertEqual(u._mention_ids(SimpleNamespace()), [])
 
 
 class ModerationTest(unittest.IsolatedAsyncioTestCase):
@@ -147,9 +163,11 @@ class ModerationTest(unittest.IsolatedAsyncioTestCase):
         async def quick_decide(text, questions):
             return {"bad": 0.99, "spam": 0.99, "insult": 0, "threat": 0, "lewd": 0}
         ns = moderation_chat({"moderate": True}, {"_phrases", "_actions", "mod", "mod_save", "mod_command_for",
-                                                  "mod_punish", "mod_check", "mod_prompt", "mod_newcomer"},
+                                                  "mod_punish", "mod_check", "mod_prompt", "mod_newcomer", "staff_has"},
                              chat="staff_test", me=SimpleNamespace(id=1), obey_ids=set(), listen_ids=set(),
-                             chat_admins=set(), feed=deque(), quick_decide=quick_decide, staff=staff)
+                             chat_admins=set(), feed=deque(), quick_decide=quick_decide, staff=staff,
+                             staff_names={modstaff.norm("Moridin"): {999}, modstaff.norm("LarpLas🇦🇫"): {12},
+                                          modstaff.norm("Саша"): {13, 15}})
         for sid, name in ((12, "LarpLas🇦🇫"), (999, "Moridin")):
             await ns["mod_check"]({"id": 100 + next(n), "sender_id": sid, "name": name, "text": "Реклама торрентов",
                                    "media": "", "reply_to": None, "date": "2026-11-26T04:00:00+00:00"})
@@ -157,6 +175,9 @@ class ModerationTest(unittest.IsolatedAsyncioTestCase):
         await ns["mod_check"]({"id": 200, "sender_id": 14, "name": "Коля", "text": "Реклама торрентов", "media": "",
                                "reply_to": None, "date": "2026-11-26T04:00:00+00:00"})
         self.assertEqual(len(ns["c"].sent), 1, "остальных — как раньше")
+        await ns["mod_check"]({"id": 201, "sender_id": 15, "name": "Саша", "text": "Реклама торрентов", "media": "",
+                               "reply_to": None, "date": "2026-11-26T04:00:00+00:00"})
+        self.assertEqual(len(ns["c"].sent), 2, "обычную «Сашу» с именем как у модератора наказываем")
 
 
 @unittest.skipUnless(importlib.util.find_spec("flask"), "админка (flask) в этом окружении не установлена")

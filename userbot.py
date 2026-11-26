@@ -2775,9 +2775,10 @@ class TopicClient:
         return self._c.send_file(*args, **self._into_topic(kwargs))
 
 
-def _mention_ids(msg) -> dict:
-    """Ссылки на людей в сообщении: имя (modstaff.norm) → id. Так Iris пишет имена в списке званий и в назначениях."""
-    out = {}
+def _mention_ids(msg) -> list[tuple[str, int]]:
+    """Ссылки на людей в сообщении по порядку: [(имя modstaff.norm, id)]. Так Iris пишет имена в списке званий
+    и в назначениях. По порядку, а не словарём: у двух людей с одним именем ссылки разные."""
+    out = []
     try:
         for ent, txt in msg.get_entities_text() or []:
             uid = getattr(ent, "user_id", None)
@@ -2786,7 +2787,7 @@ def _mention_ids(msg) -> dict:
                 found = re.match(r"tg://user\?id=(\d+)", url)
                 uid = int(found.group(1)) if found else None
             if isinstance(uid, int) and modstaff.norm(txt):
-                out[modstaff.norm(txt)] = uid
+                out.append((modstaff.norm(txt), uid))
     except Exception:  # noqa: BLE001
         pass
     return out
@@ -5702,7 +5703,10 @@ async def serve_group(c: TelegramClient, me, group: str):
     mod_sent: dict = {}   # id нашей команды модератору → (время, кого наказывали, имя)
     # Должностные лица по сообщениям бота-модератора (список званий, назначения, разжалования) — модерация их не трогает.
     staff_file = DATA / f"mod_staff_{path.stem}.json"
-    staff = modstaff.Staff()
+    try:   # сохранённый с прошлого запуска — пока история не перечитана
+        staff = modstaff.Staff(json.loads(staff_file.read_text()) if staff_file.exists() else None)
+    except (OSError, ValueError):
+        staff = modstaff.Staff()
     staff_names: dict = {}        # имя (modstaff.norm) → id тех, кто писал в чат под этим именем
     staff_ready = asyncio.Event()
     staff_upto = [0]              # до какого сообщения учтено при запуске (по базе)
@@ -5896,7 +5900,7 @@ async def serve_group(c: TelegramClient, me, group: str):
         tv = scores and mod_text_verdict(scores, lambda: mod_newcomer(rec), lambda: n)
         out["text_verdict"] = list(tv) if tv else None
         out["immune"] = rec.get("sender_id") in mod["immune"]
-        out["staff"] = staff.has(rec.get("sender_id"), rec.get("name"))
+        out["staff"] = staff_has(rec)
         out["chat_admin"] = rec.get("sender_id") in chat_admins
         return out
     MODPROBE[path.stem] = mod_probe
@@ -5921,7 +5925,7 @@ async def serve_group(c: TelegramClient, me, group: str):
             admins_start()
         if not mod["on"] or not sid or sid == me.id or is_bot(rec) \
                 or sid in OWNER_IDS or sid in obey_ids or sid in listen_ids or sid in chat_admins \
-                or sid in mod["immune"] or staff.has(sid, rec.get("name")):
+                or sid in mod["immune"] or staff_has(rec):
             return
         now = time.time()
         while mod_times and now - mod_times[0] > 3600:
@@ -6020,6 +6024,14 @@ async def serve_group(c: TelegramClient, me, group: str):
         if rec.get("sender_id") and rec.get("name") and not is_bot(rec):
             staff_names.setdefault(modstaff.norm(rec["name"]), set()).add(rec["sender_id"])
 
+    def staff_bot(rec: dict) -> bool:
+        """Сообщения о званиях принимаем только от Iris: настоящего бота по отметке Telegram, а не по нику в имени —
+        иначе список подделал бы кто угодно с «bot)» в конце имени."""
+        return rec.get("sender_id") in BOT_IDS and "iris" in str(rec.get("name") or "").lower()
+
+    def staff_has(rec: dict) -> bool:
+        return staff.has(rec.get("sender_id"), rec.get("name"), staff_names.get(modstaff.norm(rec.get("name"))))
+
     def staff_resolve(name: str):
         ids = staff_names.get(modstaff.norm(name)) or set()
         return next(iter(ids)) if len(ids) == 1 else None
@@ -6035,7 +6047,9 @@ async def serve_group(c: TelegramClient, me, group: str):
         try:
             for sid, name in await asyncio.to_thread(ubdb.sender_names, chat):
                 staff_seen({"sender_id": sid, "name": name})
-            rows = [r for r in await asyncio.to_thread(ubdb.staff_msgs, chat) if is_bot(r)]
+            rows = [r for r in await asyncio.to_thread(ubdb.staff_msgs, chat) if staff_bot(r)]
+            if rows:
+                staff.people, staff.names = {}, {}   # собираем заново по истории
             for r in rows:
                 staff.feed(r, find_msg, staff_resolve)
                 staff_upto[0] = max(staff_upto[0], r["id"])
@@ -6043,13 +6057,14 @@ async def serve_group(c: TelegramClient, me, group: str):
             # а не угаданные по имени. Не получилось — остаётся собранное по истории.
             last = max((i for i, r in enumerate(rows) if modstaff.parse_list(r["text"])), default=None)
             if last is not None:
-                tail = rows[last:][-100:]
+                tail = [rows[last]] + rows[last + 1:][-99:]   # сам список — всегда, события после него — последние
                 try:
                     got = await c.get_messages(entity, ids=[r["id"] for r in tail])
-                    exact = modstaff.Staff()
-                    for r, m in zip(tail, got):
-                        exact.feed(r, find_msg, staff_resolve, _mention_ids(m) if m else None)
-                    staff.people, staff.names = exact.people, exact.names
+                    if got and got[0] is not None:   # список в Telegram ещё есть — иначе остаётся собранное
+                        exact = modstaff.Staff()
+                        for r, m in zip(tail, got):
+                            exact.feed(r, find_msg, staff_resolve, _mention_ids(m) if m else None)
+                        staff.people, staff.names = exact.people, exact.names
                 except Exception as exc:  # noqa: BLE001
                     log.info("%s: список званий из Telegram не перечитал: %s", title, str(exc)[:80])
             staff_save()
@@ -6061,9 +6076,9 @@ async def serve_group(c: TelegramClient, me, group: str):
         finally:
             staff_ready.set()
 
-    async def staff_event(rec: dict, links: dict | None = None) -> None:
+    async def staff_event(rec: dict, links=None) -> None:
         """Сообщение бота-модератора о званиях — обновить список. links — ссылки на людей в нём (_mention_ids)."""
-        if not (modstaff.parse_list(rec.get("text")) or modstaff.parse_event(rec.get("text"))):
+        if not staff_bot(rec) or not (modstaff.parse_list(rec.get("text")) or modstaff.parse_event(rec.get("text"))):
             return
         await staff_ready.wait()
         if rec["id"] <= staff_upto[0]:

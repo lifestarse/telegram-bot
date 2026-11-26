@@ -517,20 +517,30 @@ def top_repliers(chat: str, me_id: int, since_iso: str, n: int = 3) -> list[tupl
     return [(r[0], r[1] or "?", r[2]) for r in rows]
 
 
+def _read_only(sql: str, args: tuple) -> list:
+    """Долгое чтение (весь чат) своим соединением только для чтения: общая блокировка базы не держится, и бот в это
+    время пишет и читает как обычно (WAL позволяет читать параллельно с записью)."""
+    with _lock:
+        db()   # база и таблицы точно есть
+    conn = sqlite3.connect(Path(DB_PATH).resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+    try:
+        return conn.execute(sql, args).fetchall()
+    finally:
+        conn.close()
+
+
 def sender_names(chat: str) -> list[tuple[int, str]]:
     """Все пары (автор, имя), под которыми писали в чат."""
-    with _lock:
-        return db().execute("SELECT DISTINCT sender_id, name FROM messages WHERE chat = ? AND sender_id IS NOT NULL "
-                            "AND name IS NOT NULL", (chat,)).fetchall()
+    return _read_only("SELECT DISTINCT sender_id, name FROM messages WHERE chat = ? AND sender_id IS NOT NULL "
+                      "AND name IS NOT NULL", (chat,))
 
 
 def staff_msgs(chat: str) -> list[dict]:
     """Сообщения бота-модератора о званиях (список званий, назначения, разжалования), от старых к новым."""
-    with _lock:
-        rows = db().execute(
-            "SELECT id, date, sender_id, name, text, media, reply_to FROM messages WHERE chat = ? AND "
-            "(text LIKE '⭐%' OR text LIKE '✅%назначен(а)%' OR text LIKE '❎%разжалован(а)%') ORDER BY id",
-            (chat,)).fetchall()
+    rows = _read_only(
+        "SELECT id, date, sender_id, name, text, media, reply_to FROM messages WHERE chat = ? AND "
+        "(text LIKE '⭐%' OR text LIKE '✅%назначен(а)%' OR text LIKE '❎%разжалован(а)%') ORDER BY id",
+        (chat,))
     return [_row(r) for r in rows]
 
 
