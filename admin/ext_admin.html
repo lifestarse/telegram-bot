@@ -1049,7 +1049,7 @@ async function loadLog() {
 }
 $('b-log').onclick = loadLog; $('log-warn').onchange = loadLog;
 // ---------- шуточный журнал ----------
-let jokeUsers = [], jokeSelKey = '';
+let jokeUsers = [], jokeSelKey = '', jokeUsersKey = '';
 // Выбор, кого добавить: все люди, кроме тех, кто уже в списке, с поиском по имени, @нику и id.
 // Список людей хранится целиком, поэтому убранный из шутки сразу снова есть в выборе.
 function drawJokeSel() {
@@ -1077,11 +1077,33 @@ function drawJoke(d) {
   jokeUsers = d.users;
   if (typeof d.in_log === 'boolean') $('joke-in-log').checked = d.in_log;
   drawJokeSel();
-  $('joke-users').replaceChildren(...(d.users.length ? d.users.map(u => { const row = el('div', 'rule'); const b = el('button', 'ghost', 'Убрать');
-    b.onclick = async () => { b.disabled = true; jokeGen++; const r = await api('joke', { remove: u.id }); jokeGen++;
-      if (!r.ok) { b.disabled = false; say(r.error || 'Не получилось', true); return; }
-      drawJoke(r); say('Убрано'); };
-    row.append(el('span', '', u.name || 'ID ' + u.id), b); return row; }) : [el('p', 'dim', 'Список пуст — добавьте людей ниже.')]));
+  // список людей перерисовывается, только если он изменился: автообновление не стирает то, что вводят в поле моделей
+  const usersKey = JSON.stringify(d.users);
+  if (usersKey !== jokeUsersKey) {
+    jokeUsersKey = usersKey;
+    // недосохранённое в полях других людей не теряется: {id: [что было сохранено, что введено]}
+    const drafts = {};
+    document.querySelectorAll('#joke-users input[data-id]').forEach(i => { if (i.value !== i.dataset.saved) drafts[i.dataset.id] = [i.dataset.saved, i.value]; });
+    $('joke-users').replaceChildren(...(d.users.length ? d.users.map(u => {
+      const card = el('div', ''), top = el('div', 'rule'), b = el('button', 'ghost', 'Убрать');
+      b.onclick = async () => { b.disabled = true; jokeGen++; const r = await api('joke', { remove: u.id }); jokeGen++;
+        if (!r.ok) { b.disabled = false; say(r.error || 'Не получилось', true); return; }
+        drawJoke(r); say('Убрано'); };
+      top.append(el('span', '', u.name || 'ID ' + u.id), b);
+      // свои модели человека: в его строках журнала «модель …» и ошибки ключа — из этого списка
+      const line = el('div', 'row'), inp = document.createElement('input'), save = el('button', 'ghost', 'Сохранить');
+      inp.type = 'text'; inp.value = inp.dataset.saved = (u.models || []).join(', '); inp.dataset.id = u.id; inp.autocomplete = 'off';
+      const dr = drafts[u.id];
+      if (dr && dr[0] === inp.dataset.saved) inp.value = dr[1];   // на сервере для него ничего не поменялось — вернуть введённое
+      inp.placeholder = 'Свои модели через запятую — пусто: как у бота';
+      inp.setAttribute('aria-label', 'Модели для ' + (u.name || 'ID ' + u.id));
+      save.onclick = async () => { save.disabled = true; jokeGen++; const r = await api('joke', { models: { id: u.id, list: inp.value } }); jokeGen++; save.disabled = false;
+        if (!r.ok) { say(r.error || 'Не получилось', true); return; }
+        drawJoke(r); say(inp.value.trim() ? 'Модели сохранены' : 'Модели — как у бота'); };
+      inp.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); save.click(); } };
+      line.append(inp, save);
+      card.append(top, line); return card; }) : [el('p', 'dim', 'Список пуст — добавьте людей ниже.')]));
+  }
   const box = $('joke-log'), only = $('joke-warn').checked, stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
   const rows = d.lines.filter(l => !only || l.lvl === 'WARNING' || l.lvl === 'ERROR');
   box.replaceChildren(...(rows.length ? rows : [{ t: only ? 'Ошибок нет.' : 'Журнал пуст: бот ещё не запускался.', lvl: '' }]).map(l => { const s = document.createElement('span'); s.textContent = l.t + '\n'; if (l.lvl === 'WARNING') s.className = 'w'; if (l.lvl === 'ERROR') s.className = 'e'; return s; }));
