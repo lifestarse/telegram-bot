@@ -1442,6 +1442,36 @@ def mod_pic_questions(video: bool = False) -> dict[str, str]:
         "hate": f"{where} нацистская свастика или иная запрещённая экстремистская символика?"}
 
 
+MOD_PIC_REASON = {"nsfw": "Порнография", "gore": "Жесть", "hate": "Запрещённая символика"}
+MOD_TEXT_REASON = {"insult": "Оскорбления", "spam": "Спам", "threat": "Угрозы", "lewd": "Пошлятина"}
+
+
+def mod_text_questions(rules: str, media: bool = False) -> dict[str, str]:
+    """Вопросы модели решений о самом сообщении. У картинки, гифки или видео они идут в тот же запрос, что и вопросы
+    о картинке (mod_pic_questions, ключи не пересекаются): надписи на ней модель читает сама, подпись — в тексте."""
+    also = " (подписью, надписью на картинке или самой картинкой)" if media else ""
+    return {
+        "bad": (f"Последнее сообщение{' вместе с картинкой и надписями на ней' if media else ''} явно нарушает правила "
+                f"чата: {rules}? Обычный мат, дружеские подколы, споры, шутки и грубоватый тон этого чата — НЕ "
+                "нарушение; нарушение — только явное и серьёзное."),
+        "insult": f"Это прямое грубое оскорбление или травля конкретного человека{also}?",
+        "spam": f"Это спам, флуд или реклама{also}?",
+        "threat": f"Это угроза{also}?",
+        "lewd": "Подпись или надписи на картинке — порнография или пошлятина?" if media
+        else "Это порнография или пошлятина?"}
+
+
+def mod_text_verdict(got: dict, newcomer) -> tuple[str, float] | None:
+    """Нарушение по ответам на mod_text_questions: (причина, уверенность) или None. newcomer() — одно ли это из первых
+    сообщений человека в чате: новичку за рекламу хватает оценки рекламы, без вопроса о серьёзности."""
+    if got.get("spam", 0) >= MOD_NEW_SPAM and newcomer():
+        return MOD_TEXT_REASON["spam"], got["spam"]
+    if got.get("bad", 0) < MOD_SURE:
+        return None
+    why = max(MOD_TEXT_REASON, key=lambda k: got.get(k, 0))
+    return (MOD_TEXT_REASON[why], got["bad"]) if got.get(why, 0) >= 0.7 else None
+
+
 async def mod_video(msg) -> tuple[bytes, str, float, float] | None:
     """Ролик целиком для модерации: (байты, mime, кадров в секунду, длительность). None — смотрим превью, как раньше:
     это не видео, модель не берёт такой формат, файл крупнее USERBOT_MOD_VIDEO_MB или не скачался."""
@@ -5594,30 +5624,46 @@ async def serve_group(c: TelegramClient, me, group: str):
 
     mod_pics: dict = {}   # id файла → (причина, уверенность) или None: один и тот же стикер не проверяем дважды
 
-    async def mod_picture(msg) -> tuple[str, float] | None:
+    async def mod_picture(msg, text: str = "", extra: dict | None = None) \
+            -> tuple[tuple[str, float] | None, dict | None]:
         """Плохая картинка, стикер, гифка или видео: порно, расчленёнка, запрещённая символика.
         Видео, гифки, кружки и видеостикеры смотрим целиком (все кадры): первый кадр, из которого Telegram
-        делает превью, бывает безобидным. Крупнее USERBOT_MOD_VIDEO_MB или если целиком не вышло — по превью."""
+        делает превью, бывает безобидным. Крупнее USERBOT_MOD_VIDEO_MB или если целиком не вышло — по превью.
+        text и extra — лента с подписью и вопросы о самом сообщении (mod_text_questions): они идут тем же запросом, что
+        и картинка. Возвращает (нарушение на картинке или None, оценки по вопросам extra или None — тогда текст
+        не проверен: картинка уже встречалась, Google отклонил запрос с текстом, ответила запасная модель)."""
         media = msg.photo or msg.document
         if not media or not (msg.photo or msg.sticker or msg.gif or msg.video or msg.video_note
                              or (getattr(msg.file, "mime_type", "") or "").startswith("image/")):
-            return None
+            return None, None
         key = str(getattr(media, "id", "") or msg.id)
         if key in mod_pics:
-            return mod_pics[key]
+            return mod_pics[key], None
+        extra = extra or {}
         video = await mod_video(msg)
         try:
             data = await asyncio.wait_for(msg.download_media(bytes) if msg.photo else msg.download_media(bytes, thumb=-1), 30)
         except Exception:  # noqa: BLE001
             data = None
         if not data and not video:
-            return None
+            return None, None
         mime = ("image/webp" if data[:4] == b"RIFF" else "image/png" if data[:4] == b"\x89PNG" else "image/jpeg") \
             if data else ""
+
+        async def ask(neutral: str, questions: dict, **media_part) -> dict | None:
+            """Картинка или ролик вместе с текстом сообщения. Отказ Google — ещё раз без текста: у фильтра свой список
+            слов, и отклонить запрос могли из-за мата в ленте или подписи, а не из-за картинки."""
+            got = await gemini_client.decide(text or neutral, {**questions, **extra}, **media_part)
+            if got is None and gemini_client.decide_blocked.get() and (text or extra):
+                log.info("%s: модерация: #%s Google отклонил вместе с текстом, переспрашиваю про одну картинку",
+                         title, msg.id)
+                got = await gemini_client.decide(neutral, questions, **media_part)
+            return got
+
         got = None
         if video:
-            got = await gemini_client.decide("Видео из группового чата.", mod_pic_questions(video=True),
-                                             video=video[:2], fps=video[2], timeout=45, tries=2)
+            got = await ask("Видео из группового чата.", mod_pic_questions(video=True),
+                            video=video[:2], fps=video[2], timeout=45, tries=2)
             if got is None and gemini_client.decide_blocked.get():
                 # Ролик целиком Google отклоняет и без откровенных кадров (так было с обычным кружком), поэтому
                 # отказ по видео сам по себе не нарушение: смотрим кадры по одному, как картинки.
@@ -5626,12 +5672,13 @@ async def serve_group(c: TelegramClient, me, group: str):
             elif got is None:
                 log.info("%s: модерация: ролик #%s целиком не проверился, смотрю превью", title, msg.id)
         if got is None and data and not gemini_client.decide_blocked.get():
-            got = await gemini_client.decide("Картинка из группового чата.", mod_pic_questions(), image=(data, mime))
+            got = await ask("Картинка из группового чата.", mod_pic_questions(), image=(data, mime))
         verdict = None
         if got:
-            why = max(got, key=got.get)
-            if got[why] >= MOD_SURE:
-                verdict = ({"nsfw": "Порнография", "gore": "Жесть", "hate": "Запрещённая символика"}[why], got[why])
+            pic = {k: got[k] for k in MOD_PIC_REASON if k in got}   # оценки текста сюда не входят
+            why = max(pic, key=pic.get) if pic else ""
+            if why and pic[why] >= MOD_SURE:
+                verdict = (MOD_PIC_REASON[why], pic[why])
         elif not gemini_client.decide_blocked.get():
             # Быстрая модель недоступна (503, 429, сеть): спрашиваем обычную. Не ответила и она — проверка не
             # состоялась: бросаем MOD_RETRY, сообщение перепроверится позже (и «чистым» не запоминается).
@@ -5647,8 +5694,8 @@ async def serve_group(c: TelegramClient, me, group: str):
                     raise ModRetry("обычная модель отказалась смотреть, а быстрая недоступна")
                 d = json.loads(response.text)
                 kind = str(d.get("kind") or "")
-                if d.get("bad") and kind in ("nsfw", "gore", "hate"):
-                    verdict = ({"nsfw": "Порнография", "gore": "Жесть", "hate": "Запрещённая символика"}[kind], 0.9)
+                if d.get("bad") and kind in MOD_PIC_REASON:
+                    verdict = (MOD_PIC_REASON[kind], 0.9)
             except ModRetry:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -5662,7 +5709,7 @@ async def serve_group(c: TelegramClient, me, group: str):
         if len(mod_pics) > 3000:
             mod_pics.clear()
         mod_pics[key] = verdict
-        return verdict
+        return verdict, (got if got and extra and set(extra) <= set(got) else None)
 
     async def mod_watch(rec: dict, msg=None) -> None:
         """mod_check с повторами: при 503/429 сообщение не остаётся непроверенным."""
@@ -5716,62 +5763,69 @@ async def serve_group(c: TelegramClient, me, group: str):
                         out["frames_blocked"] = bool(gemini_client.decide_blocked.get())
             except Exception as exc:  # noqa: BLE001
                 out["scores_error"] = str(exc)[:100]
-            try:
-                v = await mod_picture(m)
+        rec = _record(m, m.sender)
+        scores = None
+        try:
+            if m.photo or m.document:
+                # Как в mod_check: картинка, подпись и надписи на ней — одним запросом к модели решений.
+                v, scores = await mod_picture(m, mod_prompt(rec), mod_text_questions(mod["rules"], media=True))
                 out["verdict"] = list(v) if v else None
-            except ModRetry as exc:
-                out["verdict"] = "не проверено: " + str(exc)
+            if scores is None and len((m.message or "").strip()) >= 2:
+                scores = await quick_decide(mod_prompt(rec), mod_text_questions(mod["rules"]))
+                out["text_only"] = True
+        except ModRetry as exc:
+            out["verdict"] = "не проверено: " + str(exc)
+        out["message_scores"] = scores and {k: round(x, 2) for k, x in scores.items()}
+        tv = scores and mod_text_verdict(scores, lambda: mod_newcomer(rec))
+        out["text_verdict"] = list(tv) if tv else None
         return out
     MODPROBE[path.stem] = mod_probe
 
+    def mod_prompt(rec: dict) -> str:
+        """Текст запроса к модели решений: несколько сообщений ленты перед этим и само сообщение."""
+        ctx = "\n".join(_line(r, me.id) for r in [x for x in topic_view(feed) if x["id"] < rec["id"]][-6:])
+        return f"Перед этим в чате:\n{ctx}\n\nПоследнее сообщение: {_line(rec, me.id)}"
+
+    def mod_newcomer(rec: dict) -> bool:
+        """Одно ли это из первых MOD_NEW_MSGS сообщений человека в этом чате (по базе юзербота)."""
+        return bool(MOD_NEW_MSGS) and len(ubdb.recent_by(chat, rec.get("sender_id"), rec["id"], MOD_NEW_MSGS)) \
+            < MOD_NEW_MSGS
+
     async def mod_check(rec: dict, msg=None) -> None:
-        """Модерация: явное нарушение — ответ командой модератора (её исполняет Iris). Своих и админов не трогает."""
+        """Модерация: явное нарушение — ответ командой модератора (её исполняет Iris). Своих и админов не трогает.
+        Картинку, стикер, гифку или видео модель решений смотрит одним запросом с подписью и лентой: надписи на картинке
+        она читает сама. Сообщение без картинки (и подпись к уже проверенной картинке) — отдельным запросом по тексту."""
         sid = rec.get("sender_id")
         text = (rec.get("text") or "").strip()
         if not mod["on"] or not sid or sid == me.id or is_bot(rec) \
                 or sid in OWNER_IDS or sid in obey_ids or sid in listen_ids or sid in chat_admins:
             return
-        if msg is not None and (msg.photo or msg.document):
-            pic = await mod_picture(msg)
-            if pic:
-                now = time.time()
-                while mod_times and now - mod_times[0] > 3600:
-                    mod_times.popleft()
-                if now - mod_last.get(sid, 0) >= MOD_PERSON_GAP and (not MOD_PER_HOUR or len(mod_times) < MOD_PER_HOUR):
-                    await mod_punish(rec, pic[0], pic[1], rec.get("media") or "[картинка]")
-                return
-        if len(text) < 2:
-            return
         now = time.time()
-        if now - mod_last.get(sid, 0) < MOD_PERSON_GAP:
-            return
         while mod_times and now - mod_times[0] > 3600:
             mod_times.popleft()
-        if MOD_PER_HOUR and len(mod_times) >= MOD_PER_HOUR:   # 0 — без лимита
-            return
-        ctx = "\n".join(_line(r, me.id) for r in [x for x in topic_view(feed) if x["id"] < rec["id"]][-6:])
-        got = await quick_decide(f"Перед этим в чате:\n{ctx}\n\nПоследнее сообщение: {_line(rec, me.id)}", {
-            "bad": (f"Последнее сообщение явно нарушает правила чата: {mod['rules']}? Обычный мат, дружеские подколы, "
-                    "споры, шутки и грубоватый тон этого чата — НЕ нарушение; нарушение — только явное и серьёзное."),
-            "insult": "Это прямое грубое оскорбление или травля конкретного человека?",
-            "spam": "Это спам, флуд или реклама?", "threat": "Это угроза?", "nsfw": "Это порнография или пошлятина?"})
-        if got is None and not gemini_client.decide_blocked.get():
-            raise ModRetry("быстрая модель недоступна")
-        if not got:
-            return
-        if MOD_NEW_MSGS and got.get("spam", 0) >= MOD_NEW_SPAM \
-                and len(ubdb.recent_by(chat, sid, rec["id"], MOD_NEW_MSGS)) < MOD_NEW_MSGS:
-            log.info("%s: модерация: #%s — новичок с рекламой (%.2f), серьёзность не спрашиваю", title, rec["id"],
-                     got["spam"])
-            await mod_punish(rec, "Спам", got["spam"], text)
+        if now - mod_last.get(sid, 0) < MOD_PERSON_GAP or (MOD_PER_HOUR and len(mod_times) >= MOD_PER_HOUR):
+            return   # наказать всё равно нельзя (MOD_PER_HOUR=0 — без лимита)
+        got = None
+        if msg is not None and (msg.photo or msg.document):
+            pic, got = await mod_picture(msg, mod_prompt(rec), mod_text_questions(mod["rules"], media=True))
+            if pic:
+                await mod_punish(rec, pic[0], pic[1], rec.get("media") or "[картинка]")
+                return
+        if got is None:
+            if len(text) < 2:
+                return
+            got = await quick_decide(mod_prompt(rec), mod_text_questions(mod["rules"]))
+            if got is None and not gemini_client.decide_blocked.get():
+                raise ModRetry("быстрая модель недоступна")
+            if not got:
+                return
+        verdict = mod_text_verdict(got, lambda: mod_newcomer(rec))
+        if not verdict:
             return
         if got.get("bad", 0) < MOD_SURE:
-            return
-        why = max(("insult", "spam", "threat", "nsfw"), key=lambda k: got.get(k, 0))
-        if got.get(why, 0) < 0.7:
-            return
-        await mod_punish(rec, {"insult": "Оскорбления", "spam": "Спам", "threat": "Угрозы", "nsfw": "Пошлятина"}[why],
-                         got["bad"], text)
+            log.info("%s: модерация: #%s — новичок с рекламой (%.2f), серьёзность не спрашиваю", title, rec["id"],
+                     got["spam"])
+        await mod_punish(rec, verdict[0], verdict[1], " ".join(filter(None, [rec.get("media"), text])))
 
     async def mod_punish(rec: dict, reason: str, score: float, text: str) -> None:
         sid, now = rec.get("sender_id"), time.time()
