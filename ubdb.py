@@ -517,6 +517,13 @@ def top_repliers(chat: str, me_id: int, since_iso: str, n: int = 3) -> list[tupl
     return [(r[0], r[1] or "?", r[2]) for r in rows]
 
 
+def count_by(chat: str, sender_id: int, before_id: int) -> int:
+    """Сколько сообщений этот человек написал в чате до сообщения before_id."""
+    with _lock:
+        return db().execute("SELECT COUNT(*) FROM messages WHERE chat = ? AND sender_id = ? AND id < ?",
+                            (chat, sender_id, before_id)).fetchone()[0]
+
+
 def by_sender(chat: str, sender_id: int, n: int) -> list[dict]:
     """Последние n сообщений одного человека в чате, от старых к новым."""
     with _lock:

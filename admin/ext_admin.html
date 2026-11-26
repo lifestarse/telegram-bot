@@ -720,7 +720,14 @@ async function loadSettings() {
       const mc = el('select'); mc.setAttribute('aria-label', 'Команда модератора'); (s.mod_commands || ['Варн']).forEach(x => { const o = el('option', '', 'Команда: «' + x + '»'); o.value = x; mc.append(o); }); mc.value = m.cmd;
       const ms = el('button', 'ghost', 'Сохранить модерацию');
       ms.onclick = async () => { ms.disabled = true; const r = await api('settings', { chats: { [c.key]: { mod_rules: mr.value, mod_cmd: mc.value } } }); ms.disabled = false; if (r.ok) say('Сохранено' + (document.querySelector('#run.on') ? ' — бот перезапускается' : '')); else say(r.error || 'Не сохранилось', true); };
-      d.append(mr, mc, ms, el('p', 'dim', 'Работает, когда выше включён переключатель «Модерация». Команду выполняет бот-модератор чата (например, Iris).')); }
+      d.append(mr, mc, ms, el('p', 'dim', 'Работает, когда выше включён переключатель «Модерация». Команду выполняет бот-модератор чата (например, Iris).'));
+      // Кого бот-модератор наказывать отказался («ранг модератора недостаточен», «администратор чата»): бот их больше не трогает.
+      if ((m.immune || []).length) {
+        d.append(el('p', 'dim', 'Не наказывает — бот-модератор ответил, что их наказать нельзя:'));
+        m.immune.forEach(p => { const row = el('div', 'rule'); const b = el('button', 'ghost', 'Снова наказывать');
+          b.onclick = async () => { b.disabled = true; const r = await api('settings', { chats: { [c.key]: { mod_immune_remove: p.id } } }); if (r.ok) { say('Сохранено' + (document.querySelector('#run.on') ? ' — бот перезапускается' : '')); row.remove(); } else { b.disabled = false; say(r.error || 'Не сохранилось', true); } };
+          row.append(el('span', '', p.name || 'ID ' + p.id), b); d.append(row); });
+      } }
     // Чьи поручения выполняет (кроме вас и админов, если включено выше).
     d.append(el('h3', '', 'Чьи поручения выполняет'));
     const names = new Map((s.people || []).map(p => [p.id, p.name]));
