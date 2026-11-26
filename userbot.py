@@ -1481,6 +1481,12 @@ def mod_need(kind: str, msgs: int) -> float:
     return max(MOD_SURE, min(MOD_VET_MAX, MOD_SURE + MOD_VET_STEP * math.log10(msgs / MOD_VET_FROM)))
 
 
+def mod_bars(kind: str, msgs: int) -> tuple[float, float]:
+    """Пороги для опытного: (серьёзность нарушения, уверенность в самом виде нарушения)."""
+    extra = mod_need(kind, msgs) - MOD_SURE   # насколько строже, чем к новому человеку
+    return MOD_SURE + extra, min(0.95, 0.7 + extra)
+
+
 def mod_msgs(chat: str, sender_id, before_id: int) -> int:
     """Сколько сообщений человек написал в чате до этого (по базе юзербота). Ошибка базы — как новый человек."""
     try:
@@ -1497,14 +1503,17 @@ def mod_text_verdict(got: dict, newcomer, msgs=lambda: 0) -> tuple[str, float] |
         return MOD_TEXT_REASON["spam"], got["spam"]
     if got.get("bad", 0) < MOD_SURE:
         return None
-    why = max(MOD_TEXT_REASON, key=lambda k: got.get(k, 0))
-    if got.get(why, 0) < 0.7:
-        return None
-    if why in MOD_VET_KINDS:
-        extra = mod_need(why, msgs()) - MOD_SURE   # насколько строже, чем к новому человеку
-        if got["bad"] < MOD_SURE + extra or got[why] < min(0.95, 0.7 + extra):
-            return None
-    return MOD_TEXT_REASON[why], got["bad"]
+    # Самый уверенный вид нарушения, который проходит свой порог: если «оскорбление» опытного до него не дотянуло,
+    # угроза в том же сообщении всё равно наказывается по обычному.
+    for why in sorted(MOD_TEXT_REASON, key=lambda k: -got.get(k, 0)):
+        if got.get(why, 0) < 0.7:
+            break
+        if why in MOD_VET_KINDS:
+            bad_need, kind_need = mod_bars(why, msgs())
+            if got["bad"] < bad_need or got[why] < kind_need:
+                continue
+        return MOD_TEXT_REASON[why], got["bad"]
+    return None
 
 
 async def mod_video(msg) -> tuple[bytes, str, float, float] | None:
@@ -5906,10 +5915,11 @@ async def serve_group(c: TelegramClient, me, group: str):
         verdict = mod_text_verdict(got, lambda: mod_newcomer(rec), count)
         if not verdict:
             if msgs:
-                why = max(MOD_TEXT_REASON, key=lambda k: got.get(k, 0))
-                log.info("%s: модерация: #%s от %s не наказываю — у него %d сообщений в чате, за «%s» нужна "
-                         "уверенность %.2f, а модель уверена на %.2f", title, rec["id"], rec.get("name"), msgs[0],
-                         MOD_TEXT_REASON[why], mod_need(why, msgs[0]), got.get("bad", 0))
+                why = max(MOD_VET_KINDS, key=lambda k: got.get(k, 0))
+                bad_need, kind_need = mod_bars(why, msgs[0])
+                log.info("%s: модерация: #%s от %s не наказываю — у него %d сообщений в чате, за «%s» нужно: "
+                         "серьёзность %.2f и %.2f по виду, а модель: %.2f и %.2f", title, rec["id"], rec.get("name"),
+                         msgs[0], MOD_TEXT_REASON[why], bad_need, kind_need, got.get("bad", 0), got.get(why, 0))
             return
         if got.get("bad", 0) < MOD_SURE:
             log.info("%s: модерация: #%s — новичок с рекламой (%.2f), серьёзность не спрашиваю", title, rec["id"],
@@ -5946,14 +5956,11 @@ async def serve_group(c: TelegramClient, me, group: str):
 
     def mod_refused(rec: dict) -> None:
         """Бот-модератор ответил на нашу команду, что этого человека наказать нельзя (он модератор не ниже нас или
-        админ чата) — запоминаем и больше его не наказываем. Отказ без ответа на нашу команду (Iris так пишет и
-        после своих игр) засчитываем, только если наша команда ушла считанные секунды назад."""
-        if not MOD_REFUSED.search(rec.get("text") or ""):
+        админ чата) — запоминаем и больше его не наказываем. Отказ без ответа на нашу команду не засчитываем: Iris
+        так пишет и после своих игр, и тогда он не про нашего нарушителя."""
+        if not rec.get("reply_to") or not MOD_REFUSED.search(rec.get("text") or ""):
             return
-        ours = mod_sent.get(rec.get("reply_to"))
-        if not ours and not rec.get("reply_to") and mod_sent:
-            last = max(mod_sent)
-            ours = mod_sent[last] if time.time() - mod_sent[last][0] < 10 else None
+        ours = mod_sent.pop(rec["reply_to"], None)
         if not ours or not ours[1] or ours[1] in mod["immune"]:
             return
         mod["immune"][ours[1]] = ours[2]
@@ -5963,7 +5970,10 @@ async def serve_group(c: TelegramClient, me, group: str):
             st = json.loads(style_file.read_text()) if style_file.exists() else {}
         except (OSError, ValueError):
             st = {}
-        st["mod_immune"] = {str(k): v for k, v in mod["immune"].items()}
+        # Дописываем только его: убранного в админке (бот ещё не перезапустился) не возвращаем.
+        disk = st.get("mod_immune") if isinstance(st.get("mod_immune"), dict) else {}
+        disk[str(ours[1])] = ours[2]
+        st["mod_immune"] = disk
         try:
             style_file.write_text(json.dumps(st, ensure_ascii=False))
         except OSError as exc:

@@ -48,6 +48,9 @@ class NeedTest(unittest.TestCase):
                               "у опытного и сам вид нарушения должен быть увереннее")
             self.assertEqual(u.mod_text_verdict(scores(bad=0.86, spam=0.1, threat=0.9), never, lambda: 10 ** 6),
                              ("Угрозы", 0.86), "угрозы — по обычному порогу")
+            self.assertEqual(u.mod_text_verdict(scores(bad=0.92, spam=0.1, insult=0.95, threat=0.9), never,
+                                                 lambda: 5000), ("Угрозы", 0.92),
+                             "оскорбление опытного не дотянуло — угроза в том же сообщении наказывается")
             asked = []
             u.mod_text_verdict(scores(bad=0.9, spam=0.1, threat=0.9), never, lambda: asked.append(1) or 0)
             self.assertEqual(asked, [], "для угроз сообщения не считаем")
@@ -120,17 +123,21 @@ class ChatTest(unittest.IsolatedAsyncioTestCase):
         again = self.make({"mod_immune": st["mod_immune"]})
         self.assertEqual(await self.check(again, mid=1003), [], "и после перезапуска")
 
-    async def test_refusal_without_reply_counts_only_right_after_our_command(self):
+    async def test_refusal_without_reply_does_not_count(self):
         ns = self.make()
         await self.check(ns)
-        ns["mod_refused"](self.refusal(None))
-        self.assertIn(AUTHOR, ns["mod"]["immune"])
-        ns = self.make()
-        await self.check(ns)
-        t, sid, name = ns["mod_sent"][1001]
-        ns["mod_sent"][1001] = (t - 60, sid, name)
         ns["mod_refused"](self.refusal(None, "📝 Ранг модератора недостаточен, чтобы заглушить старшего модератора"))
-        self.assertEqual(ns["mod"]["immune"], {}, "отказ после игры Iris, а наша команда была минуту назад")
+        self.assertEqual(ns["mod"]["immune"], {}, "так Iris пишет после своих игр — это не про нашего нарушителя")
+
+    async def test_removed_in_admin_is_not_brought_back(self):
+        ns = self.make({"mod_immune": {"55": "Убранный"}})
+        st = json.loads(ns["style_file"].read_text(encoding="utf-8"))
+        st["mod_immune"] = {}   # админка убрала его, бот ещё не перезапустился
+        ns["style_file"].write_text(json.dumps(st), encoding="utf-8")
+        await self.check(ns)
+        ns["mod_refused"](self.refusal(1001))
+        st = json.loads(ns["style_file"].read_text(encoding="utf-8"))
+        self.assertEqual(st["mod_immune"], {str(AUTHOR): "Старожил"})
 
     async def test_other_messages_do_not_count(self):
         ns = self.make()
