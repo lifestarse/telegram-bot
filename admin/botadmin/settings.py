@@ -28,6 +28,16 @@ def persona(token):
     return jsonify({"ok": True})
 
 
+def _staff(f) -> list[dict]:
+    """Должностные лица чата, которых бот собрал по сообщениям Iris: от старших к младшим."""
+    got = _json_file(f, {})
+    got = got if isinstance(got, dict) else {}
+    rows = [{"id": str(k), **v} for k, v in (got.get("people") or {}).items() if isinstance(v, dict)]
+    rows += [{"id": "", **v} for v in (got.get("names") or {}).values() if isinstance(v, dict)]
+    return sorted(({"id": r["id"], "name": str(r.get("name") or ""), "rank": int(r.get("rank") or 0),
+                    "title": str(r.get("title") or "")} for r in rows), key=lambda r: -r["rank"])
+
+
 def _settings_state(name: str, env: dict) -> dict:
     d = _data(name)
     chats = []
@@ -36,7 +46,7 @@ def _settings_state(name: str, env: dict) -> dict:
         style = _json_file(d / f"style_{key}.json", {})
         chats.append({"key": key, "title": c["title"],
                       "flags": {f: bool(style.get(f, dflt)) for f, _t, dflt in CHAT_FLAGS},
-                      "mod": mod_state(style),
+                      "mod": {**mod_state(style), "staff": _staff(d / f"mod_staff_{key}.json")},
                       "rules": [r.get("text", "") for r in _json_file(d / f"rules_{key}.json", [])],
                       "listen": [str(x) for x in style.get("listen", [])]})
     roles = _json_file(d / "roles.json", {})

@@ -721,6 +721,12 @@ async function loadSettings() {
       const ms = el('button', 'ghost', 'Сохранить модерацию');
       ms.onclick = async () => { ms.disabled = true; const r = await api('settings', { chats: { [c.key]: { mod_rules: mr.value, mod_cmd: mc.value } } }); ms.disabled = false; if (r.ok) say('Сохранено' + (document.querySelector('#run.on') ? ' — бот перезапускается' : '')); else say(r.error || 'Не сохранилось', true); };
       d.append(mr, mc, ms, el('p', 'dim', 'Работает, когда выше включён переключатель «Модерация». Команду выполняет бот-модератор чата (например, Iris).'));
+      // Должностные лица по сообщениям Iris (список званий, назначения, разжалования): их модерация не трогает.
+      if ((m.staff || []).length) {
+        d.append(el('p', 'dim', 'Должностные лица чата по сообщениям Iris — их не наказывает:'));
+        const ul = el('ul', 'dim'); m.staff.forEach(p => ul.append(el('li', '', '⭐'.repeat(Math.max(0, Math.min(10, p.rank))) + ' ' + (p.title || '') + ' — ' + (p.name || 'ID ' + p.id) + (p.id ? '' : ' (узнаёт по имени)'))));
+        d.append(ul);
+      }
       // Кого бот-модератор наказывать отказался («ранг модератора недостаточен», «администратор чата»): бот их больше не трогает.
       if ((m.immune || []).length) {
         d.append(el('p', 'dim', 'Не наказывает — бот-модератор ответил, что их наказать нельзя:'));

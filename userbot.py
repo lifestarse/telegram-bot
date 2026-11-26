@@ -58,6 +58,7 @@ import ocr_local  # noqa: E402
 import ubdb  # noqa: E402 — история, люди и кэши в SQLite
 import ubvec  # noqa: E402 — поиск по смыслу (векторы)
 import ublore  # noqa: E402 — справочник по книге для чата про неё
+import modstaff  # noqa: E402 — должностные лица чата по сообщениям Iris
 import wipe  # noqa: E402 — очистка аккаунта по просьбе из админки
 from config import MODELS, OWNER_IDS, WEAK_MODELS  # noqa: E402
 
@@ -2774,6 +2775,23 @@ class TopicClient:
         return self._c.send_file(*args, **self._into_topic(kwargs))
 
 
+def _mention_ids(msg) -> dict:
+    """Ссылки на людей в сообщении: имя (modstaff.norm) → id. Так Iris пишет имена в списке званий и в назначениях."""
+    out = {}
+    try:
+        for ent, txt in msg.get_entities_text() or []:
+            uid = getattr(ent, "user_id", None)
+            url = getattr(ent, "url", None)
+            if uid is None and isinstance(url, str):
+                found = re.match(r"tg://user\?id=(\d+)", url)
+                uid = int(found.group(1)) if found else None
+            if isinstance(uid, int) and modstaff.norm(txt):
+                out[modstaff.norm(txt)] = uid
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
 def _record(msg, sender) -> dict:
     _note_bot(sender)
     topic = norm_topic(msg)
@@ -4624,19 +4642,27 @@ async def serve_group(c: TelegramClient, me, group: str):
     chat_admins: set = set()
 
     async def admins_loop() -> None:
-        """Админы чата — для «выполнять поручения админов». Обновляем раз в час."""
+        """Админы чата — для «выполнять поручения админов» и чтобы модерация их не трогала. Обновляем раз в час."""
         from telethon.tl.types import ChannelParticipantsAdmins
         while True:
             try:
                 got = await c.get_participants(entity, filter=ChannelParticipantsAdmins())
                 chat_admins.clear()
                 chat_admins.update(u.id for u in got if not getattr(u, "bot", False) and u.id != me.id)
-                log.info("%s: админов чата: %d — их поручения выполняю", title, len(chat_admins))
+                log.info("%s: админов чата: %d%s", title, len(chat_admins),
+                         " — их поручения выполняю" if listen_admins else " — модерация их не трогает")
             except Exception as exc:  # noqa: BLE001
                 log.info("%s: список админов не получил: %s", title, str(exc)[:80])
             await asyncio.sleep(3600)
-    if listen_admins:
-        spawn(admins_loop())
+    admins_on = [False]
+
+    def admins_start() -> None:
+        """Список админов загружается один раз на чат: при запуске или когда модерацию включили на ходу."""
+        if not admins_on[0]:
+            admins_on[0] = True
+            spawn(admins_loop())
+    if listen_admins or style.get("moderate"):
+        admins_start()
     # Кому доступен помощник. Экземпляр из гостевой админки задаёт список сам (USERBOT_ASSIST_USERS, может быть
     # пустым); если переменной нет — как раньше: помощник только для «хозяев» чата.
     _assist_env = os.getenv("USERBOT_ASSIST_USERS")
@@ -5674,6 +5700,12 @@ async def serve_group(c: TelegramClient, me, group: str):
     mod_times: deque = deque()
     mod_last: dict = {}
     mod_sent: dict = {}   # id нашей команды модератору → (время, кого наказывали, имя)
+    # Должностные лица по сообщениям бота-модератора (список званий, назначения, разжалования) — модерация их не трогает.
+    staff_file = DATA / f"mod_staff_{path.stem}.json"
+    staff = modstaff.Staff()
+    staff_names: dict = {}        # имя (modstaff.norm) → id тех, кто писал в чат под этим именем
+    staff_ready = asyncio.Event()
+    staff_upto = [0]              # до какого сообщения учтено при запуске (по базе)
     modlog_file = DATA / f"modlog_{path.stem}.json"
 
     def mod_save() -> None:
@@ -5864,6 +5896,8 @@ async def serve_group(c: TelegramClient, me, group: str):
         tv = scores and mod_text_verdict(scores, lambda: mod_newcomer(rec), lambda: n)
         out["text_verdict"] = list(tv) if tv else None
         out["immune"] = rec.get("sender_id") in mod["immune"]
+        out["staff"] = staff.has(rec.get("sender_id"), rec.get("name"))
+        out["chat_admin"] = rec.get("sender_id") in chat_admins
         return out
     MODPROBE[path.stem] = mod_probe
 
@@ -5883,9 +5917,11 @@ async def serve_group(c: TelegramClient, me, group: str):
         она читает сама. Сообщение без картинки (и подпись к уже проверенной картинке) — отдельным запросом по тексту."""
         sid = rec.get("sender_id")
         text = (rec.get("text") or "").strip()
+        if mod["on"]:
+            admins_start()
         if not mod["on"] or not sid or sid == me.id or is_bot(rec) \
                 or sid in OWNER_IDS or sid in obey_ids or sid in listen_ids or sid in chat_admins \
-                or sid in mod["immune"]:
+                or sid in mod["immune"] or staff.has(sid, rec.get("name")):
             return
         now = time.time()
         while mod_times and now - mod_times[0] > 3600:
@@ -5978,6 +6014,65 @@ async def serve_group(c: TelegramClient, me, group: str):
             style_file.write_text(json.dumps(st, ensure_ascii=False))
         except OSError as exc:
             log.warning("%s: модерация: не запомнил на диске: %s", title, exc)
+
+    def staff_seen(rec: dict) -> None:
+        """Имя автора — для поиска должностных лиц по имени из списка званий."""
+        if rec.get("sender_id") and rec.get("name") and not is_bot(rec):
+            staff_names.setdefault(modstaff.norm(rec["name"]), set()).add(rec["sender_id"])
+
+    def staff_resolve(name: str):
+        ids = staff_names.get(modstaff.norm(name)) or set()
+        return next(iter(ids)) if len(ids) == 1 else None
+
+    def staff_save() -> None:
+        try:
+            staff_file.write_text(json.dumps(staff.to_json(), ensure_ascii=False))
+        except OSError as exc:
+            log.warning("%s: должностных лиц не сохранил: %s", title, exc)
+
+    async def staff_load() -> None:
+        """При запуске: имена писавших и все сообщения бота-модератора о званиях из истории — по порядку."""
+        try:
+            for sid, name in await asyncio.to_thread(ubdb.sender_names, chat):
+                staff_seen({"sender_id": sid, "name": name})
+            rows = [r for r in await asyncio.to_thread(ubdb.staff_msgs, chat) if is_bot(r)]
+            for r in rows:
+                staff.feed(r, find_msg, staff_resolve)
+                staff_upto[0] = max(staff_upto[0], r["id"])
+            # Последний список званий и события после него — ещё раз из Telegram, со ссылками на людей: так id точные,
+            # а не угаданные по имени. Не получилось — остаётся собранное по истории.
+            last = max((i for i, r in enumerate(rows) if modstaff.parse_list(r["text"])), default=None)
+            if last is not None:
+                tail = rows[last:][-100:]
+                try:
+                    got = await c.get_messages(entity, ids=[r["id"] for r in tail])
+                    exact = modstaff.Staff()
+                    for r, m in zip(tail, got):
+                        exact.feed(r, find_msg, staff_resolve, _mention_ids(m) if m else None)
+                    staff.people, staff.names = exact.people, exact.names
+                except Exception as exc:  # noqa: BLE001
+                    log.info("%s: список званий из Telegram не перечитал: %s", title, str(exc)[:80])
+            staff_save()
+            if len(staff):
+                log.info("%s: должностных лиц по истории бота-модератора: %d (по id %d) — модерация их не трогает",
+                         title, len(staff), len(staff.people))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("%s: должностных лиц по истории не собрал: %s", title, str(exc)[:120])
+        finally:
+            staff_ready.set()
+
+    async def staff_event(rec: dict, links: dict | None = None) -> None:
+        """Сообщение бота-модератора о званиях — обновить список. links — ссылки на людей в нём (_mention_ids)."""
+        if not (modstaff.parse_list(rec.get("text")) or modstaff.parse_event(rec.get("text"))):
+            return
+        await staff_ready.wait()
+        if rec["id"] <= staff_upto[0]:
+            return   # уже учтено при запуске
+        note = staff.feed(rec, find_msg, staff_resolve, links)
+        if note:
+            log.info("%s: должностные лица: %s (всего %d)", title, note, len(staff))
+            staff_save()
+    spawn(staff_load())
 
     event_times: deque = deque()
 
@@ -7098,6 +7193,7 @@ async def serve_group(c: TelegramClient, me, group: str):
                     rec["media"] = f"[{'кружок' if msg.video_note else 'голосовое'}: «{said}»]"
                     log.info("%s: голосовое #%s от %s: %s", title, msg.id, rec["name"], said[:120])
         ubdb.add(chat, rec)
+        staff_seen(rec)
         if not is_bot(rec):
             since_people[0] += 1
             if since_people[0] >= PEOPLE_EVERY:
@@ -7252,6 +7348,7 @@ async def serve_group(c: TelegramClient, me, group: str):
         if is_bot(rec):
             if not msg.out and rec["text"]:
                 mod_refused(rec)
+                spawn(staff_event(rec, _mention_ids(msg)))
             if not msg.out and rec["text"] and rules_load(chat):
                 spawn(rule_event(rec))
             return

@@ -517,6 +517,23 @@ def top_repliers(chat: str, me_id: int, since_iso: str, n: int = 3) -> list[tupl
     return [(r[0], r[1] or "?", r[2]) for r in rows]
 
 
+def sender_names(chat: str) -> list[tuple[int, str]]:
+    """Все пары (автор, имя), под которыми писали в чат."""
+    with _lock:
+        return db().execute("SELECT DISTINCT sender_id, name FROM messages WHERE chat = ? AND sender_id IS NOT NULL "
+                            "AND name IS NOT NULL", (chat,)).fetchall()
+
+
+def staff_msgs(chat: str) -> list[dict]:
+    """Сообщения бота-модератора о званиях (список званий, назначения, разжалования), от старых к новым."""
+    with _lock:
+        rows = db().execute(
+            "SELECT id, date, sender_id, name, text, media, reply_to FROM messages WHERE chat = ? AND "
+            "(text LIKE '⭐%' OR text LIKE '✅%назначен(а)%' OR text LIKE '❎%разжалован(а)%') ORDER BY id",
+            (chat,)).fetchall()
+    return [_row(r) for r in rows]
+
+
 def count_by(chat: str, sender_id: int, before_id: int) -> int:
     """Сколько сообщений этот человек написал в чате до сообщения before_id."""
     with _lock:
