@@ -10,15 +10,16 @@ import gemini_client as g
 import ubdb
 import userbot as u
 
-PARTS = {"_phrases", "_actions", "mod", "mod_save", "mod_command_for", "mod_punish", "mod_check"}
+PARTS = {"_phrases", "_actions", "mod", "mod_save", "mod_command_for", "mod_punish", "mod_check", "mod_prompt",
+         "mod_newcomer"}
 ME, ADMIN, AUTHOR = 1, 2, 77
 AD = "Подкину от10к за помощь пиши в лс"
 _chats = itertools.count()
 
 
-def scores(bad=0.6, spam=0.94, insult=0.05, threat=0.02, nsfw=0.03) -> dict:
+def scores(bad=0.6, spam=0.94, insult=0.05, threat=0.02, lewd=0.03) -> dict:
     """Оценки быстрой модели. По умолчанию — как у типичной рекламы: реклама уверенно, серьёзность ниже 0.85."""
-    return {"bad": bad, "spam": spam, "insult": insult, "threat": threat, "nsfw": nsfw}
+    return {"bad": bad, "spam": spam, "insult": insult, "threat": threat, "lewd": lewd}
 
 
 class NewcomerSpamTest(unittest.IsolatedAsyncioTestCase):
