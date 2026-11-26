@@ -5719,6 +5719,7 @@ async def serve_group(c: TelegramClient, me, group: str):
         staff = modstaff.Staff()
     staff_names: dict = {}        # имя (modstaff.norm) → id тех, кто писал в чат под этим именем
     staff_ready = asyncio.Event()
+    staff_lock = asyncio.Lock()   # пересборка и живые события — по очереди, чтобы пересборка не затёрла событие
     staff_upto = [0]              # до какого сообщения учтено при запуске (по базе)
     modlog_file = DATA / f"modlog_{path.stem}.json"
 
@@ -6054,6 +6055,10 @@ async def serve_group(c: TelegramClient, me, group: str):
 
     async def staff_load() -> None:
         """При запуске: имена писавших и все сообщения бота-модератора о званиях из истории — по порядку."""
+        async with staff_lock:
+            await staff_load_locked()
+
+    async def staff_load_locked() -> None:
         try:
             for sid, name in await asyncio.to_thread(ubdb.sender_names, chat):
                 staff_seen({"sender_id": sid, "name": name})
@@ -6071,6 +6076,7 @@ async def serve_group(c: TelegramClient, me, group: str):
                     fresh = {}
                     log.info("%s: список званий из Telegram не перечитал: %s", title, str(exc)[:80])
                 rebuilt = modstaff.Staff()
+                rebuilt.remember(staff)
                 for r in seq:
                     rebuilt.feed(r, find_msg, staff_resolve, _mention_ids(fresh[r["id"]]) if r["id"] in fresh else None)
                 staff.people, staff.names, staff.upto = rebuilt.people, rebuilt.names, rebuilt.upto
@@ -6095,12 +6101,14 @@ async def serve_group(c: TelegramClient, me, group: str):
         if not staff_bot(rec) or not (modstaff.parse_list(rec.get("text")) or modstaff.parse_event(rec.get("text"))):
             return
         await staff_ready.wait()
-        if rec["id"] <= staff_upto[0]:
-            return   # уже учтено при запуске
-        note = staff.feed(rec, find_msg, staff_resolve, links)
-        if note:
-            log.info("%s: должностные лица: %s (всего %d)", title, note, len(staff))
-            staff_save()
+        async with staff_lock:
+            if rec["id"] <= staff_upto[0]:
+                return   # уже учтено при запуске
+            note = staff.feed(rec, find_msg, staff_resolve, links)
+            staff_upto[0] = max(staff_upto[0], rec["id"])
+            if note:
+                log.info("%s: должностные лица: %s (всего %d)", title, note, len(staff))
+                staff_save()
     spawn(staff_load())
 
     async def staff_after_backfill() -> None:

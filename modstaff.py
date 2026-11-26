@@ -68,6 +68,12 @@ class Staff:
         self.people = {int(k): v for k, v in people.items() if str(k).lstrip("-").isdigit() and isinstance(v, dict)}
         self.names = dict(data.get("names")) if isinstance(data.get("names"), dict) else {}
         self.upto = int(data.get("upto") or 0) if str(data.get("upto") or 0).isdigit() else 0
+        self.hints: dict = {}   # имя (norm) → id, узнанные точно раньше (по ссылке): при пересборке без ссылок
+
+    def remember(self, old: "Staff") -> None:
+        """Пересборка: id, узнанные раньше, остаются подсказкой — если список в Telegram уже удалён, ссылок нет."""
+        for sid, v in old.people.items():
+            self.hints.setdefault(norm(v.get("name")), set()).add(sid)
 
     def to_json(self) -> dict:
         return {"people": {str(k): v for k, v in self.people.items()}, "names": self.names, "upto": self.upto}
@@ -91,6 +97,9 @@ class Staff:
         sid = self._link(links, name)   # имя в сообщении — ссылка на человека: id точный
         if sid is not None:
             return sid
+        hint = self.hints.get(norm(name)) or set()
+        if len(hint) == 1:
+            return next(iter(hint))   # этот человек под этим именем уже был узнан точно
         sid = resolve(name)
         if sid is None:   # среди писавших не нашёлся или имя не одно — может, он уже был в списке под этим именем
             known = [k for k, v in self.people.items() if norm(v.get("name")) == norm(name)]

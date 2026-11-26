@@ -202,7 +202,9 @@ class StartupTest(unittest.IsolatedAsyncioTestCase):
                   staff_file=staff_file, find_msg=lambda i: ubdb.get(chat, i) if i else None,
                   BOT_IDS={self.IRIS}, spawn=lambda coro: coro.close())
         from tests.support import serve_group_parts
-        return serve_group_parts({"staff_seen", "staff_resolve", "staff_save", "staff_bot", "staff_load"}, ns)
+        ns["staff_lock"] = asyncio.Lock()
+        return serve_group_parts({"staff_seen", "staff_resolve", "staff_save", "staff_bot", "staff_load",
+                                  "staff_load_locked"}, ns)
 
     def add(self, chat, i, text, sid=None, name="Iris | Чат-менеджер (@iris_cm_bot)"):
         import ubdb
@@ -230,6 +232,16 @@ class StartupTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ns["staff_ready"].is_set())
         saved = json.loads(ns["staff_file"].read_text(encoding="utf-8"))
         self.assertIn("777", saved["people"])
+
+    async def test_exact_ids_survive_deleted_list(self):
+        chat = "startup_c"
+        self.add(chat, 10, "⭐ Младшие\n🏐 Тёзка")
+        for sid in (801, 802):
+            self.add(chat, sid, "привет", sid=sid, name="Тёзка")
+        ns = self.make(chat, saved={"people": {"801": {"name": "Тёзка", "rank": 1, "title": "Младшие"}}, "upto": 10})
+        await ns["staff_load"]()   # в Telegram список уже удалён: ссылок нет, а «Тёзок» двое
+        self.assertTrue(ns["staff"].has(801), "узнанный раньше по ссылке id сохраняется")
+        self.assertFalse(ns["staff"].has(802))
 
     async def test_saved_list_kept_when_history_has_none(self):
         chat = "startup_b"
