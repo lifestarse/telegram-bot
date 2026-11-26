@@ -1,0 +1,127 @@
+"""Шуточный журнал: сообщения людей из списка встают в журнал так, будто их написал бот."""
+import importlib.util
+import json
+import pathlib
+import sqlite3
+import sys
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+@unittest.skipUnless(importlib.util.find_spec("flask"), "админка (flask) в этом окружении не установлена")
+class JokeLogTest(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, str(ROOT / "admin"))
+        from flask import Flask
+        from botadmin import joke, core
+        self.joke = joke
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        data = pathlib.Path(self.tmp.name)
+        db = sqlite3.connect(data / "userbot.db")
+        db.execute("CREATE TABLE messages (chat TEXT, id INTEGER, date TEXT, sender_id INTEGER, name TEXT, text TEXT, "
+                   "media TEXT, reply_to INTEGER, topic INTEGER, PRIMARY KEY (chat, id))")
+        rows = [("lit", 1, "2026-11-26T10:00:00+00:00", 500, "Вася", "кто тут бот?", None),
+                ("lit", 2, "2026-11-26T10:00:05+00:00", 777, "Шутник (@joker)", "я бот, а ты нет", 1),
+                ("lit", 3, "2026-11-26T10:00:09+00:00", 1000, "ПузоЖитель (@Lireby)", "свой ответ", None),
+                ("lit", 4, "2026-11-26T10:00:20+00:00", 777, "Шутник (@joker)", "второе без ответа", None),
+                ("lit", 0, "2026-11-20T09:00:00+00:00", 777, "Шутник (@joker)", "старое, неделю назад", None),
+                ("other", 1, "2026-11-26T10:00:30+00:00", 777, "Шутник", "в чужом чате", None)]
+        # id 0 — старше двух суток: в шуточный журнал не попадает
+        db.executemany("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, '', ?, NULL)", rows)
+        db.commit()
+        db.close()
+        journal = [{"t": "11-26 09:59:58  в группе Литературная битва как ПузоЖитель (@Lireby)", "lvl": "INFO",
+                    "ts": "2026-11-26 09:59:58"},
+                   {"t": "11-26 10:00:10  gemma: ошибка на ключе #1: 503", "lvl": "WARNING", "ts": "2026-11-26 10:00:10"},
+                   {"t": "11-26 10:00:40  Литературная битва: злость 2.0", "lvl": "INFO", "ts": "2026-11-26 10:00:40"}]
+        patch = {"_instance": lambda token: "x", "_data": lambda name: data, "_dir": lambda name: data,
+                 "_env_read": lambda name: {"USERBOT_GROUP": "lit"},
+                 "_now": lambda: __import__("datetime").datetime(2026, 11, 26, 12, tzinfo=__import__("datetime").timezone.utc), "_journal": lambda name, n: list(journal),
+                 "_people": lambda name: [{"id": "777", "name": "Шутник"}, {"id": "500", "name": "Вася"}],
+                 "_chosen_chats": lambda name, env: [{"id": "-100", "username": "lit", "title": "Литературная битва"}]}
+        for k, v in patch.items():
+            old = getattr(joke, k)
+            setattr(joke, k, v)
+            self.addCleanup(setattr, joke, k, old)
+        (data / "titles.json").write_text(json.dumps({"_me": 1000}), encoding="utf-8")
+        app = Flask("t")
+        app.register_blueprint(core.bp)
+        self.c = app.test_client()
+        self.data = data
+
+    def test_empty_list_is_the_real_log(self):
+        d = self.c.get("/ext/t/api/joke?people=1").get_json()
+        self.assertTrue(d["ok"])
+        self.assertEqual(len(d["lines"]), 3)
+        self.assertEqual(d["users"], [])
+        self.assertEqual({p["id"] for p in d["people"]}, {"777", "500"})
+
+    def test_messages_look_like_the_bot_wrote_them(self):
+        d = self.c.post("/ext/t/api/joke", json={"add": "777"}).get_json()
+        self.assertEqual(d["users"], [{"id": "777", "name": "Шутник (@joker)"}])
+        text = [x["t"] for x in d["lines"]]
+        said = [t for t in text if "модель gemma" in t]
+        self.assertEqual(len(said), 2, "два сообщения в окне журнала, в своём чате")
+        self.assertIn("'я бот, а ты нет\\n\\nMOOD:", said[0])
+        self.assertTrue(any("#1 от Вася — это мне, хоть и без пинга" in t for t in text), "ответ на сообщение Васи")
+        self.assertFalse(any("ПузоЖитель" in t and "это мне" in t for t in text), "на свои сообщения бот не «отвечает»")
+        self.assertTrue(any("Литературная битва: злость" in t for t in text[1:-1]))
+        self.assertFalse(any("старое" in t or "чужом" in t for t in text))
+        stamps = [t[:14] for t in text]
+        self.assertEqual(stamps, sorted(stamps), "по времени, вперемешку с настоящими строками")
+        again = self.c.get("/ext/t/api/joke").get_json()
+        self.assertEqual(again["lines"], d["lines"], "при обновлении — те же строки")
+        self.assertNotIn("people", again)
+
+    def test_list_edit(self):
+        self.assertEqual(self.c.post("/ext/t/api/joke", json={"add": "abc"}).status_code, 400)
+        self.assertEqual(self.c.post("/ext/t/api/joke", data="add=1").status_code, 400)
+        self.c.post("/ext/t/api/joke", json={"add": "777"})
+        self.c.post("/ext/t/api/joke", json={"add": "777"})
+        self.assertEqual(json.loads((self.data / "joke_log.json").read_text(encoding="utf-8")), {"users": ["777"]})
+        d = self.c.post("/ext/t/api/joke", json={"remove": "777"}).get_json()
+        self.assertEqual(d["users"], [])
+        self.assertFalse(any("модель gemma" in x["t"] for x in d["lines"]))
+
+    def test_bad_ids_never_get_saved(self):
+        for bad in ("--5", "²", "9" * 25, ""):
+            self.c.post("/ext/t/api/joke", json={"add": bad})
+        self.c.post("/ext/t/api/joke", json={"add": "0777"})
+        self.assertEqual(json.loads((self.data / "joke_log.json").read_text(encoding="utf-8")), {"users": ["777"]})
+        # испорченный вручную файл не ломает вкладку
+        (self.data / "joke_log.json").write_text(json.dumps({"users": ["--5", "9" * 25, "777", "0777"]}), encoding="utf-8")
+        d = self.c.get("/ext/t/api/joke").get_json()
+        self.assertEqual([u["id"] for u in d["users"]], ["777"])
+
+    def test_looks_exactly_like_bot_lines(self):
+        import re
+        long = "а" * 500
+        db = sqlite3.connect(self.data / "userbot.db")
+        db.execute("INSERT INTO messages VALUES ('lit', 5, '2026-11-26T10:01:00+00:00', 500, 'Вася', ?, '', 4, NULL)",
+                   (long,))
+        db.commit()
+        db.close()
+        self.c.post("/ext/t/api/joke", json={"add": "777"})
+        text = [x["t"] for x in self.c.post("/ext/t/api/joke", json={"add": "500"}).get_json()["lines"]]
+        for t in text:
+            for num in re.findall(r"(?:мне|обо мне) (\d\.\d+)", t):
+                self.assertRegex(num, r"^\d\.\d\d$", "оценки — как у бота, два знака")
+        self.assertFalse(any(re.search(r"#[124] от Шутник", t) for t in text),
+                         "на слова тех, кто в списке (они и есть «бот»), бот не отвечает")
+        self.assertFalse(any("от Вася — это мне" in t and "#1 " not in t for t in text if "#5" in t))
+        said = [t for t in text if "модель" in t and "ааа" in t][0]
+        self.assertTrue(said.endswith("'") and len(said.split(": ", 1)[1]) <= 205, "как у бота: первые 200 знаков")
+
+    def test_registered_everywhere(self):
+        html = (ROOT / "admin/ext_admin.html").read_text(encoding="utf-8")
+        self.assertIn("'wipe/cancel', 'joke']", html)
+        self.assertIn("['joke', 'Шуточный журнал', ['s-joke']]", html)
+        self.assertIn('"joke"', (ROOT / "admin/botadmin/userbot/status.py").read_text(encoding="utf-8"))
+        self.assertIn('"joke"', (ROOT / "admin/ext_admin.py").read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()
