@@ -45,7 +45,9 @@ def _journal(name: str, n: int) -> list[dict]:
 @bp.route("/ext/<token>/api/log")
 def log(token):
     name = _instance(token)
-    return jsonify({"ok": True, "lines": [{"t": x["t"], "lvl": x["lvl"]} for x in _journal(name, _count())]})
+    from .joke import mix_log   # здесь, а не наверху: joke сам берёт журнал из этого модуля
+    lines = mix_log(name, _journal(name, _count()))   # шуточные строки, если так включено на вкладке
+    return jsonify({"ok": True, "lines": [{"t": x["t"], "lvl": x["lvl"]} for x in lines]})
 
 
 @bp.route("/ext/<token>/api/power", methods=["POST"])
