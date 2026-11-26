@@ -1,27 +1,14 @@
 """Команды модератора, которые выясняет и сохраняет модель: set_moderation, выбор команды, строка наказания."""
 import json
-import tempfile
 import unittest
-from collections import deque
-from pathlib import Path
-from types import SimpleNamespace
 
 from google.genai import types
 
 import tests  # noqa: F401 — окружение до импорта бота
-from tests.support import serve_group_parts, serve_group_tree
+from tests.support import moderation_chat, serve_group_tree
 import userbot as u
 
 PARTS = {"_phrases", "_actions", "mod", "mod_save", "mod_command_for", "mod_note", "set_moderation", "mod_punish"}
-
-
-class FakeClient:
-    def __init__(self):
-        self.sent: list[tuple] = []
-
-    async def send_message(self, entity, text, reply_to=None, parse_mode=None):
-        self.sent.append((entity, text, reply_to))
-        return SimpleNamespace(id=1000 + len(self.sent))
 
 
 class ModerationCommandsTest(unittest.IsolatedAsyncioTestCase):
@@ -30,15 +17,7 @@ class ModerationCommandsTest(unittest.IsolatedAsyncioTestCase):
         serve_group_tree()   # разобрать userbot.py заранее, а не внутри цикла событий первого теста
 
     def chat(self, style: dict) -> dict:
-        """Кусок serve_group для чата с такими настройками (они же лежат в его style-файле)."""
-        folder = Path(tempfile.mkdtemp(dir=u.DATA))
-        style_file = folder / "style_test.json"
-        style_file.write_text(json.dumps(style, ensure_ascii=False), encoding="utf-8")
-        ns = dict(vars(u))
-        ns.update(style=dict(style), style_file=style_file, title="Тестовый чат", by_name="Админ", c=FakeClient(),
-                  entity="chat", record_sent=lambda m, text: None, mod_last={}, mod_times=deque(),
-                  modlog_file=folder / "modlog.json")
-        return serve_group_parts(PARTS, ns)
+        return moderation_chat(style, PARTS)
 
     def saved(self, ns) -> dict:
         return json.loads(ns["style_file"].read_text(encoding="utf-8"))
