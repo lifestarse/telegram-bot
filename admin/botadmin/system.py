@@ -16,16 +16,19 @@ _LOG_STAMP = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ (\w+) [\w.]+: ")
 _LOG_NOISE = re.compile(r"HTTP Request:|AFC is enabled|httpx|Got difference|Connecting to|Connection to .* complete")
 
 
-@bp.route("/ext/<token>/api/log")
-def log(token):
-    name = _instance(token)
+def _count(default: int = 200) -> int:
     try:
-        n = min(max(int(request.args.get("n", 200)), 20), 600)
+        return min(max(int(request.args.get("n", default)), 20), 600)
     except ValueError:
-        n = 200
+        return default
+
+
+def _journal(name: str, n: int) -> list[dict]:
+    """Последние строки журнала бота, как на странице: {"t": текст, "lvl": уровень, "ts": "ГГГГ-ММ-ДД ЧЧ:ММ:СС"}.
+    У строки без отметки времени (продолжение предыдущей) ts — как у предыдущей."""
     p = subprocess.run(["journalctl", "-u", _svc(name), "-n", str(n * 3), "--no-pager", "-o", "cat"],
                        capture_output=True, text=True, timeout=20)
-    lines = []
+    lines, ts = [], ""
     for raw in p.stdout.splitlines():
         line = _LOG_PREFIX.sub("", raw)
         if not line.strip() or _LOG_NOISE.search(line):
@@ -33,9 +36,16 @@ def log(token):
         m = _LOG_STAMP.match(line)
         level = m.group(2) if m else ""
         if m:
+            ts = m.group(1)
             line = m.group(1)[5:] + "  " + line[m.end():]
-        lines.append({"t": line[:600], "lvl": level})
-    return jsonify({"ok": True, "lines": lines[-n:]})
+        lines.append({"t": line[:600], "lvl": level, "ts": ts})
+    return lines[-n:]
+
+
+@bp.route("/ext/<token>/api/log")
+def log(token):
+    name = _instance(token)
+    return jsonify({"ok": True, "lines": [{"t": x["t"], "lvl": x["lvl"]} for x in _journal(name, _count())]})
 
 
 @bp.route("/ext/<token>/api/power", methods=["POST"])

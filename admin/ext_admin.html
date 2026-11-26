@@ -372,6 +372,22 @@
     <pre id="log" class="log">Нажмите «Обновить».</pre>
   </section>
 
+  <section id="s-joke">
+    <h2>Шуточный журнал</h2>
+    <p class="dim">Тот же журнал бота, но сообщения людей из списка в нём выглядят так, будто их написал сам бот: «это мне», ошибки ключей, «модель …: '…'». Только показ на этой странице — в чатах ничего не меняется.</p>
+    <div id="joke-users"></div>
+    <div class="row">
+      <select id="joke-add" aria-label="Кого добавить в шуточный журнал"><option value="">Добавить человека…</option></select>
+      <button id="b-joke-add" class="ghost">Добавить</button>
+    </div>
+    <div class="row">
+      <button id="b-joke" class="ghost">Обновить</button>
+      <label class="sw" style="margin:0"><input id="joke-auto" type="checkbox"><span>обновлять сам</span></label>
+      <label class="sw" style="margin:0"><input id="joke-warn" type="checkbox"><span>только ошибки</span></label>
+    </div>
+    <pre id="joke-log" class="log">Откройте вкладку или нажмите «Обновить».</pre>
+  </section>
+
   <section id="s-wipe">
     <h2>Очистка аккаунта</h2>
     <p class="dim">⚠ Удаляет отмеченное во всех чатах за всю историю аккаунта. Отменить удаление нельзя. Работа идёт в самом боте и может занять часы: Telegram заставляет делать паузы. Чаты, где работает бот, он не покидает — уберите их в разделе «Чаты», если нужно. Секретные чаты есть только на телефоне, до них бот не дотягивается.</p>
@@ -410,9 +426,11 @@ const TABS = [
   ['dip', 'Дипломатия', ['s-dip']],
   ['assist', 'Помощник', ['s-assist', 's-browser']],
   ['stats', 'Расход и журнал', ['s-usage', 's-log']],
+  ['joke', 'Шуточный журнал', ['s-joke']],
   ['wipe', 'Очистка', ['s-wipe']],
 ];
 const TAB_KEY = 'tab:' + location.pathname;
+let jokePeople = null, jokeBusy = false, jokeGen = 0;   // шуточный журнал: список людей для выбора загружен?
 let tabNow = (location.hash.match(/tab=(\w+)/) || [])[1] || localStorage.getItem(TAB_KEY) || '';
 function tabOf(secId) { const t = TABS.find(t => t[2].includes(secId)); return t ? t[0] : ''; }
 function showTab(id, scroll) {
@@ -425,6 +443,7 @@ function showTab(id, scroll) {
   const on = document.querySelector('#tabs button[aria-selected="true"]');
   if (on) $('tabs').scrollTo({ left: on.offsetLeft - $('tabs').clientWidth / 2 + on.clientWidth / 2, behavior: scroll ? 'smooth' : 'auto' });
   if (scroll) window.scrollTo({ top: 0, behavior: 'smooth' });
+  if (id === 'joke' && !searching && !jokePeople) loadJoke(true);
 }
 function drawTabs() {
   const nav = $('tabs');
@@ -435,7 +454,7 @@ function drawTabs() {
 
 // Страница настроек основного бота (/userbot/settings/): только разделы поведения, остальное скрыто и не запрашивается.
 const ONLY = location.pathname.startsWith('/userbot/settings');
-const ONLY_API = ['state', 'settings', 'rule', 'role', 'persona', 'templates', 'template', 'diplomacy', 'say', 'eleven', 'main_chats', 'listen', 'assist', 'usage', 'log', 'user_find', 'browser/start', 'browser/state', 'browser/act', 'browser/stop', 'wipe', 'wipe/state', 'wipe/cancel'];
+const ONLY_API = ['state', 'settings', 'rule', 'role', 'persona', 'templates', 'template', 'diplomacy', 'say', 'eleven', 'main_chats', 'listen', 'assist', 'usage', 'log', 'user_find', 'browser/start', 'browser/state', 'browser/act', 'browser/stop', 'wipe', 'wipe/state', 'wipe/cancel', 'joke'];
 if (ONLY) {
   document.title = 'Настройки юзербота';
   $('page-title').textContent = 'Настройки юзербота';
@@ -1025,6 +1044,45 @@ async function loadLog() {
   if (stick) box.scrollTop = box.scrollHeight;
 }
 $('b-log').onclick = loadLog; $('log-warn').onchange = loadLog;
+// ---------- шуточный журнал ----------
+function drawJoke(d) {
+  if (d.people) {
+    jokePeople = d.people;
+    const sel = $('joke-add'), first = sel.options[0];
+    sel.replaceChildren(first, ...d.people.map(p => { const o = el('option', '', p.name); o.value = p.id; return o; }));
+  }
+  $('joke-users').replaceChildren(...(d.users.length ? d.users.map(u => { const row = el('div', 'rule'); const b = el('button', 'ghost', 'Убрать');
+    b.onclick = async () => { b.disabled = true; jokeGen++; const r = await api('joke', { remove: u.id }); jokeGen++;
+      if (!r.ok) { b.disabled = false; say(r.error || 'Не получилось', true); return; }
+      const sel = $('joke-add');   // снова можно добавить — без перезагрузки страницы
+      if (![...sel.options].some(o => o.value === u.id)) { const o = el('option', '', u.name || 'ID ' + u.id); o.value = u.id; sel.append(o); }
+      drawJoke(r); say('Убрано'); };
+    row.append(el('span', '', u.name || 'ID ' + u.id), b); return row; }) : [el('p', 'dim', 'Список пуст — добавьте людей ниже.')]));
+  const box = $('joke-log'), only = $('joke-warn').checked, stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+  const rows = d.lines.filter(l => !only || l.lvl === 'WARNING' || l.lvl === 'ERROR');
+  box.replaceChildren(...(rows.length ? rows : [{ t: only ? 'Ошибок нет.' : 'Журнал пуст: бот ещё не запускался.', lvl: '' }]).map(l => { const s = document.createElement('span'); s.textContent = l.t + '\n'; if (l.lvl === 'WARNING') s.className = 'w'; if (l.lvl === 'ERROR') s.className = 'e'; return s; }));
+  if (stick) box.scrollTop = box.scrollHeight;
+}
+async function loadJoke(withPeople) {
+  if (jokeBusy) return;
+  jokeBusy = true;
+  const gen = jokeGen;
+  try {
+    const d = await api('joke?n=250' + (withPeople ? '&people=1' : ''));
+    if (gen !== jokeGen) return;   // пока шёл запрос, список изменили — ответ уже старый
+    if (!d.ok) { if (!d.skipped) say(d.error || 'Шуточный журнал не загрузился', true); return; }
+    drawJoke(d);
+  } finally { jokeBusy = false; }
+}
+$('b-joke').onclick = () => loadJoke(!jokePeople); $('joke-warn').onchange = () => loadJoke(false);
+$('b-joke-add').onclick = async () => {
+  const id = $('joke-add').value; if (!id) { say('Выберите человека', true); return; }
+  const b = $('b-joke-add'); b.disabled = true; jokeGen++; const r = await api('joke', { add: id }); jokeGen++; b.disabled = false;
+  if (!r.ok) { say(r.error || 'Не получилось', true); return; }
+  const sel = $('joke-add'); [...sel.options].forEach(o => { if (o.value === id) o.remove(); }); sel.value = '';
+  drawJoke(r); say('Добавлено');
+};
+setInterval(() => { if ($('joke-auto').checked && !document.hidden && tabNow === 'joke') loadJoke(false); }, 5000);
 setInterval(() => { if ($('log-auto').checked && !document.hidden) loadLog(); }, 5000);
 window.addEventListener('unhandledrejection', e => say('Ошибка страницы: ' + (e.reason && e.reason.message || e.reason), true));
 window.addEventListener('error', e => say('Ошибка страницы: ' + e.message, true));
