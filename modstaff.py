@@ -60,7 +60,7 @@ def parse_event(text) -> tuple | None:
 
 class Staff:
     """people: id → {"name", "rank", "title"}; names: имя (norm) → то же для не узнанных по id (только для показа);
-    upto — id последнего учтённого сообщения бота-модератора."""
+    upto — id последнего учтённого сообщения бота-модератора; base — id списка званий, с которого собрано."""
 
     def __init__(self, data: dict | None = None):
         data = data if isinstance(data, dict) else {}
@@ -68,9 +68,11 @@ class Staff:
         self.people = {int(k): v for k, v in people.items() if str(k).lstrip("-").isdigit() and isinstance(v, dict)}
         self.names = dict(data.get("names")) if isinstance(data.get("names"), dict) else {}
         self.upto = int(data.get("upto") or 0) if str(data.get("upto") or 0).isdigit() else 0
+        self.base = int(data.get("base") or 0) if str(data.get("base") or 0).isdigit() else 0   # id списка-основы
 
     def to_json(self) -> dict:
-        return {"people": {str(k): v for k, v in self.people.items()}, "names": self.names, "upto": self.upto}
+        return {"people": {str(k): v for k, v in self.people.items()}, "names": self.names, "upto": self.upto,
+                "base": self.base}
 
     def has(self, sender_id) -> bool:
         """Должностное ли лицо — только по узнанному id."""
@@ -134,6 +136,8 @@ class Staff:
                 elif rank > names.get(norm(name), {}).get("rank", 0):
                     names[norm(name)] = entry
             self.people, self.names = people, names
+            if isinstance(rec.get("id"), int):
+                self.base = rec["id"]
             return f"список званий: {len(got)} человек, по id узнано {len(people)}"
         ev = parse_event(text)
         if not ev:

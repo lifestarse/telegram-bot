@@ -238,10 +238,21 @@ class StartupTest(unittest.IsolatedAsyncioTestCase):
         self.add(chat, 10, "⭐ Младшие\n🏐 Тёзка")
         for sid in (801, 802):
             self.add(chat, sid, "привет", sid=sid, name="Тёзка")
-        ns = self.make(chat, saved={"people": {"801": {"name": "Тёзка", "rank": 1, "title": "Младшие"}}, "upto": 10})
+        ns = self.make(chat, saved={"people": {"801": {"name": "Тёзка", "rank": 1, "title": "Младшие"}}, "upto": 10,
+                                    "base": 10})
         await ns["staff_load"]()   # в Telegram список уже удалён: ссылок нет, а «Тёзок» двое
         self.assertTrue(ns["staff"].has(801), "узнанный раньше по ссылке id сохраняется")
         self.assertFalse(ns["staff"].has(802))
+
+    async def test_older_list_found_by_backfill_is_used(self):
+        chat = "startup_d"
+        self.add(chat, 3, "сообщение", sid=950, name="Ранний")
+        self.add(chat, 5, "⭐ Младшие\n🏐 Ранний")
+        self.add(chat, 60, "✅ Поздний⁬ назначен(а) Младшим [1]")
+        ns = self.make(chat, saved={"people": {"951": {"name": "Поздний", "rank": 1, "title": "Младшие"}}, "upto": 60})
+        await ns["staff_load"]()   # докачка нашла старый список, а сохранённое собрано без списка
+        self.assertTrue(ns["staff"].has(950), "список из докачанной истории учтён")
+        self.assertEqual(ns["staff"].base, 5)
 
     async def test_saved_list_kept_when_history_has_none(self):
         chat = "startup_b"

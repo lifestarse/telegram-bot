@@ -6066,23 +6066,24 @@ async def serve_group(c: TelegramClient, me, group: str):
             last = max((i for i, r in enumerate(rows) if modstaff.parse_list(r["text"])), default=None)
             seq = rows[last:] if last is not None else []
             fresh: dict = {}
-            if seq:
+            if seq and seq[0]["id"] != staff.base:   # в истории список новее (или другой), чем тот, с которого собрано
                 ids = [seq[0]["id"]] + [r["id"] for r in seq[1:]][-999:]
                 try:
                     fresh = {m.id: m for m in await c.get_messages(entity, ids=ids) if m}
                 except Exception as exc:  # noqa: BLE001
                     log.info("%s: список званий из Telegram не перечитал: %s", title, str(exc)[:80])
-            if seq and (seq[0]["id"] in fresh or staff.upto < seq[0]["id"]):
+            if seq and seq[0]["id"] != staff.base:
                 # Список званий — полный снимок: собираем заново с последнего списка, события до него не важны.
                 # Список и события после него — ещё раз из Telegram, со ссылками на людей: так id точные. Что не
                 # перечиталось (сбой, удалено, больше 1000), учитываем по истории, без ссылок.
                 rebuilt = modstaff.Staff()
                 for r in seq:
                     rebuilt.feed(r, find_msg, staff_resolve, _mention_ids(fresh[r["id"]]) if r["id"] in fresh else None)
-                staff.people, staff.names, staff.upto = rebuilt.people, rebuilt.names, rebuilt.upto
+                staff.people, staff.names, staff.upto, staff.base = (rebuilt.people, rebuilt.names, rebuilt.upto,
+                                                                     rebuilt.base)
             else:
-                # Списка в истории нет, или в Telegram его уже нет, а сохранённое его учитывает (с точными id по
-                # ссылкам) — к сохранённому добавляем только новые события, не угадывая людей по именам заново.
+                # Списка в истории нет, или сохранённое собрано с этого же списка (с точными id по ссылкам из
+                # Telegram) — к сохранённому добавляем только новые события, не угадывая людей по именам заново.
                 for r in rows:
                     if r["id"] > staff.upto:
                         staff.feed(r, find_msg, staff_resolve)
