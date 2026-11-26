@@ -67,7 +67,7 @@ def moderation_chat(style: dict, parts: set[str], **extra) -> dict:
     style_file.write_text(json.dumps(style, ensure_ascii=False), encoding="utf-8")
     ns = dict(vars(u))
     ns.update(style=dict(style), style_file=style_file, title="Тестовый чат", by_name="Админ", c=FakeClient(),
-              entity="chat", record_sent=lambda m, text: None, mod_last={}, mod_times=deque(), mod_sent={},
+              entity="chat", record_sent=lambda m, text: None, mod_last={}, mod_times=deque(), mod_sent={}, staff=u.modstaff.Staff(), staff_has=lambda rec: False, admins_start=lambda: None,
               modlog_file=folder / "modlog.json")
     ns.update(extra)
     return serve_group_parts(parts, ns)
