@@ -44,7 +44,8 @@ from telethon.errors import (ChannelPrivateError, ChatAdminRequiredError, ChatRe
                              SlowModeWaitError, UserAlreadyParticipantError, UserBannedInChannelError)
 from telethon.tl.functions.account import UpdateStatusRequest
 from telethon.tl.functions.channels import JoinChannelRequest
-from telethon.tl.functions.messages import GetStickerSetRequest, ImportChatInviteRequest, SendReactionRequest
+from telethon.tl.functions.messages import (CheckChatInviteRequest, GetStickerSetRequest, ImportChatInviteRequest,
+                                            SendReactionRequest)
 from telethon.tl.types import (DocumentAttributeAudio, DocumentAttributeFilename, DocumentAttributeVideo, DocumentAttributeSticker, ReactionEmoji, UpdateUser,
                                UpdateUserName)
 
@@ -56,6 +57,7 @@ import ocr_local  # noqa: E402
 import ubdb  # noqa: E402 — история, люди и кэши в SQLite
 import ubvec  # noqa: E402 — поиск по смыслу (векторы)
 import ublore  # noqa: E402 — справочник по книге для чата про неё
+import wipe  # noqa: E402 — очистка аккаунта по просьбе из админки
 from config import MODELS, OWNER_IDS, WEAK_MODELS  # noqa: E402
 
 API_ID = int(os.getenv("TG_API_ID", "0"))
@@ -3867,6 +3869,8 @@ async def serve_private(c: TelegramClient, me) -> None:
         chat = f"dm_{peer_id}"
         # Подождать: в личке часто пишут несколькими сообщениями подряд.
         await asyncio.sleep(random.uniform(4, 9))
+        if wipe.busy():
+            return  # идёт очистка аккаунта — в личке тоже молчим
         msgs = list(reversed(await c.get_messages(entity, limit=30)))
         if not msgs or msgs[-1].out:
             return  # последним уже ответили (например, владелец с телефона)
@@ -4268,6 +4272,20 @@ async def run() -> None:
                 set_me(me)  # имя то же, но старые имена со временем перестают считаться обращением
     spawn(refresh_me())
 
+    # Очистка аккаунта (wipe.py): подтверждение и «СТОП» владелец пишет в «Избранное» — туда пишет только он сам.
+    # Рабочие чаты из настройки она не покидает; начинается (или продолжается) только после запуска чатов.
+    wipe.setup(DATA, [g.strip() for g in GROUP.split(",") if g.strip()])
+
+    async def stop_bot() -> None:
+        await c.disconnect()   # run_until_disconnected вернётся, процесс выйдет с кодом 0 — systemd не перезапустит
+
+    @c.on(events.NewMessage(chats=[me.id], outgoing=True))
+    async def on_saved(event) -> None:
+        try:
+            await wipe.on_saved(c, event.message, stop_bot)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("очистка: сообщение в «Избранном» не разобрал: %s", str(exc)[:150] or type(exc).__name__)
+
     async def ctl_loop() -> None:
         """Служебные запросы админки: DATA/ctl/<id>.req.json → <id>.res.json. Файл alive — признак, что бот их слушает."""
         import contextlib
@@ -4280,8 +4298,14 @@ async def run() -> None:
             d = json.loads(a)
             fn = MODPROBE.get(str(d.get("chat")))
             print(json.dumps(await fn(int(d["id"])) if fn else {"ok": False, "error": "нет такого чата"}, ensure_ascii=False))
+        async def wipe_start_cmd(a: str) -> None:
+            print(json.dumps(await wipe.request(c, ME, a), ensure_ascii=False))
+
+        async def wipe_cancel_cmd(a: str) -> None:
+            print(json.dumps(wipe.cancel(), ensure_ascii=False))
         handlers = {"modprobe": modprobe_cmd, "resolve": lambda a: resolve_user(a), "profile": lambda a: profile(a or None),
-                    "dialogs": lambda a: dialogs(), "join": lambda a: join_chat(a)}
+                    "dialogs": lambda a: dialogs(), "join": lambda a: join_chat(a),
+                    "wipe_start": wipe_start_cmd, "wipe_cancel": wipe_cancel_cmd}
         saying: set = set()
 
         async def say_job(req, arg: str) -> None:
@@ -4357,6 +4381,7 @@ async def run() -> None:
         try:
             entity, path = await serve_group(c, me, group)
             CHAT_TOPICS.set(None)
+            wipe.add_served(group, _tl_peer_id(entity))
         except Exception as exc:  # noqa: BLE001 — одна группа не должна валить остальные
             log.exception("группа %s: не запустилась: %s", group, exc)
             set_status(group, False, str(exc))
@@ -4381,10 +4406,21 @@ async def run() -> None:
                 finally:
                     CHAT_TOPICS.set(None)
                 failed.remove(group)
+                wipe.add_served(group, _tl_peer_id(entity))
                 set_status(group, True)
                 log.info("группа %s: снова доступна — подключился", group)
     if failed:
         spawn(retry_failed())
+    for group in failed:   # не запустившийся рабочий чат по ссылке-приглашению: узнаём его id, чтобы из него не выйти
+        invite = _invite_hash(group)
+        if invite:
+            try:
+                got = await c(CheckChatInviteRequest(invite))
+                if getattr(got, "chat", None) is not None:
+                    wipe.add_served(group, _tl_peer_id(got.chat))
+            except Exception as exc:  # noqa: BLE001
+                log.info("очистка: ссылку %s не проверить: %s", group[:40], str(exc)[:100] or type(exc).__name__)
+    wipe.resume(c, stop_bot)   # прерванная перезапуском очистка — дальше; рабочие чаты уже известны, из них не выйдет
 
     books = []
     for stem in served:
@@ -5564,7 +5600,7 @@ async def serve_group(c: TelegramClient, me, group: str):
                 continue
             now, changed = time.time(), False
             for p in list(items):
-                if p["at"] > now:
+                if p["at"] > now or wipe.busy():   # во время очистки аккаунта план ждёт её конца
                     continue
                 try:
                     if topics is not None:
@@ -5828,6 +5864,8 @@ async def serve_group(c: TelegramClient, me, group: str):
         await mod_punish(rec, verdict[0], verdict[1], " ".join(filter(None, [rec.get("media"), text])))
 
     async def mod_punish(rec: dict, reason: str, score: float, text: str) -> None:
+        if wipe.busy():   # идёт очистка аккаунта — новых сообщений в чат не пишем
+            return
         sid, now = rec.get("sender_id"), time.time()
         got = {"bad": score}
         mod_last[sid] = now
@@ -5854,6 +5892,8 @@ async def serve_group(c: TelegramClient, me, group: str):
 
     async def rule_event(rec: dict) -> None:
         """Сообщение бота-модератора как событие: если какое-то правило чата требует на него отреагировать — делает."""
+        if wipe.busy():
+            return
         try:
             rules = rules_load(chat)
             now = time.time()
@@ -6200,6 +6240,9 @@ async def serve_group(c: TelegramClient, me, group: str):
     async def come_back(wait: float) -> None:
         await asyncio.sleep(wait)
         away_until[0] = 0.0
+        if wipe.busy():
+            away_backlog.clear()
+            return
         now = time.time()
         todo = [(sid, [r for r in recs if now - datetime.fromisoformat(r["date"]).timestamp() < 3600])
                 for sid, recs in away_backlog.items()]
@@ -6257,7 +6300,8 @@ async def serve_group(c: TelegramClient, me, group: str):
         now = time.time()
         while cmd_times and now - cmd_times[0] > 3600:
             cmd_times.popleft()
-        if now < muted_until[0] or len(cmd_times) >= CMD_PER_HOUR or now - cmd_last.get(sender_id, 0) < CMD_USER_GAP:
+        if (now < muted_until[0] or wipe.busy() or len(cmd_times) >= CMD_PER_HOUR
+                or now - cmd_last.get(sender_id, 0) < CMD_USER_GAP):
             return False
         cmd_times.append(now)
         cmd_last[sender_id] = now
@@ -6319,7 +6363,7 @@ async def serve_group(c: TelegramClient, me, group: str):
                 TOPIC.set(where.get("topic", GENERAL_TOPIC))
         # «Печатает…» — сразу, как решили отвечать, и всё время, пока думает модель;
         # гаснет сам при выходе (в том числе если модель промолчала).
-        if time.time() < muted_until[0]:
+        if time.time() < muted_until[0] or wipe.busy():   # во время очистки аккаунта бот молчит
             return
         nonlocal last_free
         if key == "react":
@@ -6999,7 +7043,8 @@ async def serve_group(c: TelegramClient, me, group: str):
                     k = int(tm.group(2) or 1)
                     days = (30 if not unit else k * 30 if unit.startswith("месяц") else k * 7 if unit.startswith("недел")
                             else 1 if unit.startswith("час") else k)
-                    spawn(send_top(msg, min(max(int(tm.group(1) or 5), 1), 15), min(max(days, 1), 365)))
+                    if not wipe.busy():
+                        spawn(send_top(msg, min(max(int(tm.group(1) or 5), 1), 15), min(max(days, 1), 365)))
                 return
             cmd = parse_command(rec["text"])
             if cmd and cmd_allowed(msg.sender_id):
@@ -7362,6 +7407,8 @@ async def serve_group(c: TelegramClient, me, group: str):
 
     async def say_here(to: int, gist: str, literal: bool, from_owner: bool = False) -> dict:
         """Написать человеку в этом чате: дословно или своими словами (тогда — ответом на его последнее сообщение)."""
+        if wipe.busy():
+            return {"ok": False, "error": "Идёт очистка аккаунта — бот пока ничего не пишет"}
         last = next((r for r in reversed(feed) if r.get("sender_id") == to), None)
         if not last:
             got = ubdb.by_sender(chat, to, 1)
