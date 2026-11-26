@@ -94,13 +94,17 @@ SETTINGS = [
         ("USERBOT_MOD_PER_HOUR", "Наказаний в час на один чат, не больше", "Модерация включается отдельно в каждом чате (раздел «Чаты»). 0 — без ограничения.", "int", 0, 120, 6),
         ("USERBOT_MOD_PERSON_GAP", "Одного человека — не чаще, чем раз в", "Минут между наказаниями одному и тому же человеку. 360 — шесть часов, 0 — за каждое нарушение.", "min", 0, 10080, 360),
         ("USERBOT_MOD_SURE", "Насколько бот должен быть уверен в нарушении", "Ниже — наказывает чаще и чаще ошибается, выше — только за явное.", "pct", 50, 99, 85),
+        ("USERBOT_MOD_VET_STEP", "Опытным — строже: прибавка к уверенности", "Только за спам, оскорбления и пошлятину. Человеку, у которого в чате больше сообщений, чем указано ниже, нужна уверенность выше обычной: с вдесятеро большим числом сообщений — на эту прибавку, со стократно большим — на две. Угрозы, порно, жестокость и запрещённая символика — всегда по обычной уверенности. 0 — выключено.", "pct", 0, 20, 5),
+        ("USERBOT_MOD_VET_FROM", "…опытный — у кого сообщений в чате больше", "Считаются сообщения, которые бот видел в этом чате.", "int", 1, 100000, 50),
+        ("USERBOT_MOD_VET_MAX", "…но уверенность нужна не выше", "", "pct", 50, 99, 97),
     ]),
 ]
 
 
 # Поля, добавленные позже: в сохранённых раньше шаблонах их нет, и применение такого шаблона не должно их сбрасывать.
 TEMPLATE_KEEP = {"USERBOT_DRAW", "USERBOT_DRAW_CHANCE", "USERBOT_DRAW_PER_HOUR", "USERBOT_GREET",
-                 "USERBOT_MOD_PER_HOUR", "USERBOT_MOD_PERSON_GAP", "USERBOT_MOD_SURE"}
+                 "USERBOT_MOD_PER_HOUR", "USERBOT_MOD_PERSON_GAP", "USERBOT_MOD_SURE",
+                 "USERBOT_MOD_VET_STEP", "USERBOT_MOD_VET_FROM", "USERBOT_MOD_VET_MAX"}
 _SET = {k: (kind, lo, hi, dflt) for _g, items in SETTINGS for k, _t, _h, kind, lo, hi, dflt in items}
 
 
@@ -121,7 +125,9 @@ MOD_COMMANDS = ["Варн", "Мут", "Пред"]
 
 def mod_state(style: dict) -> dict:
     cmd = str(style.get("mod_cmd") or "Варн").strip().capitalize()
-    return {"rules": str(style.get("mod_rules") or ""), "cmd": cmd if cmd in MOD_COMMANDS else "Варн"}
+    immune = style.get("mod_immune") if isinstance(style.get("mod_immune"), dict) else {}
+    return {"rules": str(style.get("mod_rules") or ""), "cmd": cmd if cmd in MOD_COMMANDS else "Варн",
+            "immune": [{"id": str(k), "name": str(v or "")} for k, v in immune.items()]}
 
 
 def mod_apply(style: dict, chat: dict) -> None:
@@ -134,6 +140,9 @@ def mod_apply(style: dict, chat: dict) -> None:
             style.pop("mod_rules", None)
     if str(chat.get("mod_cmd", "")).strip().capitalize() in MOD_COMMANDS:
         style["mod_cmd"] = str(chat["mod_cmd"]).strip().capitalize()
+    gone = str(chat.get("mod_immune_remove", "")).strip()
+    if gone and isinstance(style.get("mod_immune"), dict):
+        style["mod_immune"].pop(gone, None)   # снова может наказывать этого человека
 
 
 ATTITUDE_NAMES = ["0 — тепло и дружелюбно", "1 — приветливо, с лёгкой иронией", "2 — прохладно и насмешливо",

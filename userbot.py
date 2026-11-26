@@ -25,6 +25,7 @@ import difflib
 import json
 import logging
 import logging.handlers
+import math
 import os
 import random
 import re
@@ -1398,6 +1399,16 @@ MOD_SURE = float(os.getenv("USERBOT_MOD_SURE", "0.85"))
 # от MOD_NEW_SPAM, без вопроса о серьёзности. 0 — правило выключено.
 MOD_NEW_MSGS = int(os.getenv("USERBOT_MOD_NEW_MSGS", "3"))
 MOD_NEW_SPAM = float(os.getenv("USERBOT_MOD_NEW_SPAM", "0.8"))
+# Опытным — строже. Кто давно пишет в чате, тот редко спамит всерьёз: его «реклама» — чаще шутка или пересказ, а резкость —
+# обычный тон своих. Поэтому за спам, оскорбления и пошлятину чем больше у человека сообщений в чате (по базе юзербота),
+# тем увереннее должна быть модель: до MOD_VET_FROM сообщений — обычный порог MOD_SURE, дальше за каждые ×10 сообщений
+# +MOD_VET_STEP, но не выше MOD_VET_MAX. Угрозы, порно, жестокость и запрещённая символика — всегда по обычному порогу.
+MOD_VET_FROM = int(os.getenv("USERBOT_MOD_VET_FROM", "50"))
+MOD_VET_STEP = float(os.getenv("USERBOT_MOD_VET_STEP", "0.05"))
+MOD_VET_MAX = float(os.getenv("USERBOT_MOD_VET_MAX", "0.97"))
+MOD_VET_KINDS = {"spam", "insult", "lewd"}
+# Ответ бота-модератора, что наказать этого человека нельзя: он модератор не ниже нас или админ чата.
+MOD_REFUSED = re.compile(r"ранг модератора недостаточен|является администратором чата и его нельзя", re.IGNORECASE)
 MOD_CMD = re.compile(r"^\s*(варн|мут|бан|кик|анварн|снять варн)\b", re.IGNORECASE)
 # Команды модерации по видам нарушений. Точные фразы у каждого чата свои (Iris, Rose, свой бот…): их выясняет
 # модель по просьбе админа — по истории чата или спросив его — и сохраняет через set_moderation.
@@ -1463,15 +1474,37 @@ def mod_text_questions(rules: str, media: bool = False) -> dict[str, str]:
         else "Это порнография или пошлятина?"}
 
 
-def mod_text_verdict(got: dict, newcomer) -> tuple[str, float] | None:
+def mod_need(kind: str, msgs: int) -> float:
+    """Какая уверенность нужна, чтобы наказать за нарушение вида kind человека с msgs сообщениями в чате."""
+    if kind not in MOD_VET_KINDS or MOD_VET_STEP <= 0 or MOD_VET_FROM < 1 or msgs <= MOD_VET_FROM:
+        return MOD_SURE
+    return max(MOD_SURE, min(MOD_VET_MAX, MOD_SURE + MOD_VET_STEP * math.log10(msgs / MOD_VET_FROM)))
+
+
+def mod_msgs(chat: str, sender_id, before_id: int) -> int:
+    """Сколько сообщений человек написал в чате до этого (по базе юзербота). Ошибка базы — как новый человек."""
+    try:
+        return ubdb.count_by(chat, sender_id, before_id)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def mod_text_verdict(got: dict, newcomer, msgs=lambda: 0) -> tuple[str, float] | None:
     """Нарушение по ответам на mod_text_questions: (причина, уверенность) или None. newcomer() — одно ли это из первых
-    сообщений человека в чате: новичку за рекламу хватает оценки рекламы, без вопроса о серьёзности."""
+    сообщений человека в чате: новичку за рекламу хватает оценки рекламы, без вопроса о серьёзности. msgs() — сколько
+    сообщений у человека в чате: опытному за спам, оскорбления и пошлятину нужна уверенность выше (mod_need)."""
     if got.get("spam", 0) >= MOD_NEW_SPAM and newcomer():
         return MOD_TEXT_REASON["spam"], got["spam"]
     if got.get("bad", 0) < MOD_SURE:
         return None
     why = max(MOD_TEXT_REASON, key=lambda k: got.get(k, 0))
-    return (MOD_TEXT_REASON[why], got["bad"]) if got.get(why, 0) >= 0.7 else None
+    if got.get(why, 0) < 0.7:
+        return None
+    if why in MOD_VET_KINDS:
+        extra = mod_need(why, msgs()) - MOD_SURE   # насколько строже, чем к новому человеку
+        if got["bad"] < MOD_SURE + extra or got[why] < min(0.95, 0.7 + extra):
+            return None
+    return MOD_TEXT_REASON[why], got["bad"]
 
 
 async def mod_video(msg) -> tuple[bytes, str, float, float] | None:
@@ -5625,9 +5658,13 @@ async def serve_group(c: TelegramClient, me, group: str):
     mod = {"on": bool(style.get("moderate")), "rules": str(style.get("mod_rules") or MOD_RULES_DEFAULT),
            "cmd": str(style.get("mod_cmd") or "Варн"),
            "phrases": {k: _mod_phrase(v) for k, v in _phrases.items() if k in MOD_ACTIONS and _mod_phrase(v)},
-           "actions": {k: v for k, v in _actions.items() if k in MOD_KINDS and v in MOD_ACTIONS}}
+           "actions": {k: v for k, v in _actions.items() if k in MOD_KINDS and v in MOD_ACTIONS},
+           # Кого бот-модератор наказывать отказался («ранг недостаточен», «администратор чата»): id → имя.
+           "immune": {int(k): str(v) for k, v in (style.get("mod_immune") or {}).items() if str(k).lstrip("-").isdigit()}
+           if isinstance(style.get("mod_immune"), dict) else {}}
     mod_times: deque = deque()
     mod_last: dict = {}
+    mod_sent: dict = {}   # id нашей команды модератору → (время, кого наказывали, имя)
     modlog_file = DATA / f"modlog_{path.stem}.json"
 
     def mod_save() -> None:
@@ -5812,8 +5849,12 @@ async def serve_group(c: TelegramClient, me, group: str):
         except ModRetry as exc:
             out["verdict"] = "не проверено: " + str(exc)
         out["message_scores"] = scores and {k: round(x, 2) for k, x in scores.items()}
-        tv = scores and mod_text_verdict(scores, lambda: mod_newcomer(rec))
+        n = mod_msgs(chat, rec.get("sender_id"), rec["id"])
+        out["sender_msgs"] = n
+        out["need"] = {MOD_TEXT_REASON[k]: round(mod_need(k, n), 2) for k in MOD_TEXT_REASON}
+        tv = scores and mod_text_verdict(scores, lambda: mod_newcomer(rec), lambda: n)
         out["text_verdict"] = list(tv) if tv else None
+        out["immune"] = rec.get("sender_id") in mod["immune"]
         return out
     MODPROBE[path.stem] = mod_probe
 
@@ -5834,7 +5875,8 @@ async def serve_group(c: TelegramClient, me, group: str):
         sid = rec.get("sender_id")
         text = (rec.get("text") or "").strip()
         if not mod["on"] or not sid or sid == me.id or is_bot(rec) \
-                or sid in OWNER_IDS or sid in obey_ids or sid in listen_ids or sid in chat_admins:
+                or sid in OWNER_IDS or sid in obey_ids or sid in listen_ids or sid in chat_admins \
+                or sid in mod["immune"]:
             return
         now = time.time()
         while mod_times and now - mod_times[0] > 3600:
@@ -5855,8 +5897,19 @@ async def serve_group(c: TelegramClient, me, group: str):
                 raise ModRetry("быстрая модель недоступна")
             if not got:
                 return
-        verdict = mod_text_verdict(got, lambda: mod_newcomer(rec))
+        msgs: list[int] = []   # сообщения человека считаем один раз и только если дошло до порога по опыту
+
+        def count() -> int:
+            if not msgs:
+                msgs.append(mod_msgs(chat, sid, rec["id"]))
+            return msgs[0]
+        verdict = mod_text_verdict(got, lambda: mod_newcomer(rec), count)
         if not verdict:
+            if msgs:
+                why = max(MOD_TEXT_REASON, key=lambda k: got.get(k, 0))
+                log.info("%s: модерация: #%s от %s не наказываю — у него %d сообщений в чате, за «%s» нужна "
+                         "уверенность %.2f, а модель уверена на %.2f", title, rec["id"], rec.get("name"), msgs[0],
+                         MOD_TEXT_REASON[why], mod_need(why, msgs[0]), got.get("bad", 0))
             return
         if got.get("bad", 0) < MOD_SURE:
             log.info("%s: модерация: #%s — новичок с рекламой (%.2f), серьёзность не спрашиваю", title, rec["id"],
@@ -5878,6 +5931,9 @@ async def serve_group(c: TelegramClient, me, group: str):
         except Exception as exc:  # noqa: BLE001
             log.warning("%s: модерация: команду не отправил: %s", title, str(exc)[:100])
             return
+        mod_sent[m.id] = (now, sid, rec.get("name") or "")
+        for k in [k for k, v in mod_sent.items() if now - v[0] > 3600]:
+            del mod_sent[k]
         log.info("%s: модерация: %s → %s за #%s (%s, %.2f): %r", title, cmd, rec.get("name"), rec["id"], reason,
                  got["bad"], text[:100])
         try:
@@ -5887,6 +5943,31 @@ async def serve_group(c: TelegramClient, me, group: str):
         items = (items + [{"t": int(now), "who": rec.get("name"), "id": sid, "msg": rec["id"], "why": reason,
                            "score": round(got["bad"], 2), "text": text[:200], "cmd": cmd}])[-200:]
         modlog_file.write_text(json.dumps(items, ensure_ascii=False))
+
+    def mod_refused(rec: dict) -> None:
+        """Бот-модератор ответил на нашу команду, что этого человека наказать нельзя (он модератор не ниже нас или
+        админ чата) — запоминаем и больше его не наказываем. Отказ без ответа на нашу команду (Iris так пишет и
+        после своих игр) засчитываем, только если наша команда ушла считанные секунды назад."""
+        if not MOD_REFUSED.search(rec.get("text") or ""):
+            return
+        ours = mod_sent.get(rec.get("reply_to"))
+        if not ours and not rec.get("reply_to") and mod_sent:
+            last = max(mod_sent)
+            ours = mod_sent[last] if time.time() - mod_sent[last][0] < 10 else None
+        if not ours or not ours[1] or ours[1] in mod["immune"]:
+            return
+        mod["immune"][ours[1]] = ours[2]
+        log.info("%s: модерация: %s отказался наказывать %s (%r) — больше его не трогаю", title, rec.get("name"),
+                 ours[2], (rec.get("text") or "")[:80])
+        try:
+            st = json.loads(style_file.read_text()) if style_file.exists() else {}
+        except (OSError, ValueError):
+            st = {}
+        st["mod_immune"] = {str(k): v for k, v in mod["immune"].items()}
+        try:
+            style_file.write_text(json.dumps(st, ensure_ascii=False))
+        except OSError as exc:
+            log.warning("%s: модерация: не запомнил на диске: %s", title, exc)
 
     event_times: deque = deque()
 
@@ -7159,6 +7240,8 @@ async def serve_group(c: TelegramClient, me, group: str):
         # Ботам не пишем вообще, даже если бот ответил ему или упомянул его. Но событие от бота-модератора
         # (бан, мут, варн от Iris) может запускать постоянное правило чата: «забанили такого-то — разбань».
         if is_bot(rec):
+            if not msg.out and rec["text"]:
+                mod_refused(rec)
             if not msg.out and rec["text"] and rules_load(chat):
                 spawn(rule_event(rec))
             return
