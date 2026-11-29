@@ -274,6 +274,16 @@
     <div id="set"></div>
   </section>
 
+  <section id="s-notes">
+    <h2>Подсказки боту</h2>
+    <p class="dim">Подгрузить боту то, что знаете только вы, — без отдельного сообщения от вашего имени. «Просто знает» — пользуется, когда к месту. «Ввернуть при случае» — сам ненавязчиво вкинет в разговор, когда будет удобно, один раз. «Ввернуть сейчас» — вкинет в текущий разговор прямо сейчас. Откуда он это знает, бот не говорит.</p>
+    <div class="row"><select id="note-chat" aria-label="Чат" style="flex:1;min-width:150px;margin:0"></select><select id="note-mode" aria-label="Что сделать" style="flex:1;min-width:150px;margin:0"><option value="know">Просто знает</option><option value="drop">Ввернуть при случае</option><option value="now">Ввернуть сейчас</option></select></div>
+    <textarea id="note-text" maxlength="800" placeholder="Например: у Коли завтра день рождения, а Мистика вчера проиграл спор и должен всем мем"></textarea>
+    <div class="row"><label class="sw" style="margin:0"><span>Помнить, часов (0 — всегда):</span><input id="note-hours" type="text" inputmode="numeric" value="24" style="width:70px;margin:0"></label><button id="b-note" style="margin:0">Добавить</button></div>
+    <p id="note-out" class="dim" hidden></p>
+    <div id="notes"></div>
+  </section>
+
   <section id="s-chatset">
     <h2>Режимы и правила чатов</h2>
     <p class="dim">Для каждого выбранного чата. Переключатели сохраняются сразу. Правила бот соблюдает всегда; их можно задавать и прямо в чате: «Правило: …».</p>
@@ -423,7 +433,7 @@ function say(text, err) { const m = $('msg'); m.textContent = text; m.className 
 // Разделы страницы разложены по вкладкам; при поиске показываются все сразу. Выбранная вкладка запоминается.
 const TABS = [
   ['acc', 'Аккаунт', ['s-power', 's-acc', 's-keys']],
-  ['chats', 'Чаты', ['s-chats', 's-mchats', 's-chatset']],
+  ['chats', 'Чаты', ['s-chats', 's-mchats', 's-chatset', 's-notes']],
   ['char', 'Характер', ['s-persona', 's-tpl', 's-voice11']],
   ['set', 'Поведение', ['s-set']],
   ['people', 'Люди', ['s-roles', 's-say']],
@@ -458,7 +468,7 @@ function drawTabs() {
 
 // Страница настроек основного бота (/userbot/settings/): только разделы поведения, остальное скрыто и не запрашивается.
 const ONLY = location.pathname.startsWith('/userbot/settings');
-const ONLY_API = ['state', 'settings', 'rule', 'role', 'persona', 'templates', 'template', 'diplomacy', 'say', 'eleven', 'main_chats', 'listen', 'assist', 'usage', 'log', 'user_find', 'browser/start', 'browser/state', 'browser/act', 'browser/stop', 'wipe', 'wipe/state', 'wipe/cancel', 'joke'];
+const ONLY_API = ['state', 'notes', 'chat_bot', 'settings', 'rule', 'role', 'persona', 'templates', 'template', 'diplomacy', 'say', 'eleven', 'main_chats', 'listen', 'assist', 'usage', 'log', 'user_find', 'browser/start', 'browser/state', 'browser/act', 'browser/stop', 'wipe', 'wipe/state', 'wipe/cancel', 'joke'];
 if (ONLY) {
   document.title = 'Настройки юзербота';
   $('page-title').textContent = 'Настройки юзербота';
@@ -499,17 +509,17 @@ async function load() {
   $('who').textContent = acc ? 'Аккаунт: ' + s.account.name + (s.account.username ? ' (@' + s.account.username + ')' : '') + ' · чатов: ' + s.chosen.length : '';
   $('net').textContent = s.proxy ? 'Сеть: Telegram и Gemini идут через Cloudflare, а не напрямую с сервера.' : '';
   $('acc-in').hidden = !acc; $('acc-out').hidden = acc;
-  $('s-acc').className = acc ? 'done' : '';
+  $('s-acc').classList.toggle('done', !!acc);
   // Профиль приходит вместе с состоянием; отдельно спрашиваем, только если в состоянии его ещё нет.
   if (acc && 'about' in s.account) showProfile(s.account);
   else if (acc && !prof && !load.profBusy) { load.profBusy = true; readProfile(false).finally(() => { load.profBusy = false; }); }
   if (!acc) prof = null;
   if (acc) $('acc-name').textContent = s.account.name + (s.account.username ? ' (@' + s.account.username + ')' : '');
   else { if (first && s.phone) $('phone').value = s.phone; $('code-box').hidden = !s.code_sent; }
-  $('s-keys').className = s.keys.length ? 'done' : '';
+  $('s-keys').classList.toggle('done', !!s.keys.length);
   $('keys').replaceChildren(...s.keys.map(k => { const d = document.createElement('div'); d.className = 'key'; const t = document.createElement('span'); t.textContent = k.mask; const b = document.createElement('button'); b.className = 'ghost'; b.textContent = 'Убрать'; b.onclick = () => act(b, 'key_del', { name: k.name }, 'Ключ убран'); d.append(t, b); return d; }));
   if (first) chosen = new Set(s.chosen);
-  $('s-chats').className = s.chosen.length ? 'done' : '';
+  $('s-chats').classList.toggle('done', !!s.chosen.length);
   const box = $('chats');
   if (!s.chats.length) box.textContent = acc ? 'Этот аккаунт пока не состоит ни в одной группе и ни в одном канале. Вставьте ссылку ниже — бот вступит сам. Или вступите этим аккаунтом в Telegram и нажмите «Обновить список».' : 'Список появится после входа в аккаунт.';
   else box.replaceChildren(...s.chats.map(c => { const l = document.createElement('label'); l.className = 'chat'; const i = document.createElement('input'); i.type = 'checkbox'; i.checked = chosen.has(String(c.id)); i.onchange = () => { i.checked ? chosen.add(String(c.id)) : chosen.delete(String(c.id)); saveChats(); }; const t = document.createElement('span'); t.textContent = c.title + (c.kind === 'channel' ? (c.can_write ? ' — канал' : ' — канал, бот только читает') : (c.can_write ? '' : ' — писать сейчас нельзя')); const m = document.createElement('small'); m.textContent = [c.members ? c.members + ' уч.' : '', c.have ? 'собрано ' + c.have : ''].filter(Boolean).join(' · '); l.append(i, t, m); return l; }));
@@ -521,7 +531,7 @@ async function load() {
     $('assist-on').checked = s.assist.on;
     $('tools').replaceChildren(...s.assist.groups.map(g => { const l = document.createElement('label'); l.className = 'sw'; const i = document.createElement('input'); i.type = 'checkbox'; i.checked = g.on; i.dataset.g = g.id; i.onchange = () => saveAssist(); const t = document.createElement('span'); t.textContent = g.title; l.append(i, t); return l; }));
   }
-  $('s-assist').className = s.assist.on ? 'done' : '';
+  $('s-assist').classList.toggle('done', !!s.assist.on);
   first = false;
 }
 // ---------- вкладка браузера ----------
@@ -757,6 +767,13 @@ async function loadSettings() {
           b.onclick = async () => { b.disabled = true; const r = await api('settings', { chats: { [c.key]: { mod_immune_remove: p.id } } }); if (r.ok) { say('Сохранено' + (document.querySelector('#run.on') ? ' — бот перезапускается' : '')); row.remove(); } else { b.disabled = false; say(r.error || 'Не сохранилось', true); } };
           row.append(el('span', '', p.name || 'ID ' + p.id), b); d.append(row); });
       } }
+    // Каким ботам отвечать: по умолчанию бот ботам не отвечает, здесь — исключения для этого чата.
+    d.append(el('h3', '', 'Каким ботам отвечать'));
+    if (!(c.bots || []).length) d.append(el('p', 'dim', 'В этом чате бот ещё не видел других ботов.'));
+    else d.append(el('p', 'dim', 'Обычно бот ботам не отвечает. Отмеченным — отвечает, как людям, но не больше 20 раз в час, чтобы не заболтать друг друга.'));
+    (c.bots || []).forEach(b => { const l = el('label', 'sw'); const i = el('input'); i.type = 'checkbox'; i.checked = b.on;
+      i.onchange = async () => { i.disabled = true; const r = await api('chat_bot', { chat: c.key, id: b.id, on: i.checked }); i.disabled = false; if (r.ok) say(i.checked ? 'Этому боту отвечает — бот перезапустится' : 'Этому боту не отвечает — бот перезапустится'); else { i.checked = !i.checked; say(r.error || 'Не сохранилось', true); } };
+      l.append(i, el('span', '', b.name + ' · ' + b.n + ' сообщ.')); d.append(l); });
     // Чьи поручения выполняет (кроме вас и админов, если включено выше).
     d.append(el('h3', '', 'Чьи поручения выполняет'));
     const names = new Map((s.people || []).map(p => [p.id, p.name]));
@@ -975,6 +992,34 @@ async function loadMainChats() {
 $('b-mchat-add').onclick = async e => { const r = await act(e.target, 'main_chats', { add: $('mchat-add').value }, 'Чат добавлен — бот перезапустится'); if (r.ok) { $('mchat-add').value = ''; setTimeout(loadMainChats, 1500); } };
 $('b-mchat-refresh').onclick = async e => { e.target.disabled = true; await loadMainChats(); e.target.disabled = false; };
 
+async function loadNotes() {
+  const d = await api('notes');
+  if (!d.ok) return;
+  const sel = $('note-chat'), was = sel.value;
+  sel.replaceChildren(...d.chats.map(c => { const o = el('option', '', c.title); o.value = c.key; return o; }));
+  if ([...sel.options].some(o => o.value === was)) sel.value = was;
+  const when = t => t ? new Date(t * 1000).toLocaleString('ru-RU', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : 'всегда';
+  const rows = [];
+  d.chats.forEach(c => c.notes.forEach(n => {
+    const row = el('div', 'rule'), t = el('span');
+    t.append(el('b', '', c.title + ': '), document.createTextNode(n.text), el('br'),
+      el('span', 'dim', (n.mode === 'drop' ? (n.used ? 'уже вкинул' : 'вкинет при случае') : 'просто знает') + ' · до ' + when(n.until)));
+    const b = el('button', 'ghost', 'Удалить'); b.onclick = async () => { const r = await push('notes', { chat: c.key, action: 'delete', id: n.id }, 'Удалено'); if (r.ok) loadNotes(); };
+    row.append(t, b); rows.push(row);
+  }));
+  $('notes').replaceChildren(...(rows.length ? rows : [el('p', 'dim', 'Подсказок пока нет.')]));
+}
+$('b-note').onclick = async e => {
+  const b = e.target, out = $('note-out'); b.disabled = true; out.hidden = true;
+  if ($('note-mode').value === 'now') b.textContent = 'Вкидывает…';
+  const d = await api('notes', { chat: $('note-chat').value, action: 'add', text: $('note-text').value, mode: $('note-mode').value, hours: $('note-hours').value });
+  b.disabled = false; b.textContent = 'Добавить';
+  if (!d.ok) { say(d.error || 'Не сохранилось', true); return; }
+  $('note-text').value = '';
+  if (d.sent) { out.hidden = false; out.textContent = 'Вкинул: «' + d.sent + '»'; } else if (d.warn) { out.hidden = false; out.textContent = d.warn; }
+  say('Сохранено'); loadNotes();
+};
+
 async function loadEleven() {
   const d = await api('eleven');
   if (!d.ok) return;
@@ -1188,7 +1233,7 @@ $('b-wipe').onclick = async () => {
   if (r.ok) { say('Запрос отправлен — откройте «Избранное» в Telegram'); $('wipe-user').value = ''; } else say(r.error || 'Не получилось', true);
   loadWipe();
 };
-load().then(() => showTab(tabNow)).then(loadSettings).then(loadTemplates).then(loadDip).then(loadEleven).then(loadMainChats).then(() => showTab(tabNow)).then(loadUsage); loadWipe(); setInterval(() => { if (!document.hidden) load(); }, 15000);
+load().then(() => showTab(tabNow)).then(loadSettings).then(loadTemplates).then(loadDip).then(loadNotes).then(loadEleven).then(loadMainChats).then(() => showTab(tabNow)).then(loadUsage); loadWipe(); setInterval(() => { if (!document.hidden) load(); }, 15000);
 </script>
 </body>
 </html>
