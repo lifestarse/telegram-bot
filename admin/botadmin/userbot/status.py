@@ -47,7 +47,7 @@ def userbot_page():
 _UB_SET_TOKEN = _secrets.token_urlsafe(32)
 
 
-_UB_SET_API = {"state", "settings", "rule", "role", "persona", "templates", "template", "diplomacy", "say", "eleven", "main_chats", "listen",
+_UB_SET_API = {"state", "notes", "chat_bot", "settings", "rule", "role", "persona", "templates", "template", "diplomacy", "say", "eleven", "main_chats", "listen",
                "assist", "usage", "log", "user_find", "browser/start", "browser/state", "browser/shot", "browser/act", "browser/stop",
                "wipe", "wipe/state", "wipe/cancel", "joke"}
 try:

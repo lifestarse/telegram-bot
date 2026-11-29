@@ -38,6 +38,27 @@ def _staff(f) -> list[dict]:
                     "title": str(r.get("title") or "")} for r in rows), key=lambda r: -r["rank"])
 
 
+def _chat_bots(name: str, key: str, allowed: list) -> list[dict]:
+    """Боты, которые писали в этом чате (по отметке Telegram «бот» или нику на …bot), и разрешено ли им отвечать."""
+    import sqlite3
+    known = {str(x) for x in _json_file(_data(name) / "bots.json", [])}
+    rows = []
+    db = _data(name) / "userbot.db"
+    if db.exists():
+        try:
+            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=3)
+            rows = conn.execute("SELECT sender_id, MAX(name), COUNT(*) FROM messages WHERE chat = ? AND sender_id IS NOT NULL "
+                                "GROUP BY sender_id", (key,)).fetchall()
+            conn.close()
+        except Exception:  # noqa: BLE001
+            rows = []
+    allowed = {str(x) for x in allowed}
+    out = [{"id": str(sid), "name": (nm or "?")[:60], "n": n, "on": str(sid) in allowed}
+           for sid, nm, n in rows if str(sid) in known or (nm or "").lower().rstrip(")").endswith("bot")
+           or str(sid) in allowed]
+    return sorted(out, key=lambda b: -b["n"])
+
+
 def _settings_state(name: str, env: dict) -> dict:
     d = _data(name)
     chats = []
@@ -48,7 +69,8 @@ def _settings_state(name: str, env: dict) -> dict:
                       "flags": {f: bool(style.get(f, dflt)) for f, _t, dflt in CHAT_FLAGS},
                       "mod": {**mod_state(style), "staff": _staff(d / f"mod_staff_{key}.json")},
                       "rules": [r.get("text", "") for r in _json_file(d / f"rules_{key}.json", [])],
-                      "listen": [str(x) for x in style.get("listen", [])]})
+                      "listen": [str(x) for x in style.get("listen", [])],
+                      "bots": _chat_bots(name, key, style.get("bots_ok", []))})
     roles = _json_file(d / "roles.json", {})
     remember = _json_file(d / "remember.json", {})
     attitudes = _json_file(d / "attitudes.json", {})
@@ -175,6 +197,81 @@ def listen_edit(token):
             return _err("Не больше 30 человек на чат")
         ids.append(pid)
     style["listen"] = [int(x) for x in ids]
+    f.write_text(json.dumps(style, ensure_ascii=False))
+    _restart_if_running(name)
+    return jsonify({"ok": True})
+
+
+@bp.route("/ext/<token>/api/notes", methods=["GET", "POST"])
+def notes(token):
+    """Подсказки боту по чатам: что он просто знает и что ненавязчиво вкинет в разговор (notes_<чат>.json)."""
+    from .runtime import _ask_bot, _bot_listens
+    name = _instance(token)
+    env = _env_read(name)
+    chats = {_chat_key(c): c["title"] for c in _chosen_chats(name, env)}
+    now = time.time()
+    if request.method == "GET":
+        out = []
+        for key, title in chats.items():
+            items = [n for n in _json_file(_data(name) / f"notes_{key}.json", []) if not n.get("until") or n["until"] > now]
+            out.append({"key": key, "title": title, "notes": items})
+        return jsonify({"ok": True, "chats": out})
+    body = request.get_json(silent=True) or {}
+    key = str(body.get("chat", ""))
+    if key not in chats:
+        return _err("Нет такого чата среди выбранных")
+    f = _data(name) / f"notes_{key}.json"
+    items = [n for n in _json_file(f, []) if not n.get("until") or n["until"] > now]
+    act = str(body.get("action", ""))
+    if act == "add":
+        text = re.sub(r"\s+", " ", str(body.get("text", ""))).strip()[:800]
+        if len(text) < 3:
+            return _err("Напишите, что боту знать")
+        mode = "drop" if body.get("mode") in ("drop", "now") else "know"
+        try:
+            hours = max(0.0, min(720.0, float(body.get("hours") or 0)))
+        except ValueError:
+            hours = 0.0
+        if len(items) >= 30:
+            return _err("Не больше 30 подсказок на чат — удалите старые")
+        nid = max([int(n.get("id", 0)) for n in items] + [0]) + 1
+        items.append({"id": nid, "text": text, "mode": mode, "ts": int(now), "until": int(now + hours * 3600) if hours else 0})
+        f.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+        if body.get("mode") == "now":
+            if not _bot_listens(name):
+                return jsonify({"ok": True, "warn": "Сохранено, но бот не запущен — вкинет, когда запустится и будет к месту"})
+            rc, out = _ask_bot(name, "note_now", json.dumps({"chat": key, "id": nid}), timeout=170)
+            try:
+                res = json.loads(out) if rc == 0 else {"ok": False, "error": out}
+            except ValueError:
+                res = {"ok": False, "error": "бот ответил непонятно"}
+            if not res.get("ok"):
+                return jsonify({"ok": True, "warn": "Сохранено, но сейчас вкинуть не вышло: " + str(res.get("error"))[:150]})
+            return jsonify({"ok": True, "sent": res.get("sent", "")})
+        return jsonify({"ok": True})
+    if act == "delete":
+        items = [n for n in items if str(n.get("id")) != str(body.get("id"))]
+        f.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+        return jsonify({"ok": True})
+    return _err("Неизвестное действие")
+
+
+@bp.route("/ext/<token>/api/chat_bot", methods=["POST"])
+def chat_bot(token):
+    """Каким ботам в этом чате можно отвечать: style_<чат>.json → "bots_ok"."""
+    name = _instance(token)
+    body = request.get_json(silent=True) or {}
+    env = _env_read(name)
+    key, bid = str(body.get("chat", "")), str(body.get("id", ""))
+    if key not in {_chat_key(c) for c in _chosen_chats(name, env)}:
+        return _err("Нет такого чата среди выбранных")
+    if not bid.isdigit():
+        return _err("Неизвестный бот")
+    f = _data(name) / f"style_{key}.json"
+    style = _json_file(f, {})
+    ids = [str(x) for x in style.get("bots_ok", [])]
+    ids = [x for x in ids if x != bid] + ([bid] if body.get("on") else [])
+    style["bots_ok"] = [int(x) for x in ids]
     f.write_text(json.dumps(style, ensure_ascii=False))
     _restart_if_running(name)
     return jsonify({"ok": True})
