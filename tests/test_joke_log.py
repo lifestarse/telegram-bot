@@ -15,6 +15,7 @@ class JokeLogTest(unittest.TestCase):
     def setUp(self):
         sys.path.insert(0, str(ROOT / "admin"))
         from flask import Flask
+        import ext_admin  # noqa: F401 — все разделы подключаются до регистрации
         from botadmin import joke, core
         self.joke = joke
         self.tmp = tempfile.TemporaryDirectory()
@@ -179,7 +180,7 @@ class JokeLogTest(unittest.TestCase):
 
     def test_registered_everywhere(self):
         html = (ROOT / "admin/ext_admin.html").read_text(encoding="utf-8")
-        self.assertIn("'wipe/cancel', 'joke']", html)
+        self.assertIn("'wipe/cancel', 'joke'", html)
         self.assertIn("['joke', 'Шуточный журнал', ['s-joke']]", html)
         self.assertIn('"joke"', (ROOT / "admin/botadmin/userbot/status.py").read_text(encoding="utf-8"))
         self.assertIn('"joke"', (ROOT / "admin/ext_admin.py").read_text(encoding="utf-8"))

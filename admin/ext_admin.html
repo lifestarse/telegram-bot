@@ -116,6 +116,12 @@
   .br-view img { width:100%; height:auto; display:block; cursor:crosshair; touch-action:manipulation; user-select:none; -webkit-user-select:none; }
   .br-view.wait::after { content:""; position:absolute; inset:0; background:rgba(15,20,32,.25); }
   .log { background:#0b101c; border:1px solid var(--line); border-radius:10px; padding:10px; margin:10px 0 0; max-height:420px; overflow:auto; font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
+  #help-log { display:flex; flex-direction:column; gap:10px; margin:10px 0; } #help-log:empty { display:none; }
+  #help-eg[hidden] { display:none; }
+  .ask { padding:10px 12px; border-radius:12px; max-width:92%; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .ask.q { align-self:flex-end; background:rgba(110,168,254,.16); } .ask.a { align-self:flex-start; background:#0f1626; border:1px solid var(--line); }
+  .ask.a.bad { border-color:var(--bad); } .ask .row { margin-top:8px; gap:6px; } .ask .row button { margin:0; padding:5px 10px; font-size:14px; text-align:left; }
+  .flash { animation:flash 2.4s ease-out; border-radius:8px; } @keyframes flash { from { background:rgba(110,168,254,.4); } to { background:transparent; } }
   .log .w { color:#ffc857; } .log .e { color:var(--bad); }
   label.sw { display:flex; gap:10px; align-items:flex-start; margin:10px 0 4px; }
   label.sw input { width:20px; height:20px; margin-top:2px; flex:none; }
@@ -382,6 +388,15 @@
     <pre id="log" class="log">Нажмите «Обновить».</pre>
   </section>
 
+  <section id="s-help">
+    <h2>ИИ-помощник по настройкам</h2>
+    <p class="dim">Спросите обычными словами: что делает настройка, какое значение поставить, почему бот так себя ведёт. Помощник видит описания настроек и их значения у этого бота, названия чатов и их правила; ключей, телефона и переписки не видит и сам ничего не меняет. Каждый вопрос — запрос с ключей Gemini этого бота, до 30 вопросов в час.</p>
+    <div id="help-eg" class="row"></div>
+    <div id="help-log" aria-live="polite"></div>
+    <textarea id="help-ask" maxlength="1000" style="min-height:72px" placeholder="Например: как сделать, чтобы бот реже влезал в разговор?" aria-label="Вопрос помощнику"></textarea>
+    <div class="row"><button id="b-help">Спросить</button><button id="b-help-clear" class="ghost" hidden>Начать заново</button></div>
+  </section>
+
   <section id="s-joke">
     <h2>Шуточный журнал</h2>
     <p class="dim">Тот же журнал бота, но сообщения людей из списка в нём выглядят так, будто их написал сам бот: «это мне», ошибки ключей, «модель …: '…'». Только показ — в чатах ничего не меняется.</p>
@@ -439,6 +454,7 @@ const TABS = [
   ['people', 'Люди', ['s-roles', 's-say']],
   ['dip', 'Дипломатия', ['s-dip']],
   ['assist', 'Помощник', ['s-assist', 's-browser']],
+  ['help', 'ИИ-помощник', ['s-help']],
   ['stats', 'Расход и журнал', ['s-usage', 's-log']],
   ['joke', 'Шуточный журнал', ['s-joke']],
   ['wipe', 'Очистка', ['s-wipe']],
@@ -468,7 +484,7 @@ function drawTabs() {
 
 // Страница настроек основного бота (/userbot/settings/): только разделы поведения, остальное скрыто и не запрашивается.
 const ONLY = location.pathname.startsWith('/userbot/settings');
-const ONLY_API = ['state', 'notes', 'chat_bot', 'settings', 'rule', 'role', 'persona', 'templates', 'template', 'diplomacy', 'say', 'eleven', 'main_chats', 'listen', 'assist', 'usage', 'log', 'user_find', 'browser/start', 'browser/state', 'browser/act', 'browser/stop', 'wipe', 'wipe/state', 'wipe/cancel', 'joke'];
+const ONLY_API = ['state', 'notes', 'chat_bot', 'settings', 'rule', 'role', 'persona', 'templates', 'template', 'diplomacy', 'say', 'eleven', 'main_chats', 'listen', 'assist', 'usage', 'log', 'user_find', 'browser/start', 'browser/state', 'browser/act', 'browser/stop', 'wipe', 'wipe/state', 'wipe/cancel', 'joke', 'helper'];
 if (ONLY) {
   document.title = 'Настройки юзербота';
   $('page-title').textContent = 'Настройки юзербота';
@@ -1093,6 +1109,48 @@ async function loadLog() {
   if (stick) box.scrollTop = box.scrollHeight;
 }
 $('b-log').onclick = loadLog; $('log-warn').onchange = loadLog;
+// ---------- ИИ-помощник по настройкам ----------
+let helpTalk = [], helpBusy = false, helpGen = 0;   // разговор живёт, пока открыта страница
+// Ссылка из ответа: открыть нужную вкладку, настройку или раздел и подсветить.
+function helpGo(l) {
+  if ($('find').value) { $('find').value = ''; applyFind(false); }
+  const inp = l.key ? [...document.querySelectorAll('#set [data-key]')].find(i => i.dataset.key === l.key) : null;
+  const target = l.key ? (inp && inp.closest('.opt')) : $(l.section);
+  if (!target) { say('Такой настройки на странице нет', true); return; }
+  showTab(l.key ? 'set' : tabOf(l.section));
+  const det = target.closest('details'); if (det) det.open = true;
+  target.scrollIntoView({ behavior: 'smooth', block: l.key ? 'center' : 'start' });
+  target.classList.remove('flash'); void target.offsetWidth; target.classList.add('flash');
+}
+function helpRow(cls, text, links) {
+  const d = el('div', 'ask ' + cls); d.append(el('span', '', text));
+  if (links && links.length) { const r = el('div', 'row'); links.forEach(l => { const b = el('button', 'ghost', '→ ' + l.title); b.type = 'button'; b.onclick = () => helpGo(l); r.append(b); }); d.append(r); }
+  $('help-log').append(d);
+  if (tabNow === 'help' && !$('find').value.trim()) d.scrollIntoView({ behavior: 'smooth', block: 'nearest' });   // ответ не уводит с другой вкладки и из поиска
+  return d;
+}
+async function helpAsk() {
+  const q = $('help-ask').value.trim();
+  if (helpBusy) { say('Ещё думаю над прошлым вопросом — подождите'); return; }
+  if (q.length < 2) { say('Напишите вопрос', true); return; }
+  helpBusy = true; const gen = helpGen, b = $('b-help'); b.disabled = true; b.textContent = 'Думает…';
+  $('help-eg').hidden = true; $('b-help-clear').hidden = false;
+  helpRow('q', q); $('help-ask').value = '';
+  const wait = helpRow('a', 'Думает… обычно 10–20 секунд');
+  let d;
+  try { d = await api('helper', { q, history: helpTalk.slice(-6) }); } catch (e) { d = { ok: false, error: 'Нет связи с сервером' }; }
+  helpBusy = false; b.disabled = false; b.textContent = 'Спросить';
+  if (gen !== helpGen) return;   // пока думал, разговор начали заново
+  wait.remove();
+  if (!d.ok) { helpRow('a bad', d.error || 'Не получилось'); if (!$('help-ask').value) $('help-ask').value = q; return; }
+  helpTalk.push({ role: 'user', text: q }, { role: 'model', text: d.answer });
+  helpRow('a', d.answer, d.links);
+}
+$('b-help').onclick = helpAsk;
+$('help-ask').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); helpAsk(); } };
+$('b-help-clear').onclick = () => { helpGen++; helpTalk = []; $('help-log').replaceChildren(); $('help-eg').hidden = false; $('b-help-clear').hidden = true; };
+['Как сделать, чтобы бот писал реже?', 'Как включить модерацию в чате?', 'Почему бот не отвечает?', 'Какие настройки у меня отличаются от обычных?'].forEach(t => { const b = el('button', 'ghost', t); b.type = 'button'; b.style.cssText = 'margin:0;padding:6px 10px;font-size:14px'; b.onclick = () => { if (!helpBusy) $('help-ask').value = t; helpAsk(); }; $('help-eg').append(b); });
+
 // ---------- шуточный журнал ----------
 let jokeUsers = [], jokeSelKey = '', jokeUsersKey = '';
 // Выбор, кого добавить: все люди, кроме тех, кто уже в списке, с поиском по имени, @нику и id.
