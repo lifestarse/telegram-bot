@@ -112,7 +112,7 @@ def _enqueue(message: Message, text: str | None) -> dict:
     так очередь и замок идут в порядке прихода апдейтов. Эпоха — на момент
     прихода: сообщение, отправленное до /clear, не должно попасть в новую историю."""
     chat_id = message.chat.id
-    slot = {"msg": message, "text": text, "epoch": _epoch[chat_id], "author": _author(message)}
+    slot = {"msg": message, "text": text, "epoch": _epoch[chat_id], "author": _author(message), "parts": []}
     _inbox[chat_id].append(slot)
     return slot
 
@@ -161,7 +161,8 @@ async def _process(message: Message, slot: dict, prepare=None) -> None:
                     if len(items) > 1:
                         log.info("chat %s: склеиваю %s сообщений в один запрос", chat_id, len(items))
                     await handle_text(items[-1]["msg"], "\n\n".join(i["text"] for i in items),
-                                      epoch=items[0]["epoch"], count=len(items))
+                                      epoch=items[0]["epoch"], count=len(items),
+                                      parts=[p for i in items for p in i.get("parts") or []])
                 # пусто — уже ответили вместе с более ранним сообщением
         finally:
             lock.release()
@@ -433,7 +434,8 @@ async def on_text(message: Message) -> None:
     await _process(message, slot)
 
 
-async def handle_text(message: Message, user_text: str, epoch: int | None = None, count: int = 1) -> None:
+async def handle_text(message: Message, user_text: str, epoch: int | None = None, count: int = 1,
+                      parts: list | None = None) -> None:
     """Общий путь для всего входящего: текста, документов, голосовых.
 
     Документ и голосовое к этому моменту уже превращены в текст —
@@ -447,7 +449,12 @@ async def handle_text(message: Message, user_text: str, epoch: int | None = None
     # Вопрос в живую историю не кладём до ответа: запрос — это снимок истории плюс
     # вопрос. При ошибке убирать нечего (раньше pop() снимал последнюю реплику,
     # а она могла быть чужой), и параллельный ответ не увидит недописанного хода.
-    request = list(history[chat_id]) + [gemini_client.user_part(user_text)]
+    ask_part = gemini_client.user_part(user_text)
+    if parts:
+        # Картинки и ролики этого сообщения модель видит сама — только в этом запросе. В историю
+        # идёт текст с их описанием: хранить медиа незачем, а смысл для следующих реплик остаётся.
+        ask_part.parts.extend(parts[:6])
+    request = list(history[chat_id]) + [ask_part]
 
     # «Печатает» держим всё время работы: ответ может занять и минуту,
     # а без индикатора кажется, что бот умер.
@@ -495,7 +502,8 @@ async def handle_text(message: Message, user_text: str, epoch: int | None = None
                         "(для вычисляемых или объёмных данных — код сам создаст файл), "
                         "save_page_text (для текста со страницы), create_file (для "
                         "своего текста) или download_file (для файла по ссылке) и "
-                        "только потом отвечай. Файл должен отвечать заданию "
+                        "только потом отвечай. Но если пользователь файла НЕ просил — файл не "
+                        "нужен: просто ответь на его вопрос обычным текстом и не упоминай файлы. Файл должен отвечать заданию "
                         f"пользователя: «{task}». Если создать его невозможно — честно "
                         "скажи об этом текстом и не упоминай отправку."
                     ),
@@ -597,6 +605,9 @@ async def _safe_answer(message: Message, text: str) -> None:
         log.warning("chat %s: не удалось отправить «%s»: %s", message.chat.id, text[:60], exc)
 
 
+MEDIA_INLINE_MAX = 12 * 1024 * 1024   # ролик крупнее модели целиком не отдаём — берём кадр-превью
+
+
 async def fetch_attachment(file_id: str, size: int) -> bytes | None:
     """Скачивает вложение из Telegram. None — если слишком большое или сбой."""
     if incoming.too_big(size or 0):
@@ -610,7 +621,7 @@ async def fetch_attachment(file_id: str, size: int) -> bytes | None:
         return None
 
 
-@dp.message(F.document)
+@dp.message(F.document & ~F.animation)   # гифка у Telegram — тоже «документ»; её смотрит on_media ниже
 async def on_document(message: Message) -> None:
     """Принимает документ: сохраняет и достаёт текст для модели.
 
@@ -632,7 +643,17 @@ async def on_document(message: Message) -> None:
             return
         path = incoming.save_incoming(doc.file_name or "file", data)
         log.info("chat %s: получен документ %s (%s КБ)", chat_id, doc.file_name, len(data) // 1024)
-        slot["text"] = with_author(message, incoming.describe(path, message.caption or ""))
+        body = incoming.describe(path, message.caption or "")
+        mime = doc.mime_type or ""
+        if mime.startswith(("image/", "video/")) and len(data) <= MEDIA_INLINE_MAX:
+            # Картинка или ролик, присланные файлом: модель должна их видеть, а не гадать по имени файла.
+            async with typing(chat_id):
+                desc = await gemini_client.describe_media(data, mime, "видео" if mime.startswith("video/") else "изображение",
+                                                          gemini_client.nice_name(doc.file_name))
+            slot["parts"] = [types.Part.from_bytes(data=data, mime_type=mime)]
+            if desc:
+                body += f"\n[что в файле: {desc}]"
+        slot["text"] = with_author(message, body)
 
     await _process(message, slot, prepare)
 
@@ -664,11 +685,61 @@ async def on_voice(message: Message) -> None:
     await _process(message, slot, prepare)
 
 
+@dp.message(F.photo | F.video | F.animation | F.video_note | F.sticker)
+async def on_media(message: Message) -> None:
+    """Фото, видео, гифка, кружок, стикер: модель видит само изображение, а в историю идёт его описание."""
+    chat_id = message.chat.id
+    slot = _enqueue(message, None)
+
+    async def prepare() -> None:
+        kind, mime, file_id, size, thumb = "фото", "image/jpeg", None, 0, None
+        if message.photo:
+            ph = message.photo[-1]
+            file_id, size = ph.file_id, ph.file_size or 0
+        elif message.sticker:
+            st = message.sticker
+            kind = f"стикер {st.emoji or ''}".strip()
+            if st.is_animated or st.is_video:      # анимированный — смотрим его картинку-превью
+                thumb = st.thumbnail
+            else:
+                file_id, size, mime = st.file_id, st.file_size or 0, "image/webp"
+        else:
+            media = message.video or message.animation or message.video_note
+            kind = "гифка" if message.animation else "кружок" if message.video_note else "видео"
+            mime = getattr(media, "mime_type", None) or "video/mp4"
+            file_id, size, thumb = media.file_id, media.file_size or 0, getattr(media, "thumbnail", None)
+            if size > MEDIA_INLINE_MAX:
+                file_id = None                     # слишком большой — хватит кадра
+        data = None
+        async with typing(chat_id):
+            if file_id:
+                data = await fetch_attachment(file_id, size)
+            if data is None and thumb is not None:
+                data, mime = await fetch_attachment(thumb.file_id, thumb.file_size or 0), "image/jpeg"
+            if data is None:
+                await message.answer("Не смог открыть это вложение — возможно, оно слишком большое.")
+                return
+            what = "видео" if mime.startswith("video/") else "изображение"
+            media_obj = message.video or message.animation
+            fname = gemini_client.nice_name(getattr(media_obj, "file_name", None)) if media_obj else ""
+            desc = await gemini_client.describe_media(data, mime, what, fname)
+            if fname:
+                kind += f" «{fname}»"   # название — тоже подсказка: и модели, и в истории диалога
+        log.info("chat %s: получено %s (%s КБ), описание %s символов", chat_id, kind, len(data) // 1024, len(desc))
+        slot["parts"] = [types.Part.from_bytes(data=data, mime_type=mime)]
+        body = f"[{kind}: {desc}]" if desc else f"[{kind}]"
+        if message.caption:
+            body += "\n" + message.caption
+        slot["text"] = with_author(message, body)
+
+    await _process(message, slot, prepare)
+
+
 @dp.message()
 async def on_other(message: Message) -> None:
     await message.answer(
-        "Такое я пока не понимаю. Умею работать с текстом, документами "
-        "(PDF, DOCX, TXT, CSV, код) и голосовыми сообщениями."
+        "Такое я пока не понимаю. Умею работать с текстом, документами (PDF, DOCX, TXT, CSV, код), "
+        "голосовыми, фото, видео, гифками и стикерами."
     )
 
 

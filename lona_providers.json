@@ -1,0 +1,24 @@
+{
+ "chain": [
+  {
+   "id": "fallback:nvidia",
+   "on": true
+  },
+  {
+   "id": "gemini:strong",
+   "on": true
+  },
+  {
+   "id": "gemini:lite",
+   "on": true
+  },
+  {
+   "id": "fallback:deepseek",
+   "on": false
+  },
+  {
+   "id": "fallback:sambanova",
+   "on": false
+  }
+ ]
+}

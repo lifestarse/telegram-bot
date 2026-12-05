@@ -122,7 +122,11 @@ FALLBACK_PROVIDERS = [
         # Замер (ответ / вызов инструмента): V3.2 — 2.2/1.2 c, V3.1 — 1.5/0.6 c,
         # Llama-3.3 — 0.9/1.6 c. gpt-oss-120b убран: быстро отвечает текстом,
         # но уходит в таймаут на инструментах, а они нужны почти всегда.
-        "models": ["DeepSeek-V3.2", "DeepSeek-V3.1", "Meta-Llama-3.3-70B-Instruct"],
+        # 03.12.2026: DeepSeek-V3.2/V3.1 и Llama-3.3 с витрины SambaNova сняты; сейчас там GLM-5.3,
+        # MiniMax-M3.1-Flash, gemma-4-31B-it, gpt-oss-120b. Список ниже — по витрине, БЕЗ замера: ключ
+        # в .env недействителен (401 на любой запрос), проверить нечем. MiniMax первым: на витрине NVIDIA
+        # он прошёл оба теста (русский текст и два инструмента сразу).
+        "models": ["MiniMax-M3.1-Flash", "GLM-5.3", "gemma-4-31B-it"],
     },
     {
         "name": "nvidia",
@@ -143,13 +147,28 @@ FALLBACK_PROVIDERS = [
         # (учебник с сайта вуза, документация Python, Чехов) дал 4 отказа
         # из 4 — «не могу присылать файлы», хотя инструменты для этого у него
         # есть. У inkling и nemotron на тех же задачах отказов ноль.
+        # 03.12.2026: прежние три модели (inkling, nemotron-3-super-120b, deepseek-v4-flash-0731) сняты
+        # NVIDIA с витрины — на любой запрос 410 Gone. Замена отобрана тем же замером на живой витрине
+        # (ответ по-русски / два инструмента сразу): nemotron-3.5-super-vl 4.8 c / 1.5 c, оба вызова;
+        # inkling-2-small 5.2 / 3.1, оба; minimax-m3.1-flash 6.9 / 4.4, оба; nemotron-3.5-bolt 0.9 / 0.6,
+        # оба, но модель маленькая (4B) — последней. Не взяты: glm-5.3-flash (таймаут), kimi-k3.1-pro (503),
+        # nemotron-3-ultra и laguna (один вызов из двух), nemotron-3.5-lightning (пустой текст).
         "models": [
-            "thinkingmachines/inkling",
-            "nvidia/nemotron-3-super-120b-a12b",
-            "deepseek-ai/deepseek-v4-flash-0731",
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "thinkingmachines/inkling-2-small",
+            "minimaxai/minimax-m3.1-flash",
+            "nvidia/nemotron-3.5-bolt-e4b",
         ],
     },
 ]
+# DeepSeek напрямую (платно, без суточных квот): OpenAI-совместимый, инструменты умеет. Появляется в
+# очереди, только если в .env есть DEEPSEEK_API_KEY; место в очереди и вкл/выкл — в админке LONA.
+FALLBACK_PROVIDERS.append({
+    "name": "deepseek",
+    "base_url": "https://api.deepseek.com",
+    "keys": collect_keys("DEEPSEEK_API_KEY"),
+    "models": [os.getenv("DEEPSEEK_MODEL", "deepseek-flash")],
+})
 FALLBACK_PROVIDERS = [p for p in FALLBACK_PROVIDERS if p["keys"]]
 FALLBACK_TIMEOUT_SECONDS = int(os.getenv("FALLBACK_TIMEOUT", "45"))
 # Сколько контекста давать резервным моделям. Они разбирают длинную историю

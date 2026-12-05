@@ -10,9 +10,9 @@ from .runtime import _cli, _with_stopped
 # Группы инструментов помощника: что видит человек в админке -> имена инструментов бота.
 TOOL_GROUPS = {
     "search": ("Поиск в интернете и чтение страниц", ["web_search", "open_url", "wikipedia", "youtube_transcript"]),
-    "code": ("Запуск кода Python и расчёты", ["run_python", "calculate"]),
+    "code": ("Запуск кода Python и расчёты", ["run_python", "calculate", "run_script"]),
     "files": ("Создание и скачивание файлов", ["create_file", "download_file"]),
-    "images": ("Поиск картинок", ["search_images"]),
+    "images": ("Поиск и рисование картинок", ["search_images", "generate_image"]),
     "video": ("Видео со звуком (нужен «Запуск кода»)", ["video"]),
     "misc": ("Погода, курсы валют, дата", ["get_weather", "convert_currency", "get_datetime"]),
 }

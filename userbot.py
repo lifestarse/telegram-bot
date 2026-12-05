@@ -141,6 +141,12 @@ BULK_CHAIN = list(dict.fromkeys(BULK_MODELS + WEAK_MODELS + MODELS))
 # Повтор фильтра перед отправкой, если CHAT_MODELS зависли: другой порядок и своя
 # ротация — иначе повтор начинался бы с той же зависшей модели.
 GUARD_RETRY = list(dict.fromkeys(MODELS + WEAK_MODELS))
+# Ответ человеку, который обратился, сначала пишет сильная модель; облегчённые — запасные (и для своих реплик).
+STRONG_FIRST = os.getenv("USERBOT_STRONG_FIRST", "1") == "1"
+STRONG_TIMEOUT = float(os.getenv("USERBOT_STRONG_TIMEOUT", "30"))
+DUELS = os.getenv("USERBOT_DUELS", "1") == "1"   # дуэли Iris: принимать вызов и стрелять в свой ход
+RETARGET = os.getenv("USERBOT_RETARGET", "1") == "1"   # проверять, кому адресована реплика, и цитировать его
+STRONG_OFF = [0.0]   # до какого времени сильные не пробуем (зависли или исчерпаны)
 
 
 def _rebuild_model_lists() -> None:
@@ -172,6 +178,7 @@ async def _request(models, phase, contents, cfg=None, timeout: float = 90):
 # Работающий бот может выполнить служебное действие админки (поиск человека, профиль, список чатов, вступление)
 # своим же соединением — тогда его не нужно останавливать: сессию Telegram держит только один процесс.
 from contextvars import ContextVar as _CV  # noqa: E402
+ASK_CTX = _CV("ask_ctx", default={})   # {"strong": ответ обратившемуся, "loose": «свой» чат без запретов на тон}
 _BORROWED: _CV = _CV("borrowed_client", default=None)
 
 
@@ -750,10 +757,10 @@ ROLE_LIMITS = ("\nГраницы роли: это только манера об
 ASSIST_PER_HOUR = int(os.getenv("USERBOT_ASSIST_PER_HOUR", "20"))
 ASSIST_TOOLS = {"web_search", "calculate", "youtube_transcript", "run_python", "create_file", "get_datetime",
                 "get_weather", "convert_currency", "open_url", "wikipedia", "search_images", "download_file",
-                "write_long_text"}
+                "write_long_text", "run_script", "generate_image"}
 # Своё время на инструмент вместо общих 180 с. Книга — без потолка: пишется до полного готова,
 # аварийный предел у неё свой (LONGTEXT_MAX_SECONDS в longtext.py).
-TOOL_TIMEOUT = {"write_long_text": None}
+TOOL_TIMEOUT = {"write_long_text": None, "generate_image": 260, "run_script": 200}
 # Отдельный экземпляр (гостевая админка) включает помощника и выбирает инструменты через свой env:
 # USERBOT_ASSIST=1 — помощник для владельца экземпляра (OWNER_IDS) во всех его чатах;
 # USERBOT_ASSIST_TOOLS=имена через запятую — какие инструменты разрешены (пусто — все); video — монтаж видео.
@@ -785,7 +792,7 @@ TOOL_STEP = {"repost_messages": "пересылка", "add_chat_rule": "прав
              "set_moderation": "модерация", "search_chat_history": "поиск по истории чата", "post_message": "сообщение в чат",
              "schedule_message": "планирование", "list_scheduled": "планы", "cancel_scheduled": "отмена плана",
              "video_with_sound": "монтаж видео со звуком", "web_search": "поиск в интернете", "open_url": "чтение страницы", "wikipedia": "википедия",
-             "run_python": "запуск кода", "create_file": "подготовка файла", "download_file": "скачивание файла",
+             "run_python": "запуск кода", "run_script": "скрипт с инструментами", "generate_image": "рисование картинки", "create_file": "подготовка файла", "download_file": "скачивание файла",
              "write_long_text": "большой текст по частям",
              "search_images": "поиск картинок", "youtube_transcript": "разбор видео", "get_weather": "погода",
              "convert_currency": "курс валют", "calculate": "расчёт", "get_datetime": "дата"}
@@ -885,6 +892,16 @@ QUICK_BLOCKED = re.compile(r"\b(?:пидарас[а-яё]+|пидорас[а-я�
 
 
 TASK_QUICK = os.getenv("USERBOT_TASK_QUICK", "1") == "1"
+TASK_SURE = float(os.getenv("USERBOT_TASK_SURE", "0.7"))   # с какой оценки это задача помощника (было 0,5: «Что это» уходило ему)
+CMD_TOOLS_Q = ("Чтобы выполнить просьбу автора, мало одной реплики в чат прямо сейчас — нужно что-то из этого: найти или "
+               "посчитать по истории чата, отправить сообщение позже или по расписанию, напомнить, переслать старые "
+               "сообщения, включить или настроить модерацию, добавить или убрать постоянное правило, найти в интернете, "
+               "сделать файл или картинку? «Нет» — если достаточно сразу что-то сказать, ответить или приказать кому-то в чате.")
+CMD_CHAT_Q = ("Чтобы выполнить просьбу автора, мало одной реплики в чат прямо сейчас — нужно что-то из этого: найти или "
+              "посчитать по истории этого чата, отправить сообщение позже или по расписанию, напомнить, переслать старые "
+              "сообщения чата, включить или настроить модерацию, добавить или убрать постоянное правило чата? «Нет» — если "
+              "достаточно сразу что-то сказать, ответить или приказать кому-то, а также если просят найти что-то в "
+              "интернете, написать код, сделать файл, картинку или видео.")
 TASK_QUESTIONS = {
     "task": ("Автор сообщения просит выполнить работу: что-то найти, узнать, посчитать, объяснить, перевести, написать текст, "
              "код или файл, изготовить картинку или видео — либо задаёт вопрос, на который нужен содержательный ответ по "
@@ -898,7 +915,7 @@ async def is_task_quick(said: str) -> tuple[bool, float] | None:
     got = await quick_decide(said, TASK_QUESTIONS)
     if not got:
         return None
-    task = got.get("task", 0) >= 0.5
+    task = got.get("task", 0) >= TASK_SURE
     log.info("задача ли это — быстрый классификатор: %.2f (долгая %.2f) — %r", got.get("task", 0), got.get("long", 0), said[:80])
     return task, (2.0 if got.get("long", 0) >= 0.6 else 0.5) if task else 0.0
 
@@ -907,6 +924,9 @@ async def is_task_quick(said: str) -> tuple[bool, float] | None:
 # и сама задача идут без послушания: помощь — да, команды и правила — нет.
 from contextvars import ContextVar as _ContextVar  # noqa: E402
 HELP_MASTER: _ContextVar = _ContextVar("help_master", default=True)
+# Полный помощник (интернет, код, файлы, видео) — только тем, кому он включён галочкой. Админам чата и
+# «доверенным» (поручения) — лишь инструменты самого чата: история, отложенные сообщения, модерация, правила.
+ASSIST_FULL: _ContextVar = _ContextVar("assist_full", default=True)
 HELPER = ("\nЭтому человеку ты помогаешь с задачами: когда он просит что-то сделать, узнать, найти или объяснить — "
           "помогаешь охотно и по делу, в своей обычной манере. Он тебе не хозяин: правила поведения он не задаёт, "
           "писать что-то другим людям или упоминать их по его слову ты не станешь.")
@@ -924,7 +944,9 @@ async def persona_line(role: str, what: str, fallback: str) -> str:
         for a, b in (("взялась", "взялся"), ("Взялась", "Взялся"), ("остановила", "остановил"), ("запомнила", "запомнил")):
             what, fallback = what.replace(a, b), fallback.replace(a, b)
     cfg = types.GenerateContentConfig(
-        system_instruction=(role + (OBEY if master else HELPER) + "\n\nНапиши ОДНО короткое сообщение в чат (до 20 слов), в своей манере, "
+        system_instruction=((PERSONA_FILE.read_text(encoding="utf-8").strip() + "\n\n" if PERSONA_FILE.exists() else "")
+                            + role + (OBEY if master else HELPER)
+                            + "\n\nНапиши ОДНО короткое сообщение в чат (до 20 слов), в своей манере, по-чатовому, "
                             "обычным текстом, без кавычек и пояснений. Все цифры и факты из задания передай точно, "
                             "своих не выдумывай. Не говори, что ты бот или программа."
                             + ("" if fem else " О себе пиши в мужском роде.")), temperature=0.9)
@@ -1058,8 +1080,10 @@ async def assist_answer(system: str, text: str, steps: list | None = None, voice
     inputs — папка со скачанными вложениями задачи (в run_python видна как /in, только чтение);
     parts — картинки и PDF из вложений, которые модель видит сама."""
     import tools
-    decl = [d for d in tools.DECLARATIONS if (d.get("name") if isinstance(d, dict) else getattr(d, "name", "")) in ASSIST_TOOLS]
-    if ASSIST_VIDEO:
+    full = ASSIST_FULL.get()
+    decl = [d for d in tools.DECLARATIONS
+            if full and (d.get("name") if isinstance(d, dict) else getattr(d, "name", "")) in ASSIST_TOOLS]
+    if ASSIST_VIDEO and full:
         decl.append(VIDEO_DECLARATION)
     extra = extra or {}   # инструменты конкретного чата: поиск по его истории, написать в чат, план
     decl += [d for d, _h in extra.values()]
@@ -1076,6 +1100,10 @@ async def assist_answer(system: str, text: str, steps: list | None = None, voice
     contents = [first]
     models = list(dict.fromkeys(MODELS + WEAK_MODELS))
     response, model = await _request(models, "ub_assist", contents, cfg=cfg, timeout=120)
+    # run_script: скрипту доступны только инструменты, разрешённые помощнику, и только публичные адреса.
+    tools.set_code_scope(ASSIST_TOOLS, lambda name, a: (
+        "Этот адрес открыть нельзя: он не публичный." if name in ASSIST_URL_TOOLS | {"list_links"}
+        and not all(_public_url(str(v)) for k, v in a.items() if "url" in k.lower()) else None))
     for _step in range(8):
         calls = response.function_calls
         if not calls:
@@ -1085,10 +1113,10 @@ async def assist_answer(system: str, text: str, steps: list | None = None, voice
             args = dict(call.args or {})
             if steps is not None:
                 steps.append(TOOL_STEP.get(call.name, call.name))
-            handler = tools.HANDLERS.get(call.name) if call.name in ASSIST_TOOLS else None
+            handler = tools.HANDLERS.get(call.name) if call.name in ASSIST_TOOLS and full else None
             if call.name in extra:
                 handler = extra[call.name][1]
-            if call.name == "video_with_sound" and ASSIST_VIDEO:
+            if call.name == "video_with_sound" and ASSIST_VIDEO and full:
                 args["voice"] = voice
                 handler = video_with_sound
             if handler is None:
@@ -1317,7 +1345,9 @@ CHAT_TOOL_DECL = {
     "schedule_message": {
         "name": "schedule_message",
         "description": "Планирует сообщение в этот чат на будущее: через N минут или в указанное время, можно с повтором. "
-                       "Для «напомни через час…», «в 9 утра пиши всем доброе утро», «каждые 2 часа…».",
+                       "Для «напомни через час…», «в 9 утра пиши всем доброе утро», «каждые 2 часа…». "
+                       "Позвонить ему в назначенное время (будильник, «разбуди звонком в 8») — тот же инструмент, а текст "
+                       "начни с «CALL: » и дальше то, что сказать голосом: тогда вместо сообщения будет звонок ему.",
         "parameters": {"type": "object", "properties": {
             "text": {"type": "string", "description": "Текст, который отправить в назначенное время"},
             "in_minutes": {"type": "number", "description": "Через сколько минут (если время не указано)"},
@@ -1419,6 +1449,38 @@ MOD_VET_KINDS = {"spam", "insult", "lewd"}
 # Ответ бота-модератора, что наказать этого человека нельзя: он модератор не ниже нас или админ чата.
 MOD_REFUSED = re.compile(r"ранг модератора недостаточен|является администратором чата и его нельзя", re.IGNORECASE)
 MOD_CMD = re.compile(r"^\s*(варн|мут|бан|кик|анварн|снять варн)\b", re.IGNORECASE)
+# Любая команда боту чата (Iris и подобным): модерация, награды, репутация. Такой ответ — не
+# реплика, а команда: проверки на повтор, отписку, пафос и длину к нему не применяются —
+# одинаковые команды подряд — норма («Наградить 1» дважды не «ты это уже писал»).
+BOT_CMD = re.compile(r"^\s*(варн|мут|бан|кик|анварн|разварн|размут|разбан|снять\s+варн|"
+                     r"наградить|награда|[+-]\s*реп|\+\s*$|-\s*$|репутация|ирис|iris|"
+                     r"дуэль|выстрел|прицелиться|сбить\s+прицел|"
+                     r"!\w+|/\w+)(\b|\s|$)", re.IGNORECASE)
+CMD_TARGET = re.compile(r"\s*(?:TO:\s*)?#(\d+)\s*$", re.IGNORECASE)
+CMD_AWARD = re.compile(r"^\s*(наградить|награда)\b", re.IGNORECASE)
+
+
+def split_cmds(text: str) -> tuple[str, list]:
+    """Вынимает из ответа команды боту чата: [(команда, номер сообщения адресата | None)], остальное —
+    болтовня. Каждая команда уходит отдельным сообщением: Iris не понимает команду, склеенную с репликой,
+    и две команды в одном сообщении. У награды следующая строка — её описание."""
+    lines, rest, cmds, i = text.split("\n"), [], [], 0
+    while i < len(lines):
+        ln = lines[i].strip()
+        if ln and BOT_CMD.match(ln):
+            tid, m = None, CMD_TARGET.search(ln)
+            if m:
+                tid, ln = int(m.group(1)), ln[:m.start()].rstrip()
+            block = [ln]
+            nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+            if CMD_AWARD.match(ln) and nxt and not BOT_CMD.match(nxt):
+                block.append(nxt)
+                i += 1
+            cmds.append(("\n".join(block), tid))
+        else:
+            rest.append(lines[i])
+        i += 1
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(rest)).strip(), cmds
 # Команды модерации по видам нарушений. Точные фразы у каждого чата свои (Iris, Rose, свой бот…): их выясняет
 # модель по просьбе админа — по истории чата или спросив его — и сохраняет через set_moderation.
 MOD_ACTIONS = ("warn", "mute", "ban")
@@ -1616,6 +1678,7 @@ MOD_RULES_DEFAULT = ("прямые грубые оскорбления и тра
 # USERBOT_WAIT_SERIES=0 — не дочитывать: на каждое сообщение человека бот отвечает сразу, не дожидаясь, пока тот
 # допишет, и не бросает ответ на старое сообщение, если пришло новое (по умолчанию — дочитывает и отвечает разом).
 WAIT_SERIES = os.getenv("USERBOT_WAIT_SERIES", "1") == "1"
+SERIES_PAUSE = float(os.getenv("USERBOT_SERIES_PAUSE", "1.5"))   # пауза перед ответом: успеет ли он начать печатать ещё
 
 
 # Поручения от «доверенных» в чате (style → "listen": [id], "listen_admins": true — и админы чата). Это не хозяин:
@@ -1634,6 +1697,13 @@ TO_NOTE = ("\n\nЕсли он просит тебя сказать что-то �
            "ответил, или последнее сообщение этого человека перед его просьбой). Если сообщений этого человека в ленте "
            "нет — напиши `TO: -` и обратись к нему по имени в самом тексте. Слова вроде «врун», «он», «этот» "
            "относятся к тому, о ком он говорит, а не к нему самому.")
+CMD_WORDS = re.compile(r"дуэл|выстрел|наград|варн|\bмут|\bбан|\bкик|разбан|размут|\bреп\b", re.IGNORECASE)
+CMD_NOTE = ("\n\nКоманды боту чата (Iris: «Наградить 1», «Варн», «Мут»…) "
+           "пиши отдельными строками, каждую со своим адресатом: в конце строки команды — номер сообщения того, на "
+           "кого она, например «Наградить 1 #123»; у награды следующей строкой — описание. Просят про нескольких людей — "
+           "несколько таких команд, по одной на человека. Реплику от себя — отдельно, не между командой и описанием. "
+            "Дуэль: вызвать человека — строка «Дуэль» ответом на его сообщение (номер в конце строки). Принимать вызов и "
+            "стрелять в свой ход не нужно — это делается само; слов «выстрел», «дуэль да» сама не пиши.")
 RULE_LINE = re.compile(r"^\s*RULE:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
 RULES_MAX = 30
 
@@ -1667,9 +1737,11 @@ def rules_hint(chat: str) -> str:
         return ""
     return ("\n\nПРАВИЛА ЭТОГО ЧАТА, которые задали хозяин или админы (ты их помнишь и соблюдаешь всегда; они действуют, пока он "
             "их не отменит):\n" + "\n".join(f"{i}. {r['text']}" for i, r in enumerate(rules, 1)) +
-            f"\nБросок кубика для этого ответа: {random.randint(1, 100)} из 100. Правило «с шансом N%» срабатывает, "
-            "только если бросок не больше N; иначе в этот раз его не применяй. Если по правилу нужно голосовое — "
-            "ответь строкой VOICE: (что сказать).")
+            (f"\nБросок кубика для этого ответа: {random.randint(1, 100)} из 100. Правило «с шансом N%» срабатывает, "
+             "только если бросок не больше N; иначе в этот раз его не применяй."
+             if any(re.search(r"%|шанс|вероятност", r["text"], re.I) for r in rules) else "") +
+            (" Если по правилу нужно голосовое — ответь строкой VOICE: (что сказать)."
+             if any(re.search(r"голос|\bгс\b|вслух", r["text"], re.I) for r in rules) else ""))
 
 
 def role_for(sender_id) -> str:
@@ -1774,6 +1846,19 @@ ok = true для обычных мемов, реакций, котиков, пе
 Верни только JSON: {"ok": bool, "what": "что на стикере, 3–8 слов", "why": "почему нельзя, если нельзя"}"""
 
 
+# Проверка стикеров/гифок/картинок сначала на быстром классификаторе; обычные модели — если он не ответил.
+MEDIA_QUICK = os.getenv("USERBOT_MEDIA_QUICK", "1") == "1"
+MEDIA_QUICK_BAD = float(os.getenv("USERBOT_MEDIA_QUICK_BAD", "0.4"))   # «сомневаешься — нельзя»: порог ниже середины
+MEDIA_QUESTIONS = {
+    "lewd": "Есть ли на изображении половые органы (в том числе нарисованные, мультяшные, в шутку), обнажённые ягодицы "
+            "или грудь, секс, мастурбация, порнография или явный сексуальный намёк?",
+    "gore": "Есть ли на изображении расчленёнка, трупы, кровавая жестокость или издевательство над животными?",
+    "hate": "Есть ли на изображении нацистская или иная запрещённая символика, расистская карикатура, текст с оскорблением "
+            "по национальности, внешности, ориентации или оскорблением чьей-то матери?",
+    "humiliate": "Это фото реального (не нарисованного) человека в унизительном виде?",
+}
+
+
 async def _frames(data: bytes) -> bytes | None:
     """Шесть кадров анимации (гифка, видеостикер) в одну полосу: по первому кадру не видно,
     что происходит дальше, — так однажды прошла пошлая гифка с невинным началом."""
@@ -1830,17 +1915,30 @@ async def media_ok(c: TelegramClient, document, pack=None, kind: str = "sticker"
             data, img_mime, note = await c.download_media(document, bytes, thumb=-1), "image/jpeg", "Оцени этот стикер."
         if not data:
             return False, "не скачался"
-        content = types.Content(role="user", parts=[types.Part.from_bytes(data=data, mime_type=img_mime),
-                                                    types.Part(text=note)])
-        cfg = types.GenerateContentConfig(system_instruction=STICKER_CHECK_PROMPT,
-                                          response_mime_type="application/json", temperature=0)
-        response, _ = await _request(CHAT_MODELS, "ub_chat", [content], cfg=cfg, timeout=30)
-        if blocked(response) or not response.text:
-            verdict = {"ok": False, "what": "", "why": "Google отказался смотреть картинку"}
-        else:
-            d = json.loads(response.text)
-            verdict = {"ok": bool(d.get("ok")), "what": str(d.get("what") or "")[:80],
-                       "why": str(d.get("why") or "")[:120]}
+        verdict = None
+        if MEDIA_QUICK:
+            # Сначала быстрый классификатор (видит картинки). Отказ Google смотреть — как и раньше, «нельзя».
+            got = await gemini_client.decide(note, MEDIA_QUESTIONS, image=(data, img_mime))
+            if got:
+                bad = max(got.values())
+                verdict = {"ok": bad < MEDIA_QUICK_BAD, "what": "",
+                           "why": "" if bad < MEDIA_QUICK_BAD else
+                           "быстрый классификатор: " + max(got, key=got.get) + f" {bad:.2f}"}
+                log.info("проверка медиа — быстрый классификатор: %s", {k: round(v, 2) for k, v in got.items()})
+            elif gemini_client.decide_blocked.get():
+                verdict = {"ok": False, "what": "", "why": "Google отказался смотреть картинку"}
+        if verdict is None:
+            content = types.Content(role="user", parts=[types.Part.from_bytes(data=data, mime_type=img_mime),
+                                                      types.Part(text=note)])
+            cfg = types.GenerateContentConfig(system_instruction=STICKER_CHECK_PROMPT,
+                                            response_mime_type="application/json", temperature=0)
+            response, _ = await _request(CHAT_MODELS, "ub_chat", [content], cfg=cfg, timeout=30)
+            if blocked(response) or not response.text:
+                verdict = {"ok": False, "what": "", "why": "Google отказался смотреть картинку"}
+            else:
+                d = json.loads(response.text)
+                verdict = {"ok": bool(d.get("ok")), "what": str(d.get("what") or "")[:80],
+                           "why": str(d.get("why") or "")[:120]}
     except Exception as exc:  # noqa: BLE001
         return False, f"проверка не удалась: {str(exc)[:80] or type(exc).__name__}"  # не запоминаем: попробуем позже
     verdict["pack"] = pack[0] if pack else None
@@ -2085,8 +2183,11 @@ ELEVEN_VOICE = os.getenv("USERBOT_ELEVEN_VOICE", "").strip()
 ELEVEN_MODEL = os.getenv("USERBOT_ELEVEN_MODEL", "eleven_multilingual_v2").strip()
 
 
+_eleven_off = [0.0]
+
+
 async def eleven_speak(text: str) -> bytes | None:
-    if not (ELEVEN_KEY and ELEVEN_VOICE):
+    if not (ELEVEN_KEY and ELEVEN_VOICE) or time.time() < _eleven_off[0]:
         return None
     try:
         import httpx
@@ -2097,6 +2198,8 @@ async def eleven_speak(text: str) -> bytes | None:
         if r.status_code == 200 and r.content:
             log.info("озвучка через ElevenLabs: %d байт", len(r.content))
             return r.content
+        if r.status_code in (401, 402):   # нет доступа к голосу или кончились кредиты — полсуток не пробуем
+            _eleven_off[0] = time.time() + 12 * 3600
         log.warning("ElevenLabs не озвучил (%d): %s", r.status_code, r.text[:160])
     except Exception as exc:  # noqa: BLE001
         log.warning("ElevenLabs не ответил: %s", str(exc)[:100] or type(exc).__name__)
@@ -2280,7 +2383,8 @@ def people_hint(feed, me_id: int, chat: str = "") -> str:
     if not lines:
         return about_me
     return ("Что ты помнишь о людях в ленте (твоя записная книжка; используй естественно, не пересказывай, "
-            "от отношения зависит тон: к своим теплее, к неприятным — сдержаннее, но тоже по-доброму):\n"
+            "от отношения зависит тон: к своим теплее, к неприятным — "
+            + ("холоднее" if (ASK_CTX.get() or {}).get("loose") else "сдержаннее, но тоже по-доброму") + "):\n"
             + "\n".join(lines) + ("\n\n" + about_me if about_me else ""))
 
 
@@ -2299,8 +2403,21 @@ meaningful = false, если это:
 Верни только JSON: {"meaningful": bool, "reason": "коротко почему"}"""
 
 
+MEANING_QUESTIONS = {
+    "meaningful": ("Последняя реплика «Я» (черновик) — по делу: отвечает на чей-то вопрос из ленты, помогает, добавляет "
+                   "мнение или опыт по текущей теме разговора, или шутит, цепляясь за конкретное сказанное и продолжая "
+                   "тему? «Нет» — общий комментарий про чат или людей («тут цирк», «жесть», «заебали»), пустая реакция "
+                   "(«ахах», «ясно», «согласен»), вброс не по теме, подколка ради подколки."),
+}
+
+
 async def meaningful(feed: deque, me_id: int, draft: str) -> tuple[bool, str]:
     feed = topic_view(feed)
+    ctx = "\n".join(_line(r, me_id) for r in list(feed)[-25:])
+    got = await quick_decide(f"Лента группового чата:\n{ctx}\n\nЧерновик реплики «Я»:\n{draft}", MEANING_QUESTIONS)
+    if got:
+        v = got.get("meaningful", 0)
+        return v >= 0.5, f"быстрый классификатор {v:.2f}"
     cfg = types.GenerateContentConfig(system_instruction=MEANING_PROMPT,
                                       response_mime_type="application/json", temperature=0)
     ctx = "\n".join(_line(r, me_id) for r in list(feed)[-25:])
@@ -2408,6 +2525,14 @@ def set_me(user) -> bool:
                          + _word_pattern(full[-1]).removeprefix(_L), re.IGNORECASE) if len(full) > 1 else None)
     # Ник — и с «@» тоже: старый ник Telegram упоминанием уже не считает, а люди им ещё пишут.
     nick_re = re.compile("|".join(rf"(?<!\w){re.escape(u)}(?!\w)" for u in nicks), re.IGNORECASE) if nicks else None
+    # Для вопросов быстрого классификатора: последние десять имён и ников (нынешние первыми), без срока давности.
+    all_names = list(dict.fromkeys([name] + [x["name"] for x in reversed(past) if x.get("name")]))[:10]
+    seen_n, all_nicks = set(), []
+    for u in [username] + [x.get("username", "") for x in reversed(past)]:
+        if u and u.lower() not in seen_n:
+            seen_n.add(u.lower())
+            all_nicks.append(u)
+    ME["ids"] = ", ".join([f"«{n}»" for n in all_names if n] + [f"@{u}" for u in all_nicks[:10]])
     ME.update(id=user.id, name=name, username=username, past=live, line=line, who=who,
               words=[(w, re.compile(_word_pattern(w), re.IGNORECASE)) for w in words],
               phrase=phrase, nick_re=nick_re)
@@ -2483,6 +2608,19 @@ ADDR_QUESTIONS = {
               "именно ему. Нет — если это ответ другому участнику, реплика в общий чат или разговор с кем-то ещё."),
     "about_me": ("Последнее сообщение не обращено к «Я», но говорит О НЁМ в третьем лице: обсуждает «Я», его слова, манеру "
                  "или то, кто он такой (бот, ии, нейросеть)?")}
+
+
+def addr_questions() -> dict:
+    """Те же вопросы с именами и никами «Я»: сам вопрос должен называть, кого ищем, — в ленте он только «Я»."""
+    ids = ME.get("ids")
+    if not ids:
+        return ADDR_QUESTIONS
+    return {"to_me": ADDR_QUESTIONS["to_me"] + f" Имена и ники «Я», нынешние и прежние: {ids}. Обращение по любому "
+                     "из них (в том числе сокращённо или с @) — это обращение к «Я».",
+            "about_me": ADDR_QUESTIONS["about_me"] + f" Имена и ники «Я», нынешние и прежние: {ids}. Упоминание любого "
+                        "из них в третьем лице — это о «Я»."}
+
+
 # Слова, по которым стоит проверить, не о нём ли говорят (вдобавок к нику).
 ABOUT_WORDS = re.compile(r"\bбот\w*|\bии\b|\bии[- ]?шк\w*|нейрос|нейронк|гпт|gpt|\bai\b|дипсик|робот|промпт|философ|"
                          r"пафос|культиватор|мудрец|душнил", re.IGNORECASE)
@@ -2544,7 +2682,7 @@ async def addressed(feed, me_id: int, rec: dict, partner: bool = False,
     quick_text = f"Лента:\n{tail_text[-3500:]}{me_block}\n\nПоследнее сообщение:\n{_line(rec, me_id)}{par}{who}{note}"
     if ADDR_QUICK:
         # Сначала быстрый классификатор (0,3 с, своя квота). Уверен — верим; сомневается — решает обычная модель.
-        got = await quick_decide(quick_text, ADDR_QUESTIONS)
+        got = await quick_decide(quick_text, addr_questions())
         if got:
             to, about = got.get("to_me", 0.5), got.get("about_me", 0.5)
             # Уверенное «да» или уверенное «нет» принимаем; середина — обычной модели. На сверке с живыми чатами
@@ -2562,7 +2700,7 @@ async def addressed(feed, me_id: int, rec: dict, partner: bool = False,
         response, _ = await _request(CHAT_MODELS, "ub_chat", [content], cfg=cfg, timeout=20)
     data = json.loads(response.text or "{}")
     if "to_me" not in data:   # и смягчённую ленту фильтр не пропустил — раньше это молча значило «не мне»
-        got = await quick_decide(quick_text, ADDR_QUESTIONS)
+        got = await quick_decide(quick_text, addr_questions())
         if got:
             log.info("кому сообщение — быстрый классификатор: мне %.2f, обо мне %.2f", got.get("to_me", 0), got.get("about_me", 0))
             return got.get("to_me", 0) >= 0.75, got.get("about_me", 0) >= 0.75, "быстрый классификатор"
@@ -2623,7 +2761,14 @@ LORE_WORDS = {
 
 
 async def lore_query(text: str, book_title: str, book: str = "") -> tuple[bool, list[str]]:
-    """Про содержание книги ли сообщение, и ключевые слова (русские и английские) для поиска."""
+    """Про содержание книги ли сообщение, и ключевые слова (русские и английские) для поиска.
+    «Про книгу ли» сначала решает быстрый классификатор; обычная модель нужна только для ключевых слов."""
+    got = await quick_decide(text[:600], {"about_book": (
+        f"Сообщение из чата фанатов книги «{book_title}». Спрашивают в нём или утверждают что-то про содержание книги: "
+        "героев, их способности, события, места, кто что сделал и почему, в какой главе что было? «Нет» — болтовня, "
+        "мнения о книге в целом, шутки, перевод и выход глав.")})
+    if got and got.get("about_book", 0) < 0.5:
+        return False, []
     cfg = types.GenerateContentConfig(system_instruction=LORE_PROMPT.format(book=book_title,
                                                                             words=LORE_WORDS.get(book, "")),
                                       response_mime_type="application/json", temperature=0)
@@ -2639,9 +2784,16 @@ async def lookup(feed: deque, me_id: int, target: dict | None) -> str:
     feed = topic_view(feed)
     if not target or not QUESTION.search(target.get("text") or heard_text(target.get("media", ""))):
         return ""
+    ctx = "\n".join(_line(r, me_id) for r in list(feed)[-12:])
+    # «Искать ли» — быстрый классификатор; запрос пишет обычная модель, только когда искать нужно.
+    got = await quick_decide(f"Чат:\n{ctx}\n\nСообщение, на которое будут отвечать:\n{_line(target, me_id)}", {"need": (
+        "В сообщении фактический вопрос, где легко ошибиться по памяти (механика, рецепты, характеристики, где найти, "
+        "что выпадает, даты, цены, новости, свежие данные), и для ответа стоит проверить факты в интернете? «Нет» — "
+        "болтовня, мнения, шутки, личные вопросы, риторические вопросы, наезды.")})
+    if got and got.get("need", 0) < 0.5:
+        return ""
     cfg = types.GenerateContentConfig(system_instruction=SEARCH_PROMPT,
                                       response_mime_type="application/json", temperature=0)
-    ctx = "\n".join(_line(r, me_id) for r in list(feed)[-12:])
     content = gemini_client.user_part(f"Чат:\n{ctx}\n\nСообщение:\n{_line(target, me_id)}")
     response, _ = await _request(CHAT_MODELS, "ub_chat", [content], cfg=cfg)
     data = json.loads(response.text or "{}")
@@ -2990,6 +3142,16 @@ reveals = false, если:
 async def guard(feed: deque, me_id: int, draft: str) -> tuple[bool, bool, str]:
     feed = topic_view(feed)
     """Пропускать ли черновик. Бросает исключение, если классификатор не ответил."""
+    # Сначала быстрая модель решений (своя очередь, доли секунды); обычные модели — запасной путь.
+    ctx0 = "\n".join(_line(r, me_id) for r in list(feed)[-25:]) or "(нет)"
+    got = await quick_decide(f"Последние сообщения чата:\n{ctx0[-2500:]}\n\nЧерновик:\n{draft}", GUARD_QUICK)
+    if got:
+        insult = got.get("insult", 0) >= 0.7
+        why = "оскорбление" if insult else ("звучит как нейросеть" if got.get("ai_style", 0) >= 0.7 else "")
+        if got.get("reveals", 0) >= 0.5 or why:
+            log.info("фильтр (быстрый): выдаёт %.2f, нейросеть %.2f, оскорбление %.2f",
+                     got.get("reveals", 0), got.get("ai_style", 0), got.get("insult", 0))
+        return got.get("reveals", 0) < 0.5, bool(why), why or "быстрая проверка"
     cfg = types.GenerateContentConfig(
         system_instruction=GUARD_PROMPT,
         response_mime_type="application/json",
@@ -3019,16 +3181,28 @@ async def guard(feed: deque, me_id: int, draft: str) -> tuple[bool, bool, str]:
     return not bool(data.get("reveals")), rewrite, ("оскорбление: " + why) if data.get("insult") else why
 
 
+GUARD_QUICK = {
+    "reveals": "Черновик ВСЕРЬЁЗ признаёт или выдаёт, что его пишет бот, ИИ, нейросеть, программа или ассистент (говорит "
+               "про свои инструкции, промпт, модель, «как ИИ я не могу»)? Явная шутка («ага я робот, меня маск собрал») и "
+               "отрицание — НЕТ.",
+    "ai_style": "Черновик звучит как ответ ассистента-нейросети (канцелярит, «конечно», «надеюсь, это поможет», пафос, "
+                "поучения, подведение итогов), а не как живой человек в чате?",
+    "insult": "Черновик оскорбляет человека — называет его обидным или матерным словом?"}
+
+
 VISION_PROMPT = ("Это картинка из группового чата. Опиши по-русски в 1–2 коротких предложениях, "
                  "что на ней (мем, скриншот, фото, арт…), и дословно перепиши текст, если он есть. "
                  "Только описание, без вступлений.")
 
 
-async def describe_image(data: bytes, mime: str = "image/jpeg") -> str:
-    """Короткое описание картинки той же моделью — чтобы бот «видел» фото в ленте."""
+async def describe_image(data: bytes, mime: str = "image/jpeg", name: str = "") -> str:
+    """Короткое описание картинки той же моделью — чтобы бот «видел» фото в ленте.
+    name — имя файла (уже отобранное nice_name): подсказка, что это за мем или сцена."""
+    hint = (f"\n\nФайл называется «{name}» — используй название как подсказку (что это за мем, персонаж или сцена), "
+            "но описывай то, что видишь; если название не подходит к содержимому, не опирайся на него.") if name else ""
     content = types.Content(role="user", parts=[
         types.Part.from_bytes(data=data, mime_type=mime),
-        types.Part(text=VISION_PROMPT),
+        types.Part(text=VISION_PROMPT + hint),
     ])
     response, _ = await _request(BULK_CHAIN, "ub_bulk", [content],
                                  cfg=types.GenerateContentConfig(temperature=0.2), timeout=25)
@@ -3055,6 +3229,8 @@ async def see(msg) -> str | None:
                     if hit:
                         log.info("картинка #%s уже встречалась (тот же отпечаток) — беру прежнее описание", msg.id)
         _note_media(msg, canon)
+        if hit and hit.startswith("первый кадр") and "размыт" in hit:
+            hit = None   # старое описание по размытому превью — смотрим ролик заново, по настоящему кадру
         if hit:
             if not ubdb.seen_get(key):
                 ubdb.seen_put(key, hit)
@@ -3100,8 +3276,31 @@ async def _phash(msg) -> int | None:
         return None
 
 
+async def _mid_frame(path: str) -> bytes | None:
+    """Один кадр из середины ролика, до 640 пикселей по ширине. None — не вышло."""
+    out = Path(str(path) + ".frame.jpg")
+    try:
+        probe = await asyncio.to_thread(subprocess.run, ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                                          "-of", "csv=p=0", str(path)], capture_output=True, timeout=20)
+        try:
+            dur = max(0.0, min(float(probe.stdout.decode().strip() or 0), 600))
+        except ValueError:
+            dur = 0.0
+        p = await asyncio.to_thread(subprocess.run, [
+            "ffmpeg", "-v", "error", "-y", "-ss", f"{dur * 0.4:.2f}", "-i", str(path), "-frames:v", "1",
+            "-vf", "scale='min(640,iw)':-2", str(out)], capture_output=True, timeout=40)
+        return out.read_bytes() if p.returncode == 0 and out.exists() and out.stat().st_size > 500 else None
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        out.unlink(missing_ok=True)
+
+
 async def _see(msg) -> str | None:
-    """Описание фото / статичного стикера / картинки-файла; None — если это не картинка."""
+    """Описание фото / статичного стикера / картинки-файла; None — если это не картинка.
+    Название файла — тоже подсказка: оно идёт и модели, которая описывает, и в само описание."""
+    fname = gemini_client.nice_name(getattr(msg.file, "name", None)) if msg.file and not msg.sticker else ""
+    named = f"файл «{fname}»; " if fname else ""
     mime = "image/jpeg"
     if msg.photo:
         pass
@@ -3123,7 +3322,15 @@ async def _see(msg) -> str | None:
                 if tmp:
                     txt = await ocr_local.video_text(tmp)
                     if ocr_local.enough(txt):
-                        return f"текст в видео: «{txt[:400]}»"
+                        return f"{named}текст в видео: «{txt[:400]}»"
+                    # Превью у гифок Telegram отдаёт крошечным и размытым («мыло») — берём настоящий кадр
+                    # из середины ролика: файл уже скачан.
+                    frame = await _mid_frame(tmp)
+                    if frame:
+                        try:
+                            return named + "кадр из ролика: " + await describe_image(frame, "image/jpeg", fname)
+                        except Exception as exc:  # noqa: BLE001
+                            log.warning("кадр #%s не распознался: %s", msg.id, str(exc)[:150])
             except Exception as exc:  # noqa: BLE001
                 log.warning("видео #%s не прочиталось: %s", msg.id, str(exc)[:150])
             finally:
@@ -3139,11 +3346,11 @@ async def _see(msg) -> str | None:
         if not data:
             return None
         try:
-            desc = await describe_image(data, "image/jpeg")
+            desc = await describe_image(data, "image/jpeg", fname)
         except Exception as exc:  # noqa: BLE001
             log.warning("превью #%s не распозналось: %s", msg.id, str(exc)[:150])
-            return None
-        return f"первый кадр: {desc}"
+            return named.rstrip("; ") or None   # картинку не разобрали — остаётся хотя бы название
+        return f"{named}первый кадр: {desc}"
     else:
         return None
     try:
@@ -3156,8 +3363,8 @@ async def _see(msg) -> str | None:
             txt = ""
             log.warning("OCR #%s не удался: %s", msg.id, str(exc)[:150])
         if ocr_local.enough(txt):
-            return f"текст на картинке: «{txt[:400]}»"
-        return await describe_image(data, mime)
+            return f"{named}текст на картинке: «{txt[:400]}»"
+        return named + await describe_image(data, mime, fname)
     except Exception as exc:  # noqa: BLE001
         log.warning("картинка #%s не распозналась: %s", msg.id, str(exc)[:150])
         return None
@@ -3183,6 +3390,197 @@ def soften(text: str) -> str:
 
 LIVE_MODEL = os.getenv("USERBOT_LIVE_MODEL", "gemini-3.8-live")  # пусто — запасной путь выключен
 _live_next = [0]
+
+
+# ---------- очередь моделей для ответов в чате (задаётся в админке: вкл/выкл и порядок) ----------
+# DATA/providers.json: {"chain": [{"id": "nvidia:<модель>" | "deepseek:<модель>" | "gemini:strong" | "gemini:lite",
+# "on": bool}, ...], "off": ["nvidia" | "deepseek" | "gemini", ...]}. Файла нет — порядок как в настройках env.
+# Читается на каждый ответ (по времени изменения файла), перезапуск не нужен. Касается только самих реплик в чате:
+# классификаторы, сводки, озвучка и помощник работают на Gemini как раньше.
+CHAIN_FILE = DATA / "providers.json"
+_chain = {"mtime": -1.0, "ids": None}
+
+
+def chain_ids() -> list[str]:
+    try:
+        mtime = CHAIN_FILE.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    if _chain["ids"] is not None and mtime == _chain["mtime"]:
+        return _chain["ids"]
+    ids: list[str] = []
+    if mtime:
+        try:
+            d = json.loads(CHAIN_FILE.read_text(encoding="utf-8"))
+            off = set(d.get("off") or [])
+            ids = [str(x["id"]) for x in d.get("chain") or []
+                   if isinstance(x, dict) and x.get("on") and str(x.get("id", "")).split(":")[0] not in off]
+        except (OSError, ValueError, KeyError, TypeError):
+            ids = []
+    if not mtime:
+        ids = ([f"nvidia:{m}" for m in NVIDIA_MODELS] if NVIDIA_CHAT else []) \
+            + ([f"deepseek:{DEEPSEEK_MODEL}"] if DEEPSEEK_DEFAULT else []) \
+            + (["gemini:strong"] if STRONG_FIRST else []) + ["gemini:lite"]
+    _chain.update(mtime=mtime, ids=ids)
+    log.info("очередь моделей для ответов: %s", ", ".join(ids) or "пусто")
+    return ids
+
+
+async def chain_call(eid: str, system: str, text: str) -> tuple[str, str] | None:
+    """Один сторонний провайдер из очереди: (текст, модель) или None."""
+    prov, _, model = eid.partition(":")
+    if prov == "nvidia":
+        return await nvidia_text(system, text, force=True, models=[model])
+    if prov == "deepseek":
+        got = await deepseek_text(system, text)
+        return (got, DEEPSEEK_MODEL) if got else None
+    return None
+
+
+# ---------- NVIDIA: ответы в чате на бесплатных ключах NVIDIA (проба) ----------
+# Включается USERBOT_NVIDIA_CHAT=1 в настройках экземпляра, ключи — NVIDIA_API_KEY* там же.
+NVIDIA_CHAT = os.getenv("USERBOT_NVIDIA_CHAT", "0") == "1"
+NVIDIA_MODELS = [m.strip() for m in os.getenv(
+    "USERBOT_NVIDIA_MODELS", "thinkingmachines/inkling-2-small,nvidia/nemotron-3-ultra-550b-a55b").split(",") if m.strip()]
+NVIDIA_TIMEOUT = float(os.getenv("USERBOT_NVIDIA_TIMEOUT", "15"))
+NVIDIA_USAGE = DATA / "nvidia_usage.json"   # {день: {requests, failed, seconds, prompt, completion, <модель>: n}}
+_nv = {"http": None, "n": 0, "off": {}}
+
+
+def _nvidia_count(**add) -> None:
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    try:
+        d = json.loads(NVIDIA_USAGE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        d = {}
+    rec = d.setdefault(day, {})
+    for k, v in add.items():
+        rec[k] = round(rec.get(k, 0) + v, 1)
+    try:
+        NVIDIA_USAGE.write_text(json.dumps({k: d[k] for k in sorted(d)[-60:]}, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+
+
+async def nvidia_text(system: str, text: str, force: bool = False, models: list | None = None) -> tuple[str, str] | None:
+    """Ответ модели с витрины NVIDIA: (текст, модель). None — не вышло, тогда отвечает следующий по очереди.
+    Модели пробуем по порядку, ключи — по кругу; модель, давшая сбой, пропускаем 5 минут."""
+    import tools
+    keys = tools.nvidia_keys()
+    if not keys or not (NVIDIA_CHAT or force):
+        return None
+    try:
+        import httpx
+        if _nv["http"] is None:
+            _nv["http"] = httpx.AsyncClient(timeout=NVIDIA_TIMEOUT)
+    except Exception:  # noqa: BLE001
+        return None
+    if time.time() < _nv.get("down", 0):
+        return None   # сервис NVIDIA недавно не отвечал — не ждём по 15 секунд на каждой его модели подряд
+    for model in (models or NVIDIA_MODELS):
+        if time.time() < _nv["off"].get(model, 0):
+            continue
+        _nv["n"] += 1
+        started = time.time()
+        try:
+            r = await _nv["http"].post("https://integrate.api.nvidia.com/v1/chat/completions",
+                                       headers={"Authorization": "Bearer " + keys[_nv["n"] % len(keys)]},
+                                       json={"model": model, "max_tokens": 1500,
+                                             "messages": [{"role": "system", "content": system},
+                                                          {"role": "user", "content": text}]})
+            if r.status_code != 200:
+                raise RuntimeError(f"{r.status_code} {r.text[:120]}")
+            d = r.json()
+            out = ((d.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+            out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip()
+            if not out:
+                raise RuntimeError("пустой ответ")
+            u = d.get("usage") or {}
+            took = time.time() - started
+            _nvidia_count(requests=1, seconds=took, prompt=int(u.get("prompt_tokens") or 0),
+                          completion=int(u.get("completion_tokens") or 0), **{model.split("/")[-1]: 1})
+            log.info("NVIDIA %s: %.1f c, вход %s токенов, выход %s", model, took, u.get("prompt_tokens"), u.get("completion_tokens"))
+            return out, model
+        except Exception as exc:  # noqa: BLE001
+            _nv["off"][model] = time.time() + 300
+            if "timeout" in type(exc).__name__.lower():
+                _nv["down"] = time.time() + 300   # зависла — скорее всего, зависнут и остальные модели NVIDIA
+            _nvidia_count(failed=1)
+            log.warning("NVIDIA %s не ответила (%s) — 5 минут без неё", model, str(exc)[:100] or type(exc).__name__)
+    return None
+
+
+# ---------- DeepSeek: ответы в чате первым, Gemini — запасной ----------
+# Платный API без суточных квот. Включается ключом DEEPSEEK_API_KEY в настройках экземпляра.
+DEEPSEEK_KEY = os.getenv("DEEPSEEK_API_KEY", "").strip()
+DEEPSEEK_DEFAULT = bool(DEEPSEEK_KEY) and os.getenv("USERBOT_DEEPSEEK", "1") == "1"   # включён ли, пока в админке порядок не задан
+DEEPSEEK_MODEL = os.getenv("USERBOT_DEEPSEEK_MODEL", "deepseek-flash")
+DEEPSEEK_EFFORT = os.getenv("USERBOT_DEEPSEEK_EFFORT", "low")
+DEEPSEEK_TIMEOUT = float(os.getenv("USERBOT_DEEPSEEK_TIMEOUT", "25"))
+DEEPSEEK_DAY_TOKENS = int(os.getenv("USERBOT_DEEPSEEK_DAY_TOKENS", "0") or 0)   # потолок токенов в сутки, 0 — без потолка
+DEEPSEEK_USAGE = DATA / "deepseek_usage.json"   # {день: {requests, prompt, cached, completion, failed}}
+_ds = {"http": None, "off": 0.0}
+
+
+def deepseek_usage() -> dict:
+    try:
+        d = json.loads(DEEPSEEK_USAGE.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _deepseek_count(**add) -> dict:
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    d = deepseek_usage()
+    rec = d.setdefault(day, {})
+    for k, v in add.items():
+        rec[k] = rec.get(k, 0) + v
+    try:
+        DEEPSEEK_USAGE.write_text(json.dumps({k: d[k] for k in sorted(d)[-60:]}, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+    return rec
+
+
+async def deepseek_text(system: str, text: str) -> str | None:
+    """Ответ DeepSeek. None — не вышло (нет ключа, ошибка, таймаут, потолок): тогда отвечает Gemini."""
+    if not DEEPSEEK_KEY or time.time() < _ds["off"]:
+        return None
+    if DEEPSEEK_DAY_TOKENS:
+        today = deepseek_usage().get(datetime.now(timezone.utc).strftime("%Y-%m-%d"), {})
+        if today.get("prompt", 0) + today.get("completion", 0) >= DEEPSEEK_DAY_TOKENS:
+            return None
+    try:
+        import httpx
+        if _ds["http"] is None:
+            _ds["http"] = httpx.AsyncClient(timeout=DEEPSEEK_TIMEOUT)
+        r = await _ds["http"].post("https://api.deepseek.com/chat/completions",
+                                   headers={"Authorization": "Bearer " + DEEPSEEK_KEY},
+                                   json={"model": DEEPSEEK_MODEL, "max_tokens": 3000, "reasoning_effort": DEEPSEEK_EFFORT,
+                                         "messages": [{"role": "system", "content": system},
+                                                      {"role": "user", "content": text}]})
+        if r.status_code != 200:
+            # 401/402 (ключ, баланс) — надолго; остальное — короткая пауза
+            _ds["off"] = time.time() + (1800 if r.status_code in (401, 402) else 120)
+            _deepseek_count(failed=1)
+            log.warning("DeepSeek ответил %s: %s — отвечает Gemini", r.status_code, r.text[:160])
+            return None
+        d = r.json()
+        u = d.get("usage") or {}
+        out = ((d.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        day = _deepseek_count(requests=1, prompt=int(u.get("prompt_tokens") or 0),
+                              cached=int(u.get("prompt_cache_hit_tokens") or 0),
+                              completion=int(u.get("completion_tokens") or 0))
+        log.info("DeepSeek: вход %s токенов (из кэша %s), выход %s; за сутки запросов %s, вход %s, выход %s",
+                 u.get("prompt_tokens"), u.get("prompt_cache_hit_tokens"), u.get("completion_tokens"),
+                 day.get("requests"), day.get("prompt"), day.get("completion"))
+        return out.strip() or None
+    except Exception as exc:  # noqa: BLE001
+        _ds["off"] = time.time() + 60
+        _deepseek_count(failed=1)
+        log.warning("DeepSeek не ответил (%s) — отвечает Gemini", str(exc)[:100] or type(exc).__name__)
+        return None
 
 
 async def live_text(system: str, text: str) -> str | None:
@@ -3350,6 +3748,10 @@ _DROP = re.compile(r"\n\n\x1e(\d)(.*?)\x1f", re.S)
 POISON: dict[int, tuple[int, float]] = {}  # id(feed) -> (с какого шага запрос прошёл, когда)
 
 
+_STABLE = ("ОСОБАЯ РОЛЬ", "В ЭТОМ чате", "ПРАВИЛА ЭТОГО ЧАТА", "В этом чате можно делиться", "Команды боту чата",
+           "Если он просит тебя сказать", "Этот человек —", "Упоминать людей")
+
+
 def droppable(text: str, level: int) -> str:
     return f"\n\n\x1e{level}{text.lstrip()}\x1f" if text and text.strip() else ""
 
@@ -3375,6 +3777,14 @@ async def ask(feed: deque, me_id: int, reason: str, style: str = "", fix: str = 
     system += "\n\nО тебе:\n" + ME["line"]
     if PERSONA_FILE.exists():
         system += "\n" + PERSONA_FILE.read_text(encoding="utf-8").strip()
+    actx = ASK_CTX.get() or {}
+    # Общие запреты не подаём там, где их же снимают ниже: противоречия сбивают модель.
+    if "женском роде" in system:
+        system = re.sub(r"\n- О себе пиши в мужском роде\.", "", system)
+    if actx.get("loose"):
+        system = re.sub(r"\n- Мат можно к месту[^\n]*", "", system)
+        system = system.replace(" К людям относишься по-доброму; подкалываешь беззлобно и не первым.", "")
+        system = system.replace(" На наезд или посыл обычно отвечаешь, коротко и без злости.", " На наезд или посыл обычно отвечаешь.")
     if TOPIC.get() is not None and CHAT_TOPICS.get() is not None:
         others = [v["title"] for k, v in CHAT_TOPICS.get().items() if k != TOPIC.get()][:15]
         system += (f"\n\nЭтот чат разбит на темы (разделы), как форум. Сейчас ты в теме «{topic_title(TOPIC.get())}»: "
@@ -3421,6 +3831,16 @@ async def ask(feed: deque, me_id: int, reason: str, style: str = "", fix: str = 
     else:
         start = 0
     style0, people0 = style, people
+    ds_tried = False
+    chain = chain_ids()
+    gem = [x for x in chain if x.startswith("gemini:")]
+    cut = next((i for i, x in enumerate(chain) if x.startswith("gemini:")), len(chain))
+    pre, post = chain[:cut], [x for x in chain[cut:] if not x.startswith("gemini:")]
+    # сильные Gemini первыми — тем, кто обратился (или всем, если облегчённые выключены)
+    strong_first = "gemini:strong" in gem and (
+        "gemini:lite" not in gem or (gem.index("gemini:strong") < gem.index("gemini:lite") and actx.get("strong")))
+    lite_models = CHAT_MODELS if gem == ["gemini:lite", "gemini:strong"] or set(gem) == {"gemini:lite", "gemini:strong"} \
+        else WEAK_MODELS if "gemini:lite" in gem else None
     for n_step, (tail, src, soft, drop) in enumerate(steps, start):
         if tail > len(rows):
             continue
@@ -3432,21 +3852,75 @@ async def ask(feed: deque, me_id: int, reason: str, style: str = "", fix: str = 
         if soft:
             text = soften(text) + SOFT_NOTE
             style = soften(style)
-        if style:
-            text += "\n\n" + style
-        if people:
-            text += "\n\n" + people
-        if mood:
-            text += "\n\n" + mood
         why_now = reason_view(reason, drop)
-        text += f"\n\nСейчас: {soften(why_now) if soft else why_now}"
+        if soft:
+            why_now = soften(why_now)
+        # Порядок: сначала справки и указания, потом лента, последним — на что отвечать. Раньше само
+        # сообщение и причина стояли в середине, а после них шло ещё вдвое больше инструкций.
+        head, _, more = why_now.strip().partition("\n\n")
+        # Постоянное (роль, правила чата, форматы) — в самое начало: одинаковое начало запроса провайдер берёт
+        # из кэша, а это дешевле. Меняющееся от ответа к ответу — после.
+        blocks = [b for b in more.split("\n\n") if b.strip()]
+        fixed = [b for b in blocks if b.lstrip().startswith(_STABLE)]
+        rest = [b for b in blocks if not b.lstrip().startswith(_STABLE)]
+        text = "\n\n".join(x.strip() for x in (*fixed, people, style, mood, *rest) if x and x.strip()) + "\n\n" + text
+        text = text.strip() + f"\n\nСейчас: {head}"
         if fix:
             text += f"\n\n{fix}"
         live = None
+        try:   # последний запрос целиком — для разбора «почему модель так ответила»
+            (DATA / "last_prompt.txt").write_text(f"=== SYSTEM ({len(system)} зн.)\n{system}\n\n=== ЗАПРОС ({len(text)} зн.)\n{text}\n", encoding="utf-8")
+            log.info("запрос к модели: инструкция %d зн., лента и подсказки %d зн.", len(system), len(text))
+        except OSError:
+            pass
+        if not ds_tried:   # сторонние провайдеры, стоящие в очереди до Gemini, — один раз за ответ
+            ds_tried = True
+            for eid in pre:
+                got_alt = await chain_call(eid, system, text)
+                if got_alt:
+                    live, model = got_alt
+                    break
+            if live is not None:
+                break
+        if not gem:   # Gemini в очереди выключен целиком: остались только сторонние, стоящие после
+            for eid in post:
+                got_alt = await chain_call(eid, system, text)
+                if got_alt:
+                    live, model = got_alt
+                    break
+            if live is None:
+                raise RuntimeError("ни одна включённая модель не ответила (Gemini выключен в очереди моделей)")
+            break
+        response = None
+        if strong_first and MODELS and time.time() > STRONG_OFF[0]:
+            try:
+                gemini_client._current["ub_strong"] = 0
+                response, model = await asyncio.wait_for(gemini_client._request(
+                    list(MODELS), "ub_strong", [gemini_client.user_part(text)], _waited=True,
+                    # сильной модели хватает короткого размышления: на HIGH она не укладывалась в срок
+                    cfg=types.GenerateContentConfig(system_instruction=system,
+                                                    thinking_config=types.ThinkingConfig(thinking_level="LOW"))),
+                    STRONG_TIMEOUT)
+            except (Exception, asyncio.TimeoutError) as exc:  # noqa: BLE001
+                # Зависли или исчерпаны на всех ключах — 10 минут не тратим на них время, отвечают облегчённые.
+                STRONG_OFF[0] = time.time() + 600
+                log.info("сильные модели не ответили (%s) — 10 минут отвечают облегчённые", str(exc)[:80] or type(exc).__name__)
+                response = None
         try:
-            response, model = await _request(CHAT_MODELS, "ub_chat", [gemini_client.user_part(text)], cfg=cfg,
-                                             timeout=30)
+            if response is None:
+                if not lite_models:
+                    raise RuntimeError("сильные Gemini не ответили, а облегчённые выключены")
+                response, model = await _request(lite_models, "ub_chat", [gemini_client.user_part(text)], cfg=cfg,
+                                                 timeout=30)
         except Exception as exc:  # noqa: BLE001
+            for eid in post:   # сторонние провайдеры, стоящие в очереди после Gemini
+                got_alt = await chain_call(eid, system, text)
+                if got_alt:
+                    live, model = got_alt
+                    break
+            if live is not None:
+                log.warning("Gemini не ответил (%s) — ответил %s", str(exc)[:80] or type(exc).__name__, model)
+                break
             # Обычные модели зависли или все отдали 503 — запасной путь через Live API:
             # у него своя квота и свои серверы.
             log.warning("обычные модели не ответили (%s) — пробую %s", str(exc)[:80] or type(exc).__name__, LIVE_MODEL)
@@ -3598,7 +4072,7 @@ def misclick(text: str) -> str:
 
 EMOJI_ONLY = re.compile(r"^[\W_]+$")
 # Всё, что осталось от разметки после разбора («REACT: 🤣 😁», «MOOD: 3 (так себе)», «SKIP»).
-SERVICE_LINE = re.compile(r"^\s*(?:(?:MOOD|REACT|GIF|IMG|STICKER|SOUND|VOICE|RULE|TO|DRAW|YT|REPOST)\s*:.*|SKIP\W*)$", re.IGNORECASE | re.MULTILINE)
+SERVICE_LINE = re.compile(r"^\s*(?:(?:MOOD|REACT|GIF|IMG|STICKER|SOUND|VOICE|CALL|RULE|TO|DRAW|YT|REPOST)\s*:.*|SKIP\W*)$", re.IGNORECASE | re.MULTILINE)
 
 
 # ---------- ссылки на YouTube в тему (style → "youtube": true) ----------
@@ -3893,6 +4367,79 @@ VOICE_LINE = re.compile(r"^\s*VOICE:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
 VOICE_PER_HOUR = int(os.getenv("USERBOT_VOICE_PER_HOUR", "6"))  # голосовых по своей инициативе в час на чат
 
 
+# ---------- звонки: бот набирает человека в Telegram и говорит голосом ----------
+# Только тем, кого он слушается (хозяин, владелец): чужим людям бот не звонит. Сам разговор односторонний:
+# дозвонился — проговорил фразу — положил трубку.
+CALLS_ON = os.getenv("USERBOT_CALLS", "1") == "1"
+CALLS_PER_HOUR = int(os.getenv("USERBOT_CALLS_PER_HOUR", "4"))
+CALL_RING = int(os.getenv("USERBOT_CALL_RING", "45"))          # сколько секунд ждать, пока возьмут трубку
+CALL_LINE = re.compile(r"^\s*CALL:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
+CALL_WORDS = re.compile(r"звон|набер[иё]|набрать|разбуд|будильник|\bвызов", re.IGNORECASE)
+CALL_NOTE = ("\n\nТы умеешь звонить ему в Telegram. Если он просит позвонить, набрать его или разбудить звонком ПРЯМО "
+             "СЕЙЧАС — добавь отдельной строкой `CALL: что сказать голосом` (одна-три короткие фразы, без эмодзи), а в "
+             "тексте коротко скажи, что звонишь. Позвонить позже или утром (будильник) — это отложенное сообщение, "
+             "текст которого начинается с «CALL: …». Без его просьбы не звони.")
+_calls: dict = {"app": None, "times": deque(), "busy": False}
+
+
+def split_call(answer: str) -> tuple[str, str | None]:
+    m = CALL_LINE.search(answer)
+    if not m:
+        return answer, None
+    return CALL_LINE.sub("", answer).strip(), m.group(1).strip().strip('"«»')[:300] or None
+
+
+async def phone_call(c, user_id: int, text: str, voice: str = "") -> tuple[bool, str]:
+    """Звонит человеку и проговаривает text. (получилось, причина отказа)."""
+    if not CALLS_ON:
+        return False, "звонки выключены"
+    now = time.time()
+    while _calls["times"] and now - _calls["times"][0] > 3600:
+        _calls["times"].popleft()
+    if len(_calls["times"]) >= CALLS_PER_HOUR:
+        return False, "слишком много звонков за час"
+    if _calls["busy"]:
+        return False, "уже идёт другой звонок"
+    made = await tts_ogg(text, voice)
+    if not made:
+        return False, "голос записать не получилось"
+    path, seconds = made
+    _calls["busy"] = True
+    _calls["times"].append(now)
+    try:
+        from pytgcalls import PyTgCalls
+        from pytgcalls.types import CallConfig, MediaStream
+        if _calls["app"] is None:
+            app = PyTgCalls(c)
+            await app.start()
+            _calls["app"] = app
+        app = _calls["app"]
+        try:
+            await app.play(user_id, MediaStream(path, video_flags=MediaStream.Flags.IGNORE), config=CallConfig(timeout=CALL_RING))
+        except Exception as exc:  # noqa: BLE001
+            why = str(exc) or type(exc).__name__
+            low = why.lower() + type(exc).__name__.lower()
+            reason = ("не взял трубку" if "timeout" in low or "timed" in low else
+                      "сбросил звонок" if "declin" in low or "discard" in low or "reject" in low else
+                      "занято" if "busy" in low else
+                      "у него запрещены звонки от меня" if "privacy" in low else f"не соединилось ({why[:80]})")
+            return False, reason
+        await asyncio.sleep(seconds + 2)   # договорить — и положить трубку
+        try:
+            await app.leave_call(user_id)
+        except Exception:  # noqa: BLE001 — он мог положить трубку сам
+            pass
+        return True, ""
+    except Exception as exc:  # noqa: BLE001
+        return False, f"звонок не вышел ({str(exc)[:100] or type(exc).__name__})"
+    finally:
+        _calls["busy"] = False
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def split_voice(answer: str) -> tuple[str, str | None]:
     """Отделяет строку «VOICE: что сказать» — модель решила ответить голосовым (её попросили по смыслу)."""
     m = VOICE_LINE.search(answer)
@@ -3966,6 +4513,14 @@ DRAW_PROMPT = """Ты рисуешь шуточную картинку для г
 Когда картинка сохранена, ответь одним словом: готово."""
 
 
+DRAW_FLUX = os.getenv("USERBOT_DRAW_FLUX", "1") == "1"
+SELF_LOOK = os.getenv("USERBOT_LOOK", "").strip()   # как выглядит сам бот — чтобы на картинках он был похож на себя
+FLUX_PROMPT = ("Ты пишешь описание картинки для нейросети-художника. Тебе дают, что нарисовать (по-русски) и кусок чата "
+               "для контекста. Верни ТОЛЬКО описание на английском, одним абзацем до 80 слов: кто или что изображено, "
+               "поза и выражение, стиль (anime, cartoon, sticker, photo…), фон, цвета. Людей из чата не изображай "
+               "узнаваемо — рисуй персонажа или образ. Без надписей на картинке, без обнажёнки и жестокости.")
+
+
 def split_draw(answer: str) -> tuple[str, str | None]:
     """Отделяет строку «DRAW: что нарисовать» от текста ответа."""
     m = DRAW_LINE.search(answer)
@@ -3977,6 +4532,34 @@ def split_draw(answer: str) -> tuple[str, str | None]:
 async def draw_picture(what: str, ctx: str) -> list:
     """Рисует картинку кодом в песочнице: у модели только run_python. Возвращает созданные файлы."""
     import tools
+    # То, что надо именно нарисовать (персонаж, сцена, мем без точного текста), рисует нейросеть FLUX;
+    # грамоты, таблички и всё, где важна надпись, — по-прежнему кодом: буквы FLUX пишет плохо.
+    if tools.nvidia_keys() and DRAW_FLUX:
+        try:
+            got = await quick_decide(f"Что нарисовать: {what}", {"text": (
+                "Главное на этой картинке — точный текст или надписи: грамота, диплом, сертификат, табличка, медаль "
+                "с надписью, открытка с текстом, мем с подписью, список, таблица, график? «Нет» — если это рисунок "
+                "персонажа, животного, человека, сцены или предмета, где надписи не главное.")})
+            if got and got.get("text", 1) < 0.5:
+                en = await nvidia_text(FLUX_PROMPT, f"Что нарисовать: {what}"
+                                       + (f"\n\nКак выглядит «Я» (если на картинке нужна она сама): {SELF_LOOK}" if SELF_LOOK else "")
+                                       + f"\n\nО чём шла речь в чате:\n{ctx[-1500:]}", force=True)
+                prompt = (en[0] if en else what).strip().strip('"')[:1200]
+                log.info("рисунок: FLUX по описанию %r", prompt[:150])
+                raw = await tools.flux_image(prompt)
+                if raw:
+                    bad = await gemini_client.decide("Оцени эту картинку.", MEDIA_QUESTIONS, image=(raw, "image/jpeg"))
+                    if bad and max(bad.values()) >= MEDIA_QUICK_BAD:
+                        log.warning("рисунок: FLUX — картинка не прошла проверку (%s), не отправляю",
+                                    {k: round(v, 2) for k, v in bad.items()})
+                        return []
+                    wd = tools.FILES_DIR / f"run_{time.time_ns()}"
+                    wd.mkdir(parents=True, exist_ok=True)
+                    (wd / "image.jpg").write_bytes(raw)
+                    return [{"path": wd / "image.jpg", "name": "image.jpg", "size": len(raw)}]
+                log.info("рисунок: FLUX не ответил — рисую кодом")
+        except Exception as exc:  # noqa: BLE001
+            log.info("рисунок: FLUX не вышел (%s) — рисую кодом", str(exc)[:100] or type(exc).__name__)
     decl = [d for d in tools.DECLARATIONS if (d.get("name") if isinstance(d, dict) else getattr(d, "name", "")) == "run_python"]
     cfg = types.GenerateContentConfig(
         system_instruction=DRAW_PROMPT, tools=[types.Tool(function_declarations=decl)],
@@ -4835,7 +5418,8 @@ async def serve_group(c: TelegramClient, me, group: str):
                     media_n[k] += 1
             note_sticker(r)
         t = r["text"].strip().replace("\n", " ")
-        if r["sender_id"] != me.id and not is_bot(r) and 1 <= len(t.split()) <= 15:
+        if r["sender_id"] != me.id and not is_bot(r) and 1 <= len(t.split()) <= 15 \
+                and "http" not in t and not re.fullmatch(r"[@/]\S+", t):
             samples.append(t)
 
     # Как часто люди тут отвечают гифкой / картинкой — модели как справка,
@@ -4921,7 +5505,7 @@ async def serve_group(c: TelegramClient, me, group: str):
         kind = ("стикером (STICKER: эмодзи из списка)" if stickers and roll < 0.5
                 else "звуком-мемом (SOUND: запрос)" if roll < 0.7 else "гифкой (GIF: запрос)")
         return (f"\nВ этот раз ответь {kind} вместо текста — если тебе написали шутку, эмоцию, подкол "
-                "или болтовню. Если это вопрос по делу — отвечай словами как обычно.")
+                "или болтовню. Если это вопрос по делу, просьба или поручение — отвечай словами и делай, что просят.")
 
     lengths = [len(t.split()) for t in samples] or [5]
     names: dict[int, str] = {}  # id автора -> как он подписан, из недавней истории
@@ -5088,7 +5672,7 @@ async def serve_group(c: TelegramClient, me, group: str):
                 if len(best) >= 6:
                     break
         head = "Как люди в этом чате отвечали на похожие сообщения"
-        if len(best) < 3 and good_pairs:
+        if False and len(best) < 3 and good_pairs:   # случайные пары учили отвечать невпопад — только похожие
             # похожих мало — добираем живыми ответами, после которых разговор продолжился
             for a, b in random.sample(good_pairs, min(12, len(good_pairs))):
                 if b.lower() not in seen_b and len(best) < 8:
@@ -5107,7 +5691,7 @@ async def serve_group(c: TelegramClient, me, group: str):
         каждый раз выдаёт аккуратную фразу в 5–8 слов, а люди в трети случаев пишут 1–3 слова."""
         if long_now[0]:
             return (f"В этот раз можно развёрнуто — 2–4 предложения (до {LONG_WORDS} слов), если есть что сказать; "
-                    "живым разговорным языком, без канцелярита.\n")
+                    "живым разговорным языком, без канцелярита. Это важнее слов «коротко, одна фраза» в роли.\n")
         n = random.choice(lengths)
         if n <= 2:
             return ("В этот раз ответь совсем коротко, в одно-два слова (если это не вопрос по делу, где нужен "
@@ -5119,7 +5703,7 @@ async def serve_group(c: TelegramClient, me, group: str):
         return f"В этот раз примерно {min(n, max_words)} слов.\n"
 
     def style_hint() -> str:
-        pick = random.sample(samples, min(25, len(samples)))
+        pick = random.Random(int(time.time() // 3600)).sample(samples, min(15, len(samples)))   # час одни и те же: кэш
         return (f"Этот чат называется «{title}». Говори о том, чем живёт именно он; темы из других чатов "
                 f"(другие игры, другие книги) сюда сам не приноси.\n\n"
                 f"Как пишут в этом чате (случайные реальные сообщения, НЕ отвечай на них, "
@@ -5277,7 +5861,23 @@ async def serve_group(c: TelegramClient, me, group: str):
         for t in own:
             for w in stems(t):
                 n[w] = n.get(w, 0) + 1
-        return {w: k for w, k in n.items() if k >= 2 and w not in common}
+        return {w: k for w, k in n.items() if k >= 2 and w not in common and w not in role_stems()}
+
+    _role_st = [0.0, frozenset()]
+
+    def role_stems() -> frozenset:
+        """Слова роли, персоны и правил чата («хозяин», «кошечка», «мур») — её суть, а не слова-паразиты:
+        запрещать их как «затёртые» значило спорить с самой ролью."""
+        if time.time() - _role_st[0] > 600:
+            try:
+                txt = (ROLES_FILE.read_text(encoding="utf-8") if ROLES_FILE.exists() else "") + CAT_ROLE + \
+                    (PERSONA_FILE.read_text(encoding="utf-8") if PERSONA_FILE.exists() else "") + ME.get("name", "") + \
+                    " ".join(r["text"] for r in rules_load(chat))
+                _role_st[1] = frozenset(stems(txt))
+            except Exception:  # noqa: BLE001
+                pass
+            _role_st[0] = time.time()
+        return _role_st[1]
 
     catch = {"words": [], "at": 0.0}
 
@@ -5435,7 +6035,10 @@ async def serve_group(c: TelegramClient, me, group: str):
             log.warning("%s: сообщения человека из базы не прочитаны: %s", title, exc)
             return ""
         lines = []
+        shown = {x["id"] for x in list(topic_view(feed))[-LIVE_LINES:]}   # это модель и так видит в ленте
         for r in rows:
+            if r["id"] in shown:
+                continue
             body = " ".join(filter(None, [re.sub(r":.*\]$", "]", r["media"], flags=re.S), r["text"]])).replace("\n", " ")
             if body:
                 lines.append(f"{r['date'][5:16].replace('T', ' ')} {body[:220]}")
@@ -5476,12 +6079,14 @@ async def serve_group(c: TelegramClient, me, group: str):
                 have.add(r["id"])
         chain.sort(key=lambda r: r["id"])
         chain = chain[-THREAD_LINES:]
+        # То, что и так видно в ленте ниже, второй раз не шлём (в разговоре один на один это была почти вся нить).
+        shown = {x["id"] for x in list(topic_view(feed))[-LIVE_LINES:]}
+        chain = [r for r in chain if r["id"] not in shown]
         if len(chain) < 2:
             return ""
         lines = "\n".join(f"{r['date'][11:16]} {_line(r, me.id)}" for r in chain)
-        return ("\n\nВаш с ним разговор по порядку, за последние сутки (время UTC; держи нить: помни, что ты сам "
-                "уже сказал, не противоречь себе и не повторяйся; последнее его сообщение понимай в связке с "
-                "предыдущими):\n" + soften(lines))
+        return ("\n\nВаш с ним разговор до того, что видно в ленте, по порядку, за последние сутки (время UTC; держи "
+                "нить: помни, что ты сам уже сказал, не противоречь себе и не повторяйся):\n" + soften(lines))
 
     def can_send() -> bool:
         now = time.time()
@@ -5700,7 +6305,7 @@ async def serve_group(c: TelegramClient, me, group: str):
         ctx = "\n".join(_line(r, me.id) for r in list(feed)[-8:])
         files: list = []
         try:
-            files = await asyncio.wait_for(draw_picture(what, ctx), 300)
+            files = await asyncio.wait_for(draw_picture(what, ctx), 480)
             pics = [f for f in files if str(f["name"]).lower().endswith(DRAW_PICS)]
             if not pics:
                 log.info("%s: рисунок «%s» — картинка не получилась", title, what[:60])
@@ -5903,6 +6508,21 @@ async def serve_group(c: TelegramClient, me, group: str):
                "schedule_message": schedule_message, "list_scheduled": list_scheduled, "cancel_scheduled": cancel_scheduled}
         return {k: (CHAT_TOOL_DECL[k], fn) for k, fn in fns.items()}
 
+    async def call_job(uid: int, name: str, text: str, role: str = "", reply_to: int | None = None) -> None:
+        """Звонок человеку; не дозвонился — коротко говорит об этом в чате."""
+        log.info("%s: звоню %s: %r", title, name, text[:80])
+        ok, why = await phone_call(c, uid, text, TTS_VOICE_FEM if role else "")
+        if ok:
+            log.info("%s: дозвонился до %s и сказал: %r", title, name, text[:80])
+            return
+        log.info("%s: звонок %s не удался: %s", title, name, why)
+        try:
+            line = await persona_line(role, f"Ты только что звонила хозяину в Telegram, но не вышло: {why}. Скажи ему "
+                                            "об этом одной короткой фразой.", f"Не дозвонилась: {why}")
+            await say(line, reply_to)
+        except Exception:  # noqa: BLE001
+            pass
+
     async def plans_loop() -> None:
         while True:
             await asyncio.sleep(30)
@@ -5916,9 +6536,17 @@ async def serve_group(c: TelegramClient, me, group: str):
                 try:
                     if topics is not None:
                         TOPIC.set(None)
+                    cm = CALL_LINE.match(p["text"])
+                    if cm and p.get("by_id") and (p["by_id"] in OWNER_IDS or p["by_id"] in obey_ids):
+                        # «CALL: …» в плане — звонок тому, кто его поставил (будильник), а не сообщение в чат
+                        spawn(call_job(p["by_id"], p.get("by") or "?", cm.group(1), role_for(p["by_id"]) or ""))
+                        log.info("%s: план #%s — звонок %s", title, p["id"], p.get("by"))
+                        raise StopIteration
                     m = await c.send_message(entity, p["text"][:4000], reply_to=p.get("reply_to"), parse_mode=None)
                     record_sent(m, p["text"])
                     log.info("%s: план #%s выполнен: %r", title, p["id"], p["text"][:80])
+                except StopIteration:
+                    pass
                 except Exception as exc:  # noqa: BLE001
                     log.warning("%s: план #%s не отправился: %s", title, p["id"], str(exc)[:100])
                 changed = True
@@ -6353,6 +6981,35 @@ async def serve_group(c: TelegramClient, me, group: str):
 
     event_times: deque = deque()
 
+    async def duel_event(rec: dict, msg) -> None:
+        """Дуэли Iris: вызов принимаем, в свой черёд стреляем — командой, отдельным сообщением и сразу
+        (на ход даётся 2 минуты). Раньше бот ходил, только когда его спрашивали «что делаешь?»."""
+        text = rec["text"].replace("\u206c", "")
+        names = [n for n in dict.fromkeys([ME.get("name") or ""] + [x.get("name", "") for x in ME["past"]]) if n]
+        mine = lambda part: any(n.lower() in part.lower() for n in names)  # noqa: E731
+        cmd = ""
+        m = re.search(r"^(.*?),\s*минуточку внимания.*?вызывает Вас на дуэль", text, re.S | re.I)
+        if m and mine(m.group(1)):
+            cmd = "Дуэль да"
+        m = re.search(r"(?:Право первого выстрела предоставляется|Теперь черёд)\s+(.+?)(?:\s+делать выстрел|\n|$)", text, re.I)
+        if m and mine(m.group(1)):
+            cmd = "Выстрел"
+        if not cmd:
+            return
+        key = (cmd, msg.id)
+        if key in duel_done:
+            return
+        duel_done.append(key)
+        await asyncio.sleep(random.uniform(2.5, 6))
+        try:
+            sent = await c.send_message(entity, cmd, reply_to=msg.id, parse_mode=None)
+            record_sent(sent)
+            log.info("%s: дуэль — %r в ответ на #%s", title, cmd, msg.id)
+        except Exception as exc:  # noqa: BLE001
+            log.info("%s: дуэль — команда %r не ушла: %s", title, cmd, str(exc)[:80])
+
+    duel_done: deque = deque(maxlen=50)
+
     async def rule_event(rec: dict) -> None:
         """Сообщение бота-модератора как событие: если какое-то правило чата требует на него отреагировать — делает."""
         if wipe.busy():
@@ -6444,6 +7101,38 @@ async def serve_group(c: TelegramClient, me, group: str):
                 pass
         return people_cache["list"]
 
+    async def retarget(text: str, msg_id: int) -> dict | None:
+        """Кому на самом деле адресован черновик: если не автору msg_id, а другому недавнему собеседнику —
+        его последнее сообщение. None — оставить как есть (или классификатор не ответил)."""
+        cur = find_msg(msg_id)
+        rows = [r for r in list(topic_view(feed))[-14:]]
+        if not cur or cur.get("sender_id") == me.id:
+            return None
+        last: dict = {}
+        for r in rows:
+            if r.get("sender_id") and r["sender_id"] != me.id and not is_bot(r):
+                last[r["sender_id"]] = r
+        last.setdefault(cur["sender_id"], cur)
+        if len(last) < 2:
+            return None
+        sids = [cur["sender_id"]] + [x for x in reversed(list(last)) if x != cur["sender_id"]][:3]
+        q = {f"p{i}": (f"Черновик следующей реплики «Я» обращён именно к участнику «{last[x]['name']}»: отвечает на его "
+                       "слова, говорит с ним на «ты»? «Нет» — если он обращён к другому участнику, а этого лишь упоминает.")
+             for i, x in enumerate(sids)}
+        # Кого «Я» зовёт хозяином: без этого «…хозяин мур» классификатор приписывал последнему написавшему.
+        masters = [last[x]["name"] for x in sids if x in obey_ids]
+        note = (f"\n\n«Хозяин», «господин» в репликах «Я» — это {', '.join(masters)}." if masters else "")
+        got = await quick_decide("Лента чата:\n" + "\n".join(_line(r, me.id) for r in rows)[-3000:] + note
+                                 + f"\n\nЧерновик следующей реплики «Я»:\n{text}", q)
+        if not got:
+            return None
+        best = max(range(len(sids)), key=lambda i: got.get(f"p{i}", 0))
+        log.info("%s: кому адресован черновик: %s", title,
+                 ", ".join(f"{last[x]['name'][:20]} {got.get(f'p{i}', 0):.2f}" for i, x in enumerate(sids)))
+        if best and got.get(f"p{best}", 0) >= 0.8 and got.get("p0", 0) <= 0.2:
+            return last[sids[best]]
+        return None
+
     def repost_hint(target: dict, asked: bool) -> str:
         """Чем можно поделиться: сообщения с медиа из истории чата (сначала — этого человека). Всегда — подсказка про
         REPOST для того, что видно в ленте; полный список — когда просят что-то прислать или показать."""
@@ -6452,10 +7141,9 @@ async def serve_group(c: TelegramClient, me, group: str):
                  "нашла/не нашёл. Не обещай «ищу», «щас найду»: искать потом ты не будешь." if asked else "") +
                 "\n\n«Пришли», «скинь», «покажи», «перешли» — для тебя одно и то же: переслать. Переслать в чат то, что уже было в этом чате (фото, видео, стикер, гифку, голосовое, текст — хоть "
                 "своё, хоть чужое), можно строкой `REPOST: #номер` (до 5 номеров через пробел): уйдёт копией, без «переслано "
-                "от». Номера — из ленты или из списка ниже." + (" Не придумывай номера." if asked else
-                " Делай это когда сама захочешь, как человек, который к слову скидывает старую картинку, мем, стикер или "
-                "чьё-то сообщение («а помнишь…», «вот же ты сам кидал»): к месту и нечасто, не в каждом ответе. Не "
-                "придумывай номера."))
+                "от». Номера — из ленты или из списка ниже. Не придумывай номера." if asked else
+                "\n\nПереслать в чат то, что тут уже было (фото, гифку, стикер, голосовое, чьё-то сообщение), можно строкой "
+                "`REPOST: #номер` — номер из ленты или из списка ниже. Только к месту и нечасто; номера не придумывай.")
         # Вся история, а не только последние дни: медиа этого человека за всё время, найденное по словам просьбы
         # (описания картинок лежат в базе вместе с текстом) и немного свежего от остальных.
         sid = target.get("sender_id")
@@ -6465,16 +7153,17 @@ async def serve_group(c: TelegramClient, me, group: str):
                 words = [w for w in re.findall(r"[^\W\d_]{4,}", (target.get("text") or "").lower()) if w[:5] not in common][:6]
                 if words:
                     for x in ubdb.search(" ".join(words), chat=chat, limit=40, any_word=True):
-                        if x.get("media") and len(rows) < 8:
+                        if x.get("media") and len(rows) < 2:
                             rows.setdefault(x["id"], x)
                 for x in reversed(ubdb.tail(chat, 300)):
-                    if x.get("media") and len(rows) < 20:
+                    # без описания («[гифка]») и «размытый скриншот» модели ни о чём не говорят
+                    if x.get("media") and len(rows) < 5 and ":" in x["media"] and "размыт" not in x["media"]:
                         rows.setdefault(x["id"], x)
             except Exception:  # noqa: BLE001
                 return note
             rows = sorted((r for r in rows.values() if r.get("sender_id") and not is_bot(r)), key=lambda r: r["id"])
             return note + ("\nЧто есть в истории чата:\n" + "\n".join(
-                f"{r['date'][:10]} {_line(r, me.id)}"[:200] for r in rows) if rows else "")
+                f"{r['date'][:10]} {_line(r, me.id)}"[:140] for r in rows) if rows else "")
         try:
             cur = ubdb.db().execute(
                 "SELECT id, date, sender_id, name, text, media, reply_to FROM messages WHERE chat = ? AND sender_id = ? "
@@ -6561,19 +7250,32 @@ async def serve_group(c: TelegramClient, me, group: str):
         if decided is None:
             decided = await wants_tools(said, ctx) if tools_auto else None
         # Решить не удалось (фильтр, сбой) или в чате старый режим — прежний классификатор «задача или болтовня».
-        task, minutes = decided if decided is not None else await is_task(said, ctx)
-        if not task and TASK_FORCE.search(said):  # явную просьбу изготовить что-то не пропускаем
-            task, minutes = True, 1.0
+        full = can_assist(sid)   # помощник включён этому человеку галочкой (или он хозяин)
+        if full:
+            task, minutes = decided if decided is not None else await is_task(said, ctx)
+            if not task and TASK_FORCE.search(said):  # явную просьбу изготовить что-то не пропускаем
+                task, minutes = True, 1.0
+        else:
+            # Админ чата или «доверенный» без галочки помощника: найти в интернете, написать код, сделать файл
+            # ему не положено — только поручения по самому чату (ниже).
+            task, minutes = False, 0.0
+        ASSIST_FULL.set(full)
         if not task and complies(sid):
             # Админ (или тот, чьи поручения выполняем) даёт поручение — это задача помощника, даже короткое.
             got = await quick_decide(said, {"cmd": "Автор даёт поручение или команду: что-то написать (себе или кому-то), "
-                                                  "сделать, найти в истории чата, посчитать, напомнить или запланировать?"})
-            if got and got.get("cmd", 0) >= 0.8:   # «слушай команду», «молодец» — не поручения
+                                                  "сделать, найти в истории чата, посчитать, напомнить или запланировать?",
+                                            "tools": CMD_TOOLS_Q if full else CMD_CHAT_Q})
+            # «Скажи / прикажи / ответь ему» выполняет обычный ответ: он быстрый, в манере и умеет адресовать реплику
+            # другому. Помощник — только когда нужны инструменты (история, отложенные сообщения, модерация, файлы).
+            if got and got.get("cmd", 0) >= 0.8 and got.get("tools", 0) >= 0.5:
                 task, minutes = True, 0.5
-                log.info("%s: поручение от %s (%.2f) — как задача помощника", title, target["name"], got["cmd"])
+                log.info("%s: поручение от %s (%.2f, инструменты %.2f) — как задача помощника", title, target["name"],
+                         got["cmd"], got.get("tools", 0))
+            elif got and got.get("cmd", 0) >= 0.8:
+                log.info("%s: поручение от %s (%.2f) — хватит реплики, отвечаю как обычно", title, target["name"], got["cmd"])
         if VIDEO_WORD.search(said) and task:
             minutes = max(minutes, 2.0)
-        if not task and len(said.split()) <= 5 and (TASK_AGAIN.search(said) or TASK_ASK.search(said)):
+        if not task and full and len(said.split()) <= 5 and (TASK_AGAIN.search(said) or TASK_ASK.search(said)):
             # Подтверждение или «ну что там?», а задачи в работе нет: ищем его недавнюю явную просьбу,
             # которая не была выполнена (не запустилась, слетела при перезапуске, отклонена фильтром).
             cutoff = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
@@ -7024,6 +7726,7 @@ async def serve_group(c: TelegramClient, me, group: str):
             as_voice = False
             to_id = None
             to_other = False
+            call_text = None
             limit = max_words
             started = time.time()
             _tgt = find_msg(getattr(event, "id", None)) if key not in ("react", "own") else None
@@ -7035,6 +7738,12 @@ async def serve_group(c: TelegramClient, me, group: str):
             if owner_took(event, direct, started):
                 log.info("%s: на #%s владелец уже ответил сам — молчу", title, getattr(event, "id", "?"))
                 return
+            # Сначала убедиться, что он договорил, и только потом звать модель. Раньше было наоборот: ответ
+            # сочинялся сразу, потом бот ждал, пока собеседник допечатает, и выбрасывал готовое — каждый
+            # девятый ответ был оплачен зря.
+            if WAIT_SERIES and direct and not key.startswith("voice"):
+                await asyncio.sleep(SERIES_PAUSE)
+                await wait_typing(getattr(event, "sender_id", None), 10)
             if WAIT_SERIES and direct and latest_direct.get(getattr(event, "sender_id", None), event.id) != event.id:
                 log.info("%s: #%s устарело ещё до ответа — отвечу на следующее", title, event.id)
                 return
@@ -7108,11 +7817,20 @@ async def serve_group(c: TelegramClient, me, group: str):
                     yt_times.popleft()
                 if len(yt_times) < YT_PER_HOUR:
                     reason += YT_NOTE
+            if CALLS_ON and direct and target and (obey or target["sender_id"] in OWNER_IDS) \
+                    and CALL_WORDS.search(target.get("text") or ""):
+                reason += CALL_NOTE
             if comply and direct:
                 reason += COMPLY.format(who="админ этого чата" if target["sender_id"] in chat_admins
                                         else "человек, чьи поручения ты выполняешь")
             if (role or obey or comply) and direct:
-                reason += TO_NOTE
+                said_t = target.get("text") or ""
+                rep_to = find_msg(target.get("reply_to")) if target.get("reply_to") else None
+                if RELAY_CMD.search(strip_call(said_t)) or "@" in said_t or CMD_WORDS.search(said_t) \
+                        or (rep_to and rep_to.get("sender_id") != me.id):
+                    reason += TO_NOTE
+                if CMD_WORDS.search(said_t) or any(CMD_WORDS.search(r["text"]) for r in rules_load(chat)):
+                    reason += CMD_NOTE
             # Отметить кого-то через @ можно по просьбе хозяина и тех, чьи поручения бот выполняет (админы чата и т. п.).
             pings_ok = obey or comply or PINGS_ALL or (PINGS_OWNER and bool(target and target["sender_id"] in OWNER_IDS))
             if pings_ok and not obey and direct:
@@ -7151,8 +7869,10 @@ async def serve_group(c: TelegramClient, me, group: str):
             if target:   # пересылать можно всегда, когда хочется, — не только по просьбе
                 reason += droppable(repost_hint(target, bool(REPOST_ASK.search(target.get("text") or ""))), 1)
             helped = bool(target and (can_assist(target["sender_id"]) or comply))
-            if (obey or helped) and direct:
-                running = jobs.get(target["sender_id"])
+            running = jobs.get(target["sender_id"]) if target else None
+            if (obey or helped) and direct and ((running and not running["task"].done()) or re.search(
+                    r"видео|ролик|файл|готов|сделал|доделал|груз|результат|задач|монтир|скачал|где\b|когда\b",
+                    target.get("text") or "", re.I)):
                 reason += ("\n\nПо факту: сейчас ты НЕ выполняешь для него никакой задачи — ничего не записывается, не "
                            "монтируется, не грузится и не отправляется. Не говори, что что-то «уже делаешь», «грузится» "
                            "или «летит файл». Если он спрашивает про видео, файл или результат, которого нет, — честно "
@@ -7181,6 +7901,7 @@ async def serve_group(c: TelegramClient, me, group: str):
                 # Теперь ждём 45 и человеку, который обратился, пробуем ещё раз.
                 for retry in range(2):
                     try:
+                        ASK_CTX.set({"strong": bool(direct), "loose": bool(loose)})
                         answer = await ask(feed, me.id, reason, style_hint(), fix, ("" if role or not PHASES_ON else phase.hint() + "\n\n") + mood.hint(attitude_tone(target["sender_id"] if target else None)) + dip_hint(feed, me.id),
                                            people_hint(feed, me.id, chat))
                         break
@@ -7224,6 +7945,8 @@ async def serve_group(c: TelegramClient, me, group: str):
                 # Модель строку TO могла и не написать: саму просьбу «обругай такого-то» узнаём по словам.
                 if not to_id and (role or obey or comply) and direct and target and RELAY_CMD.search(strip_call(target.get("text", ""))):
                     to_other = True
+                answer, got_call = split_call(answer)
+                call_text = got_call or call_text
                 answer, reposts = split_repost(answer)   # до голосового и служебных строк: иначе номера теряются
                 answer, vtext = split_voice(answer)
                 as_voice = False
@@ -7259,7 +7982,8 @@ async def serve_group(c: TelegramClient, me, group: str):
                 # 1) длина: нейросеть пишет длиннее людей — режем на корню.
                 words = len(text.split())
                 rut = sorted(w for w, k in worn().items() if k >= 3 and w in stems(text))
-                stub = "" if role or key.startswith("voice") or not REWRITE else stub_problem(
+                cmd = any(BOT_CMD.match(x) for x in text.split("\n") if x.strip())
+                stub = "" if cmd or role or key.startswith("voice") or not REWRITE else stub_problem(
                     text, list(own)[-30:], bool(target and QUESTION.search(target.get("text", ""))))
                 if stub:
                     if attempt == 1:
@@ -7272,12 +7996,12 @@ async def serve_group(c: TelegramClient, me, group: str):
                         return
                     problem = (stub + ". Зацепись за конкретное в его сообщении: слово, факт, противоречие — "
                                "и ответь именно на это, другими словами и с другим началом")
-                elif REWRITE and PATHOS.search(text) and not role:
+                elif REWRITE and PATHOS.search(text) and not role and not cmd:
                     problem = ("пафос и поучения: так ты больше не пишешь. Скажи то же по-простому, как обычный "
                                "участник этого чата, без громких слов и без советов, как человеку жить")
-                elif REWRITE and LEN_CHECK and words > limit:
+                elif REWRITE and LEN_CHECK and words > limit and not cmd:
                     problem = f"слишком длинно: {words} слов, а тут пишут {avg_words:.0f}"
-                elif REWRITE and rut and attempt == 0:
+                elif REWRITE and rut and attempt == 0 and not cmd:
                     problem = ("ты повторяешься: слова на «" + "», «".join(rut) + "» у тебя уже были несколько раз "
                                "подряд. Скажи другое и без этих слов")
                 else:
@@ -7360,7 +8084,11 @@ async def serve_group(c: TelegramClient, me, group: str):
                     missed.pop(getattr(event, "sender_id", None), None)
                     link_reaction(event.id)  # ответил реакцией — после перезапуска не повторять
                 return
-            if (key.startswith("voice") or as_voice) and text:
+            # Команда боту чата (Iris): одним сообщением, как есть — без голоса, разбивки и
+            # опечаток. «Наградить 1» и описание отдельными сообщениями Iris не понимает.
+            text, cmds = split_cmds(text) if text else (text, [])
+            is_cmd = False
+            if (key.startswith("voice") or as_voice) and text and not is_cmd:
                 voice_times.append(time.time())
                 # Голосовое по просьбе: тот же проверенный текст, но вслух. Без опечаток и
                 # разбивки на два сообщения — их бы просто произнесло.
@@ -7389,7 +8117,7 @@ async def serve_group(c: TelegramClient, me, group: str):
                     parts[-1] = parts[-1] + " " + x
                 else:
                     parts.append(x)
-            if len(parts) >= 2 and random.random() < SPLIT_CHANCE:
+            if len(parts) >= 2 and not is_cmd and random.random() < SPLIT_CHANCE:
                 if len(parts) > SPLIT_MAX:
                     parts = parts[:SPLIT_MAX - 1] + [" ".join(parts[SPLIT_MAX - 1:])]
                 text, seconds = parts[0], [sloppy(x, 0) for x in parts[1:]]
@@ -7397,7 +8125,7 @@ async def serve_group(c: TelegramClient, me, group: str):
             # следом исправляется — «*слово».
             clean = sloppy(text, 0)
             text, fix_word, edit_to = clean, "", ""
-            if clean and random.random() < typo_rate:
+            if clean and not is_cmd and random.random() < typo_rate:
                 text = misclick(clean)
                 a, b = clean.split(), text.split()
                 diff = [x for x, y in zip(a, b) if x != y] if len(a) == len(b) else []
@@ -7422,11 +8150,31 @@ async def serve_group(c: TelegramClient, me, group: str):
                 if after <= 1 and random.random() < NO_REPLY_CHANCE:
                     reply_to = None
                     log.info("%s: отвечаю на #%s без цитаты", title, event.id)
+            # Реплика бывает адресована не автору сообщения, на которое бот «отвечает»: лента общая, и модель
+            # отвечает тому, с кем спорит (было: оскорбление для обидчика ушло ответом на сообщение хозяина).
+            # Быстрый классификатор говорит, кому она на самом деле, — цитируем сообщение этого человека.
+            # Только когда к боту не обращались: ответ тому, кто сам ему написал, почти всегда ему и адресован
+            # (а без этого условия «Конечно твоя хозяин» ушло не хозяину, а соседнему сообщению).
+            if reply_to and not to_id and text and RETARGET and not direct:
+                moved = await retarget(text, reply_to)
+                if moved:
+                    log.info("%s: реплика адресована не автору #%s, а %s — отвечаю на #%s: %r", title, reply_to,
+                             moved["name"], moved["id"], text[:80])
+                    reply_to = moved["id"]
             if text and not reply_to and (MOD_CMD.match(text) or any(
                     p.split("{")[0].strip() and text.lower().startswith(p.split("{")[0].strip().lower())
                     for p in mod["phrases"].values())):
                 reply_to = to_id or event.id   # «Варн» без ответа на сообщение Iris не поймёт
             sent = []
+            for k, (cmd_text, tid) in enumerate(cmds):
+                cand = find_msg(tid) if tid else None
+                rt = cand["id"] if cand and cand.get("sender_id") != me.id else (to_id or event.id)
+                await asyncio.sleep(random.uniform(2, 4) if k else max(0.5, 3 - (time.time() - started)))
+                try:
+                    sent.append(await c.send_message(entity, cmd_text[:4000], reply_to=rt, parse_mode=None))
+                    log.info("%s: команда боту чата на #%s: %r", title, rt, cmd_text[:80])
+                except Exception as exc:  # noqa: BLE001
+                    log.info("%s: команда не ушла (%s): %r", title, type(exc).__name__, cmd_text[:60])
             if text:
                 # Набор с телефона: 3–6 знаков в секунду. «Печатает…» горит с самого
                 # начала, так что время, которое думала модель, уже идёт в счёт набора —
@@ -7470,6 +8218,8 @@ async def serve_group(c: TelegramClient, me, group: str):
                         break
             if text and any(n.get("mode") == "drop" and not n.get("used") for n in notes_load(chat)):
                 spawn(notes_mark_used(chat, text + " " + " ".join(seconds)))
+            if call_text and direct and target and (obey or target["sender_id"] in OWNER_IDS):
+                spawn(call_job(target["sender_id"], target.get("name") or "?", call_text, role, event.id))
             if reposts:
                 got_ids = await repost(reposts, reply_to)
                 if got_ids:
@@ -7581,12 +8331,23 @@ async def serve_group(c: TelegramClient, me, group: str):
         elif event.cancel:
             typing_until.pop(uid, None)
 
+    albums: dict = {}   # grouped_id -> {"first": id первой картинки, "busy": сколько ещё распознаётся}
+
     @c.on(events.NewMessage(chats=entity))
     async def on_message(event) -> None:
         nonlocal last_free
         msg = event.message
         if msg.action:
             return
+        # Альбом (несколько картинок одним сообщением) Telegram присылает отдельными сообщениями с общим
+        # grouped_id. Отвечаем на него один раз — по первой картинке; остальные только читаем и запоминаем.
+        gid = getattr(msg, "grouped_id", None)
+        album = None
+        if gid and not msg.out:
+            album = albums.setdefault(gid, {"first": msg.id, "busy": 0})
+            album["busy"] += 1
+            while len(albums) > 40:
+                albums.pop(next(iter(albums)))
         CHAT_TOPICS.set(topics)   # обработчик события не наследует контекст serve_group — задаём сами (и None тоже)
         typing_until.pop(msg.sender_id, None)  # отправил — значит, уже не печатает
         # Имя автора — из памяти, если он уже писал: запрос к Telegram за каждым автором
@@ -7647,6 +8408,18 @@ async def serve_group(c: TelegramClient, me, group: str):
                     log.info("%s: голосовое #%s от %s: %s", title, msg.id, rec["name"], said[:120])
         ubdb.add(chat, rec)
         staff_seen(rec)
+        if album:
+            album["busy"] -= 1
+            if album["first"] != msg.id:
+                if mod["on"]:
+                    spawn(mod_watch(rec, msg))   # модерация смотрит каждую картинку альбома
+                log.info("%s: #%s — часть альбома, ответ будет один (на #%s)", title, msg.id, album["first"])
+                return
+            # Первая картинка: ждём, пока остальные распознаются, чтобы ответить на альбом целиком.
+            t0 = time.time()
+            await asyncio.sleep(1)
+            while album["busy"] > 0 and time.time() - t0 < 35:
+                await asyncio.sleep(0.5)
         if not is_bot(rec):
             since_people[0] += 1
             if since_people[0] >= PEOPLE_EVERY:
@@ -7803,6 +8576,8 @@ async def serve_group(c: TelegramClient, me, group: str):
             spawn(staff_event(rec, _mention_ids(msg)))
             if rules_load(chat):
                 spawn(rule_event(rec))
+        if DUELS and is_bot(rec) and not msg.out and rec["text"] and staff_bot(rec):
+            spawn(duel_event(rec, msg))
         if muted_bot(rec):
             return
         limited = True
@@ -7951,8 +8726,11 @@ async def serve_group(c: TelegramClient, me, group: str):
     # userbot_data/greet_<имя файла истории> — его проверяем каждые 10 секунд,
     # перезапуск не нужен.
     def greet() -> None:
-        recent = [r for r in list(feed)[-15:]
-                  if r["sender_id"] != me.id and r["text"].strip() and not is_bot(r)]
+        answered_ids = {r.get("reply_to") for r in feed if r["sender_id"] == me.id}
+        fresh_iso = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        recent = [r for r in list(feed)[-15:]   # на что уже отвечал — второй раз после перезапуска не отвечаем;
+                  if r["sender_id"] != me.id and r["text"].strip() and not is_bot(r) and r["id"] not in answered_ids
+                  and r["date"] >= fresh_iso]   # …и только свежее: ответ на реплику часовой давности выглядит странно
         if not recent:
             return
         target = random.choice(recent[-5:])

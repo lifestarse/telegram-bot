@@ -50,8 +50,9 @@ def _build_config(prompt: str) -> types.GenerateContentConfig:
     (WinError 1236). Цикл ведём сами в _tool_phase.
     """
     return types.GenerateContentConfig(
-        system_instruction=prompt,
-        tools=[types.Tool(function_declarations=DECLARATIONS)],
+        # Сам промпт об инструментах молчит: в режиме «ссылок» их список приклеивается здесь, одним блоком.
+        system_instruction=prompt + ("\n\n" + tools.catalog_text() if tools.TOOLS_MODE == "links" else ""),
+        tools=[types.Tool(function_declarations=tools.request_declarations())],
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         # Рассуждения на free tier достаются даром: они тратят токены в минуту
         # (250K — в переписке недостижимо), а не суточные запросы (их всего 20).
@@ -590,6 +591,7 @@ async def _request(
     contents: list[types.Content],
     ignore_cooldown: bool = False,
     cfg: types.GenerateContentConfig | None = None,
+    _waited: bool = False,
 ) -> tuple[types.GenerateContentResponse, str]:
     """Один запрос с перебором моделей и ключей. Возвращает ответ и имя модели."""
     apply_auto_models()
@@ -676,6 +678,13 @@ async def _request(
 
     if last_error is None and not any(key_alive(i) for i in range(len(_clients))):
         raise RuntimeError(f"Все модели ({phase}) недоступны: все ключи Gemini отключены Google")
+    if last_error is None and not _waited:
+        # Ни одного запроса не сделано: все пары «модель — ключ» пропущены (минутный лимит ключа выбран
+        # предыдущими запросами, модели на паузе после 503). Через несколько секунд окно освобождается —
+        # одна повторная попытка вместо мгновенного «недоступны» (из-за него бот молчал).
+        log.info("%s: все модели и ключи на паузе — жду 5 с и пробую ещё раз", phase)
+        await asyncio.sleep(5)
+        return await _request(models, phase, contents, True, cfg, _waited=True)
     raise RuntimeError(f"Все модели ({phase}) недоступны. Последняя ошибка: {last_error}")
 
 
@@ -764,12 +773,95 @@ def claims_file(text: str) -> bool:
     return False
 
 
+# ---------- очередь моделей основного бота (вкл/выкл и порядок — в админке LONA) ----------
+# lona_providers.json: {"chain": [{"id": "gemini:strong" | "gemini:lite" | "fallback:<провайдер>", "on": bool}]}.
+# Файла нет — прежний порядок: сильные Gemini, облегчённые, потом резервные провайдеры из config.
+CHAIN_FILE = Path(__file__).parent / "lona_providers.json"
+_chain_state = {"mtime": -1.0, "ids": None}
+_prompt_mtime = [0.0]
+_catalog_seen = [""]
+
+
+def chain_ids() -> list[str]:
+    try:
+        mtime = CHAIN_FILE.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    if _chain_state["ids"] is not None and mtime == _chain_state["mtime"]:
+        return _chain_state["ids"]
+    default = ["gemini:strong", "gemini:lite"] + [f"fallback:{p['name']}" for p in FALLBACK_PROVIDERS]
+    ids = default
+    if mtime:
+        try:
+            data = json.loads(CHAIN_FILE.read_text(encoding="utf-8"))
+            have = {f"fallback:{p['name']}" for p in FALLBACK_PROVIDERS} | {"gemini:strong", "gemini:lite"}
+            ids = [str(x["id"]) for x in data.get("chain") or [] if isinstance(x, dict) and x.get("on") and x.get("id") in have]
+        except (OSError, ValueError, KeyError, TypeError):
+            ids = default
+    _chain_state.update(mtime=mtime, ids=ids or default)
+    log.info("Очередь моделей: %s", ", ".join(_chain_state["ids"]))
+    return _chain_state["ids"]
+
+
+def _prompt_fresh() -> None:
+    """Промпт поправили в админке — перечитываем без перезапуска."""
+    try:
+        mtime = config.PROMPT_FILE.stat().st_mtime
+    except OSError:
+        return
+    catalog = tools.catalog_text() if tools.TOOLS_MODE == "links" else ""
+    stale = catalog != _catalog_seen[0]      # подключили или выключили внешний источник — список ссылок другой
+    _catalog_seen[0] = catalog
+    if (_prompt_mtime[0] and mtime != _prompt_mtime[0]) or (stale and _prompt_mtime[0]):
+        try:
+            reload_prompt()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Промпт не перечитан: %s", exc)
+    _prompt_mtime[0] = mtime
+
+
+_DULL_NAME = re.compile(r"^(?:img|image|vid|video|animation|giphy|tenor|file|document|doc|photo|pic|mp4|gif|untitled|sticker|"
+                        r"screen[\W_]*(?:shot|recording)?|telegram|whatsapp|signal|record(?:ing)?|output|result|temp|tmp)?[\W\d_]*$",
+                        re.IGNORECASE)
+
+
+def nice_name(name: str | None) -> str:
+    """Имя файла как подсказка, о чём он: «nodding-yeah.mp4» → «nodding yeah». Пусто, если имя ни о чём
+    («IMG_1234.mp4», «video.mp4», набор цифр или хеш)."""
+    stem = re.sub(r"(?:\.[A-Za-z0-9]{2,5}){1,2}$", "", (name or "").strip())   # «animation.gif.mp4» — оба хвоста
+    stem = re.sub(r"[\W_]+", " ", stem).strip()
+    if len(re.findall(r"[^\W\d_]", stem)) < 3 or _DULL_NAME.match(stem) or re.fullmatch(r"[0-9a-fA-F ]{12,}", stem):
+        return ""
+    return stem[:80]
+
+
+async def describe_media(data: bytes, mime: str, what: str = "изображение", name: str = "") -> str:
+    """Короткое описание картинки или ролика (и текст на них) — для истории и для моделей, которые
+    картинок не видят. name — имя файла: подсказка, что это за мем или сцена. Пустая строка — не вышло."""
+    prompt = (f"Опиши {what} для собеседника, который его не видит: что изображено, кто и что делает, "
+              "какой текст написан (перепиши его дословно). Три-пять предложений по-русски, без вступлений."
+              + (f" Файл называется «{name}» — используй название как подсказку (что это за мем, персонаж или "
+                 "сцена), но описывай то, что видишь; если название не подходит к содержимому, не опирайся на него."
+                 if name else ""))
+    content = types.Content(role="user", parts=[types.Part.from_bytes(data=data, mime_type=mime), types.Part(text=prompt)])
+    _current.setdefault("vision", 0)
+    try:
+        response, _ = await asyncio.wait_for(_request(
+            WEAK_MODELS + MODELS, "vision", [content],
+            cfg=types.GenerateContentConfig(thinking_config=types.ThinkingConfig(thinking_level="LOW"))), 60)
+        return (response.text or "").strip()[:1500]
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Описание медиа не получилось: %s", str(exc)[:120] or type(exc).__name__)
+        return ""
+
+
 async def ask(history: list[types.Content]) -> tuple[str, str]:
     """Возвращает (ответ, имя модели). Бросает RuntimeError, если легло всё.
 
-    Если весь каскад Gemini недоступен, уходим на резервных провайдеров
-    (SambaNova, NVIDIA) — они тоже умеют инструменты.
+    Порядок ступеней задаёт очередь моделей (chain_ids): сильные и облегчённые Gemini и
+    резервные провайдеры (NVIDIA, DeepSeek, SambaNova) — они тоже умеют инструменты.
     """
+    _prompt_fresh()
     # След инструментов прошлого запроса не должен протекать в новый.
     _trace_buf().clear()
     # Снимок: вызывающий код мог бы менять свой список, пока идут запросы (раньше так
@@ -779,6 +871,27 @@ async def ask(history: list[types.Content]) -> tuple[str, str]:
     # без рассуждений. Экономит и время, и суточную квоту сильных моделей.
     # Ступень 1: сильные модели Gemini — быстрые и качественные, но всего
     # 20 запросов в сутки на модель.
+    chain = chain_ids()
+    if chain != ["gemini:strong", "gemini:lite"] + [f"fallback:{p['name']}" for p in FALLBACK_PROVIDERS]:
+        # Порядок задан в админке: идём по нему. Не ответил никто — ниже прежний каскад «вопреки таймерам».
+        for eid in chain:
+            try:
+                if eid == "gemini:strong":
+                    text, model = await _ask_gemini(history, MODELS)
+                elif eid == "gemini:lite":
+                    text, model = await _ask_gemini(history, WEAK_MODELS)
+                else:
+                    fallback.begin_trace()
+                    text, model = await fallback.ask(history, only=eid.split(":", 1)[1])
+                    _trace_buf()[:] = _simple_trace(fallback.take_trace())
+                remember_model(model)
+                return text, model
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Очередь моделей: %s не ответил (%s)", eid, str(exc)[:120])
+        log.warning("Все ступени очереди не ответили — пробую Gemini вопреки таймерам")
+        response, model = await _request(MODELS + WEAK_MODELS, "answer", history, ignore_cooldown=True)
+        remember_model(model)
+        return (response.text or "").strip() or "Пустой ответ от модели.", model
     try:
         text, model = await _ask_gemini(history, MODELS)
         remember_model(model)

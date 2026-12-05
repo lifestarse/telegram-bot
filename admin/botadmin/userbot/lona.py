@@ -1,0 +1,320 @@
+"""Админка основного бота (LONA, @gemenidickbot): кто писал, переписка, состояние и журнал."""
+from flask import jsonify, request, send_file
+from pathlib import Path
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import time
+import urllib.request
+
+from .host import BASE_DIR, admin_only, bp
+
+BOT_DIR = Path("/opt/telegram-bot")
+ARCHIVE = BOT_DIR / "archive.db"          # вся переписка бота: chat_id, role (user / model / note), text, ts
+NAMES = BOT_DIR / "lona_names.json"       # {chat_id: {"title", "kind", "ts"}} — имена чатов из Telegram, на сутки
+UI = os.path.join(BASE_DIR, "lona_ui.html")
+SERVICE = "telegram-bot"
+BUSINESS = 10 ** 15                        # чаты, где бот отвечает от имени владельца: 10^15 + id собеседника
+_AUTHOR = re.compile(r"^\[([^\]\n]{1,80})\]:")
+
+
+def _token() -> str:
+    for line in (BOT_DIR / ".env").read_text(encoding="utf-8").splitlines():
+        if line.startswith("TELEGRAM="):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
+def _db() -> sqlite3.Connection:
+    return sqlite3.connect(f"file:{ARCHIVE}?mode=ro", uri=True, timeout=5)
+
+
+def _names() -> dict:
+    try:
+        d = json.loads(NAMES.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _known_name(uid: int) -> str:
+    """Имя человека по базам юзерботов: там он подписан так, как его видно в чатах."""
+    for db in [BOT_DIR / "userbot_data" / "userbot.db", *sorted(BOT_DIR.glob("instances/*/data/userbot.db"))]:
+        try:
+            with sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=3) as c:
+                row = c.execute("SELECT name FROM messages WHERE sender_id = ? AND name != '' ORDER BY date DESC LIMIT 1",
+                                (uid,)).fetchone()
+            if row and row[0]:
+                return str(row[0])[:80]
+        except sqlite3.Error:
+            continue
+    return ""
+
+
+def _resolve(ids: list[int], names: dict) -> dict:
+    """Имена чатов у Telegram (getChat). Не больше 12 запросов за раз; не вышло — остаётся номер."""
+    token, changed, now = _token(), False, time.time()
+    for cid in ids[:12]:
+        key = str(cid)
+        if key in names and now - names[key].get("ts", 0) < 86400:
+            continue
+        ask = cid - BUSINESS if cid >= BUSINESS else cid
+        rec = {"title": "", "kind": "бизнес-чат" if cid >= BUSINESS else "группа" if cid < 0 else "личка", "ts": now}
+        try:
+            with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/getChat?chat_id={ask}", timeout=6) as r:
+                c = (json.load(r) or {}).get("result") or {}
+            who = " ".join(x for x in (c.get("first_name"), c.get("last_name")) if x) or c.get("title") or ""
+            rec["title"] = (who + (f" (@{c['username']})" if c.get("username") else "")).strip()
+        except Exception:  # noqa: BLE001 — человек мог не писать боту напрямую: имени тогда не узнать
+            pass
+        if not rec["title"] and ask > 0:
+            rec["title"] = _known_name(ask)   # боту напрямую не писал — берём имя из переписок юзерботов
+        names[key] = rec
+        changed = True
+    if changed:
+        try:
+            NAMES.write_text(json.dumps(names, ensure_ascii=False, indent=1), encoding="utf-8")
+        except OSError:
+            pass
+    return names
+
+
+@bp.get("/lona")
+def lona_page():
+    return send_file(UI, max_age=0)
+
+
+@bp.get("/api/lona/overview")
+def lona_overview():
+    if (r := admin_only()) is not None:
+        return r
+    try:
+        days = max(1, min(365, int(request.args.get("days", 30))))
+    except ValueError:
+        days = 30
+    now = time.time()
+    with _db() as c:
+        rows = c.execute(
+            "SELECT chat_id, SUM(role = 'user'), SUM(role = 'model'), MAX(ts), "
+            "SUM(role = 'user' AND ts > ?), SUM(role = 'user' AND ts > ?) "
+            "FROM messages WHERE ts > ? GROUP BY chat_id ORDER BY MAX(ts) DESC LIMIT 200",
+            (now - 86400, now - 7 * 86400, now - days * 86400)).fetchall()
+        chats = []
+        for cid, users, models, last, d1, d7 in rows:
+            lastmsg = c.execute("SELECT role, text FROM messages WHERE chat_id = ? AND role IN ('user', 'model') "
+                                "ORDER BY id DESC LIMIT 1", (cid,)).fetchone() or ("", "")
+            authors: dict = {}
+            if cid < 0:   # в группах автор стоит в начале текста: «[Имя (@ник)]: …»
+                for (text,) in c.execute("SELECT text FROM messages WHERE chat_id = ? AND role = 'user' AND ts > ?",
+                                         (cid, now - days * 86400)):
+                    m = _AUTHOR.match(text or "")
+                    if m:
+                        authors[m.group(1)] = authors.get(m.group(1), 0) + 1
+            chats.append({"id": cid, "user": users or 0, "model": models or 0, "last": last, "day": d1 or 0, "week": d7 or 0,
+                          "last_role": lastmsg[0], "last_text": (lastmsg[1] or "")[:160],
+                          "authors": sorted(authors.items(), key=lambda x: -x[1])[:12]})
+        months = c.execute("SELECT strftime('%Y-%m', ts, 'unixepoch'), SUM(role = 'user'), COUNT(DISTINCT chat_id) "
+                           "FROM messages GROUP BY 1 ORDER BY 1 DESC LIMIT 6").fetchall()
+        total = c.execute("SELECT COUNT(DISTINCT chat_id), COUNT(*) FROM messages").fetchone()
+    names = _resolve([x["id"] for x in chats], _names())
+    for x in chats:
+        n = names.get(str(x["id"])) or {}
+        x["kind"] = n.get("kind") or ("бизнес-чат" if x["id"] >= BUSINESS else "группа" if x["id"] < 0 else "личка")
+        x["title"] = n.get("title") or ""
+    active = subprocess.run(["systemctl", "is-active", SERVICE], capture_output=True, text=True).stdout.strip()
+    since = subprocess.run(["systemctl", "show", SERVICE, "-p", "ActiveEnterTimestamp", "--value"],
+                           capture_output=True, text=True).stdout.strip()
+    return jsonify({"ok": True, "running": active == "active", "since": since, "days": days, "chats": chats,
+                    "months": [{"month": m, "user": u or 0, "chats": n} for m, u, n in months],
+                    "total_chats": total[0], "total_messages": total[1]})
+
+
+@bp.get("/api/lona/chat")
+def lona_chat():
+    if (r := admin_only()) is not None:
+        return r
+    try:
+        cid = int(request.args.get("id", ""))
+        limit = max(1, min(300, int(request.args.get("limit", 80))))
+        before = int(request.args.get("before", 0))
+    except ValueError:
+        return jsonify({"ok": False, "error": "нужен номер чата"}), 400
+    with _db() as c:
+        rows = c.execute("SELECT id, role, text, ts FROM messages WHERE chat_id = ? AND role IN ('user', 'model') "
+                         + ("AND id < ? " if before else "") + "ORDER BY id DESC LIMIT ?",
+                         (cid, before, limit) if before else (cid, limit)).fetchall()
+    return jsonify({"ok": True, "messages": [{"id": i, "role": role, "text": (text or "")[:6000], "ts": ts}
+                                             for i, role, text, ts in reversed(rows)], "more": len(rows) == limit})
+
+
+@bp.get("/api/lona/log")
+def lona_log():
+    if (r := admin_only()) is not None:
+        return r
+    out = subprocess.run(["journalctl", "-u", SERVICE, "-n", "400", "--no-pager", "-o", "cat"],
+                         capture_output=True, text=True, timeout=20).stdout
+    keep = [ln for ln in out.splitlines() if "HTTP Request" not in ln and "is handled" not in ln and "getUpdates" not in ln]
+    return jsonify({"ok": True, "lines": [ln[:400] for ln in keep[-120:]]})
+
+
+@bp.post("/api/lona/restart")
+def lona_restart():
+    if (r := admin_only()) is not None:
+        return r
+    p = subprocess.run(["systemctl", "restart", SERVICE], capture_output=True, text=True, timeout=60)
+    if p.returncode != 0:
+        return jsonify({"ok": False, "error": (p.stderr or "не перезапустился")[:200]})
+    return jsonify({"ok": True})
+
+
+# ---------- очередь моделей, промпты и настройки основного бота ----------
+from ..core import MAIN, _env_read, _env_write   # noqa: E402
+
+CHAIN = BOT_DIR / "lona_providers.json"
+CHAIN_TITLES = {
+    "gemini:strong": ("Gemini: сильные", "около 20 ответов в сутки на ключ", "GEMINI_API_KEY"),
+    "gemini:lite": ("Gemini: облегчённые", "flash-lite, около 500 в сутки на ключ", "GEMINI_API_KEY"),
+    "fallback:nvidia": ("NVIDIA", "бесплатно; nemotron, inkling, minimax — с инструментами", "NVIDIA_API_KEY"),
+    "fallback:deepseek": ("DeepSeek", "платно, около $0.002 за ответ; быстрая, с инструментами", "DEEPSEEK_API_KEY"),
+    "fallback:sambanova": ("SambaNova", "бесплатно; MiniMax, GLM, Gemma", "SAMBANOVA_API_KEY"),
+}
+CHAIN_DEFAULT = ["gemini:strong", "gemini:lite", "fallback:sambanova", "fallback:nvidia", "fallback:deepseek"]
+TOOL_DOCS = BOT_DIR / "tool_docs"         # полные инструкции инструментов: бот читает их через tool_help
+PROMPTS = {"main": ("prompt.md", "Системный промпт бота"), "secretary": ("secretary_prompt.md", "Промпт секретаря")}
+# (ключ env, подпись, вид, по умолчанию, наименьшее, наибольшее | варианты)
+SETTINGS = [
+    ("THINKING_LEVEL", "Глубина размышления сильных моделей", "select", "HIGH", ["LOW", "HIGH"], None),
+    ("HISTORY_MAX_TOKENS", "Сколько диалога помнит, токенов", "int", 50000, 5000, 200000),
+    ("MAX_TOOL_CALLS", "Сколько шагов с инструментами на один ответ", "int", 12, 1, 30),
+    ("RUN_PYTHON", "Запуск кода в песочнице (1 — да, 0 — нет)", "select", "1", ["1", "0"], None),
+    ("RUN_PYTHON_TIMEOUT", "Потолок на выполнение кода, секунд", "int", 30, 5, 300),
+    ("ANTISPAM_BURST", "Антиспам: сообщений подряд за короткое окно", "int", 5, 1, 50),
+    ("ANTISPAM_HOURLY", "Антиспам: сообщений в час от одного человека", "int", 40, 1, 1000),
+    ("SECRETARY_DELAY", "Секретарь: через сколько секунд отвечает за вас", "int", 120, 0, 3600),
+    ("TIMEZONE", "Часовой пояс для напоминаний и дат", "text", "Europe/Moscow", None, None),
+]
+
+
+def _has_key(env: dict, prefix: str) -> bool:
+    return any(k.startswith(prefix) and v for k, v in env.items())
+
+
+@bp.route("/api/lona/providers", methods=["GET", "POST"])
+def lona_providers():
+    if (r := admin_only()) is not None:
+        return r
+    env = _env_read(MAIN)
+    ready = {eid: _has_key(env, t[2]) for eid, t in CHAIN_TITLES.items()}
+    if request.method == "POST":
+        chain, seen = [], set()
+        for x in (request.get_json(silent=True) or {}).get("chain") or []:
+            eid = str((x or {}).get("id", ""))
+            if eid in CHAIN_TITLES and eid not in seen:
+                seen.add(eid)
+                chain.append({"id": eid, "on": bool(x.get("on"))})
+        if not any(x["on"] and ready[x["id"]] for x in chain):
+            return jsonify({"ok": False, "error": "Нужна хотя бы одна включённая модель с ключом — иначе боту нечем отвечать"})
+        CHAIN.write_text(json.dumps({"chain": chain}, ensure_ascii=False, indent=1), encoding="utf-8")
+        return jsonify({"ok": True})
+    try:
+        saved = json.loads(CHAIN.read_text(encoding="utf-8")).get("chain")
+    except (OSError, ValueError, AttributeError):
+        saved = None
+    custom = isinstance(saved, list)
+    chain = [x for x in saved if isinstance(x, dict) and x.get("id") in CHAIN_TITLES] if custom \
+        else [{"id": eid, "on": ready[eid]} for eid in CHAIN_DEFAULT]
+    have = {x["id"] for x in chain}
+    chain += [{"id": eid, "on": False} for eid in CHAIN_DEFAULT if eid not in have]
+    return jsonify({"ok": True, "custom": custom, "chain": [
+        {"id": x["id"], "on": bool(x.get("on")), "name": CHAIN_TITLES[x["id"]][0], "title": CHAIN_TITLES[x["id"]][1],
+         "ready": ready[x["id"]]} for x in chain]})
+
+
+@bp.route("/api/lona/prompt", methods=["GET", "POST"])
+def lona_prompt():
+    if (r := admin_only()) is not None:
+        return r
+    name = request.args.get("name", "main")
+    if name.startswith("tool:") and re.fullmatch(r"[a-z_]{2,40}", name[5:]) and (TOOL_DOCS / f"{name[5:]}.md").exists():
+        f, title = TOOL_DOCS / f"{name[5:]}.md", f"Инструкция инструмента {name[5:]}"   # полная инструкция (tool_help)
+    elif name in PROMPTS:
+        f, title = BOT_DIR / PROMPTS[name][0], PROMPTS[name][1]
+    else:
+        return jsonify({"ok": False, "error": "нет такого текста"}), 404
+    if request.method == "POST":
+        text = str((request.get_json(silent=True) or {}).get("text", "")).replace("\r\n", "\n").strip()
+        if len(text) < 50:
+            return jsonify({"ok": False, "error": "Промпт слишком короткий — похоже на ошибку, не сохраняю"})
+        if len(text) > 40000:
+            return jsonify({"ok": False, "error": "Промпт длиннее 40 000 знаков"})
+        if f.exists():   # прежняя версия остаётся рядом: откатить можно вручную
+            f.with_name(f.name + ".bak-admin").write_text(f.read_text(encoding="utf-8"), encoding="utf-8")
+        f.write_text(text + "\n", encoding="utf-8")
+        return jsonify({"ok": True, "size": len(text)})
+    return jsonify({"ok": True, "title": title, "text": f.read_text(encoding="utf-8") if f.exists() else "",
+                    "tools": sorted(x.stem for x in TOOL_DOCS.glob("*.md"))})
+
+
+@bp.route("/api/lona/settings", methods=["GET", "POST"])
+def lona_settings():
+    if (r := admin_only()) is not None:
+        return r
+    env = _env_read(MAIN)
+    if request.method == "POST":
+        body = (request.get_json(silent=True) or {}).get("values") or {}
+        for key, title, kind, default, lo, hi in SETTINGS:
+            if key not in body:
+                continue
+            val = str(body[key]).strip()
+            if kind == "int":
+                if not re.fullmatch(r"\d{1,9}", val) or not lo <= int(val) <= hi:
+                    return jsonify({"ok": False, "error": f"«{title}»: нужно число от {lo} до {hi}"})
+            elif kind == "select":
+                if val not in lo:
+                    return jsonify({"ok": False, "error": f"«{title}»: допустимо {', '.join(lo)}"})
+            elif not re.fullmatch(r"[A-Za-z0-9_+\-/]{1,60}", val):
+                return jsonify({"ok": False, "error": f"«{title}»: недопустимое значение"})
+            env[key] = val
+        _env_write(MAIN, env)
+        p = subprocess.run(["systemctl", "restart", SERVICE], capture_output=True, text=True, timeout=60)
+        return jsonify({"ok": p.returncode == 0, "error": (p.stderr or "")[:200]})
+    return jsonify({"ok": True, "fields": [
+        {"key": key, "title": title, "kind": kind, "value": env.get(key, str(default)),
+         "options": lo if kind == "select" else None, "min": lo if kind == "int" else None,
+         "max": hi if kind == "int" else None} for key, title, kind, default, lo, hi in SETTINGS]})
+
+
+# ---------- внешние инструменты (MCP-серверы): какие подключены ----------
+MCP_SERVERS = BOT_DIR / "mcp_servers.json"
+MCP_CACHE = BOT_DIR / "mcp_tools_cache.json"
+
+
+@bp.route("/api/lona/mcp", methods=["GET", "POST"])
+def lona_mcp():
+    if (r := admin_only()) is not None:
+        return r
+    try:
+        items = json.loads(MCP_SERVERS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        items = []
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        hit = next((s for s in items if s.get("name") == body.get("name")), None)
+        if not hit:
+            return jsonify({"ok": False, "error": "нет такого источника"}), 404
+        hit["on"] = bool(body.get("on"))
+        MCP_SERVERS.write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
+        MCP_CACHE.unlink(missing_ok=True)   # бот соберёт список инструментов заново при первом обращении
+        return jsonify({"ok": True})
+    try:
+        cache = json.loads(MCP_CACHE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cache = {}
+    names: dict = {}
+    for t in cache.get("tools") or []:
+        names.setdefault(t.get("server"), []).append(t.get("name"))
+    return jsonify({"ok": True, "checked": cache.get("ts", 0), "servers": [
+        {"name": s.get("name"), "title": s.get("title") or s.get("name"), "on": bool(s.get("on")),
+         "tools": names.get(s.get("name"), [])} for s in items]})

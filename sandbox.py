@@ -180,6 +180,35 @@ async def run(workdir: str, script_name: str, timeout: int,
         raise
 
 
+async def start(workdir: str, script_name: str, timeout: int):
+    """Запускает скрипт в контейнере и оставляет открытыми stdin/stdout — для скриптов, которые по ходу
+    работы обращаются к боту (run_script). Возвращает (процесс, имя контейнера, команда docker) или None,
+    если контейнер недоступен. Те же ограничения, что у run(): без сети, без root, пределы памяти и процессов."""
+    cmd = await docker_command()
+    if not cmd or not await ensure_image(cmd):
+        return None
+    try:
+        os.chmod(workdir, 0o777)
+    except OSError as exc:
+        log.debug("Права на %s не изменить: %s", workdir, exc)
+    name = f"sbx_{uuid.uuid4().hex[:12]}"
+    args = [
+        *cmd, "run", "--rm", "-i", "--name", name,
+        "-v", f"{_to_container_path(workdir, cmd)}:/work", "-w", "/work",
+        f"--network={SANDBOX_NETWORK}", f"--memory={SANDBOX_MEMORY}", f"--cpus={SANDBOX_CPUS}",
+        "--pids-limit=128", "--user", "1000:1000", "--security-opt", "no-new-privileges",
+        SANDBOX_IMAGE, "timeout", "-s", "KILL", str(timeout + 5), "python", "-u", script_name,
+    ]
+    proc = await asyncio.create_subprocess_exec(
+        *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT, limit=4 * 1024 * 1024)
+    return proc, name, cmd
+
+
+async def stop(cmd: tuple, name: str, proc) -> None:
+    await _stop(cmd, name, proc)
+
+
 async def _stop(cmd: tuple, name: str, proc) -> None:
     """Убивает и клиент `docker run`, и сам контейнер."""
     if proc is not None and proc.returncode is None:

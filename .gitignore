@@ -20,3 +20,7 @@ userbot_data/*
 !userbot_data/fill_gap.py
 !userbot_data/qr_login.py
 models_auto.json
+
+# рабочее состояние: имена и номера чатов, кэш внешних инструментов
+lona_names.json
+mcp_tools_cache.json

@@ -41,7 +41,7 @@ _TOOLS = [
             "parameters": _to_openai_schema(d.get("parameters", {"type": "object", "properties": {}})),
         },
     }
-    for d in DECLARATIONS
+    for d in __import__("tools").request_declarations()   # в режиме «ссылок» — только tool_help и call_tool
 ]
 
 # Клиенты создаём лениво и переиспользуем: (провайдер, ключ) -> клиент.
@@ -197,15 +197,17 @@ async def _generate(provider: dict, model: str, index: int, history) -> str:
     )
 
 
-async def ask(history) -> tuple[str, str]:
-    """Перебирает провайдеры -> модели -> ключи. Возвращает (ответ, "провайдер/модель")."""
-    if not FALLBACK_PROVIDERS:
-        raise RuntimeError("Резервные провайдеры не настроены")
+async def ask(history, only: str | None = None) -> tuple[str, str]:
+    """Перебирает провайдеры -> модели -> ключи. Возвращает (ответ, "провайдер/модель").
+    only — имя одного провайдера (очередь моделей из админки зовёт их по одному)."""
+    providers = [p for p in FALLBACK_PROVIDERS if only is None or p["name"] == only]
+    if not providers:
+        raise RuntimeError("Резервные провайдеры не настроены" if only is None else f"Провайдер {only} не настроен")
 
     last_error: Exception | None = None
     now = time.monotonic()
 
-    for provider in FALLBACK_PROVIDERS:
+    for provider in providers:
         for model in provider["models"]:
             tag = f"{provider['name']}/{model}"
             # Модель недавно вернула 429 — не тратим на неё время снова.

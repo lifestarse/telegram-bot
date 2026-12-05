@@ -1,0 +1,38 @@
+[
+ {
+  "name": "pubmed",
+  "title": "PubMed — медицинские и биологические статьи",
+  "url": "https://pubmed.mcp.claude.com/mcp",
+  "on": true
+ },
+ {
+  "name": "biorxiv",
+  "title": "bioRxiv и medRxiv — препринты",
+  "url": "https://hcls.mcp.claude.com/biorxiv/mcp",
+  "on": true
+ },
+ {
+  "name": "trials",
+  "title": "ClinicalTrials.gov — клинические испытания",
+  "url": "https://hcls.mcp.claude.com/clinical_trials/mcp",
+  "on": true
+ },
+ {
+  "name": "chembl",
+  "title": "ChEMBL — лекарства, соединения, мишени",
+  "url": "https://hcls.mcp.claude.com/chembl/mcp",
+  "on": true
+ },
+ {
+  "name": "opentargets",
+  "title": "Open Targets — гены, болезни, мишени",
+  "url": "https://mcp.platform.opentargets.org/mcp",
+  "on": true
+ },
+ {
+  "name": "shopify",
+  "title": "Shopify — названия, домены и макеты магазина",
+  "url": "https://setup.shopify.com/mcp",
+  "on": false
+ }
+]

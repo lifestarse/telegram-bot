@@ -123,6 +123,11 @@
   .ask.a.bad { border-color:var(--bad); } .ask .row { margin-top:8px; gap:6px; } .ask .row button { margin:0; padding:5px 10px; font-size:14px; text-align:left; }
   .flash { animation:flash 2.4s ease-out; border-radius:8px; } @keyframes flash { from { background:rgba(110,168,254,.4); } to { background:transparent; } }
   .log .w { color:#ffc857; } .log .e { color:var(--bad); }
+  .prov { display:flex; gap:10px; align-items:center; padding:10px 8px; margin:6px 0; border:1px solid var(--line, #8884); border-radius:10px; background:var(--card, transparent); }
+  .prov.off { opacity:.45; } .prov.drag { opacity:.9; box-shadow:0 4px 14px #0006; position:relative; z-index:5; }
+  .prov .grip { cursor:grab; touch-action:none; user-select:none; font-size:22px; line-height:1; padding:4px 6px; flex:none; }
+  .prov input { width:20px; height:20px; flex:none; margin:0; } .prov .t { flex:1; min-width:0; } .prov .t b { display:block; } .prov .t span { font-size:13px; opacity:.75; }
+  .prov .num { flex:none; width:22px; text-align:center; opacity:.6; }
   label.sw { display:flex; gap:10px; align-items:flex-start; margin:10px 0 4px; }
   label.sw input { width:20px; height:20px; margin-top:2px; flex:none; }
   label.sw input.tgl { width:48px; height:28px; margin-top:0; }
@@ -369,6 +374,14 @@
     </div>
   </section>
 
+  <section id="s-models">
+    <h2>Модели для ответов</h2>
+    <p class="dim">Чем бот пишет реплики в чатах. Он идёт по списку сверху вниз и берёт первую модель, которая ответила. Перетащите строку за «⠿», чтобы поменять порядок; снимите галочку, чтобы модель не использовалась. Сохраняется сразу, перезапуск не нужен. Проверки сообщений, сводки, озвучка и помощник работают на Gemini независимо от этого списка.</p>
+    <div id="prov-sw"></div>
+    <div id="prov-list"></div>
+    <p id="prov-note" class="dim"></p>
+  </section>
+
   <section id="s-usage">
     <h2>Расход ключей Gemini</h2>
     <p id="usage-head" class="dim">Нажмите «Обновить».</p>
@@ -455,6 +468,7 @@ const TABS = [
   ['dip', 'Дипломатия', ['s-dip']],
   ['assist', 'Помощник', ['s-assist', 's-browser']],
   ['help', 'ИИ-помощник', ['s-help']],
+  ['models', 'Модели', ['s-models']],
   ['stats', 'Расход и журнал', ['s-usage', 's-log']],
   ['joke', 'Шуточный журнал', ['s-joke']],
   ['wipe', 'Очистка', ['s-wipe']],
@@ -484,7 +498,7 @@ function drawTabs() {
 
 // Страница настроек основного бота (/userbot/settings/): только разделы поведения, остальное скрыто и не запрашивается.
 const ONLY = location.pathname.startsWith('/userbot/settings');
-const ONLY_API = ['state', 'notes', 'chat_bot', 'settings', 'rule', 'role', 'persona', 'templates', 'template', 'diplomacy', 'say', 'eleven', 'main_chats', 'listen', 'assist', 'usage', 'log', 'user_find', 'browser/start', 'browser/state', 'browser/act', 'browser/stop', 'wipe', 'wipe/state', 'wipe/cancel', 'joke', 'helper'];
+const ONLY_API = ['state', 'notes', 'chat_bot', 'settings', 'rule', 'role', 'persona', 'templates', 'template', 'diplomacy', 'say', 'eleven', 'main_chats', 'listen', 'assist', 'usage', 'log', 'user_find', 'browser/start', 'browser/state', 'browser/act', 'browser/stop', 'wipe', 'wipe/state', 'wipe/cancel', 'joke', 'helper', 'providers'];
 if (ONLY) {
   document.title = 'Настройки юзербота';
   $('page-title').textContent = 'Настройки юзербота';
@@ -1008,6 +1022,53 @@ async function loadMainChats() {
 $('b-mchat-add').onclick = async e => { const r = await act(e.target, 'main_chats', { add: $('mchat-add').value }, 'Чат добавлен — бот перезапустится'); if (r.ok) { $('mchat-add').value = ''; setTimeout(loadMainChats, 1500); } };
 $('b-mchat-refresh').onclick = async e => { e.target.disabled = true; await loadMainChats(); e.target.disabled = false; };
 
+// ---------- модели для ответов: вкл/выкл и порядок ----------
+let prov = null;
+async function saveModels() {
+  const d = await api('providers', { chain: prov.chain.map(x => ({ id: x.id, on: x.on })), off: prov.off });
+  if (d.ok) say('Сохранено'); else { say(d.error || 'Не сохранилось', true); await loadModels(); }
+}
+function drawModels() {
+  const names = Object.fromEntries(prov.providers.map(p => [p.id, p]));
+  $('prov-sw').replaceChildren(...prov.providers.map(p => {
+    const lab = el('label', 'sw'), cb = el('input'); cb.type = 'checkbox'; cb.checked = !prov.off.includes(p.id); cb.disabled = !p.ready;
+    cb.onchange = () => { prov.off = prov.off.filter(x => x !== p.id); if (!cb.checked) prov.off.push(p.id); drawModels(); saveModels(); };
+    lab.append(cb, el('span', '', p.title + (p.ready ? '' : ' — нет ключа'))); return lab;
+  }));
+  let n = 0;
+  $('prov-list').replaceChildren(...prov.chain.map((x, i) => {
+    const p = names[x.provider], live = x.on && p.ready && !prov.off.includes(x.provider);
+    const row = el('div', 'prov' + (live ? '' : ' off')); row.dataset.i = i;
+    const grip = el('span', 'grip', '⠿'); grip.title = 'Перетащить';
+    const cb = el('input'); cb.type = 'checkbox'; cb.checked = x.on; cb.setAttribute('aria-label', 'Использовать');
+    cb.onchange = () => { x.on = cb.checked; drawModels(); saveModels(); };
+    const t = el('div', 't'); t.append(el('b', '', p.title.split(' (')[0] + ': ' + x.id.split(':').slice(1).join(':').split('/').pop().replace(/^strong$/, 'сильные').replace(/^lite$/, 'облегчённые')), el('span', '', x.title + (p.ready ? '' : ' · нет ключа') + (prov.off.includes(x.provider) ? ' · провайдер выключен' : '')));
+    row.append(grip, el('span', 'num', live ? String(++n) : '–'), cb, t);
+    grip.onpointerdown = e => {
+      e.preventDefault(); grip.setPointerCapture(e.pointerId); row.classList.add('drag');
+      const list = $('prov-list'); let moved = false;
+      grip.onpointermove = ev => {
+        const rows = [...list.children], me = rows.indexOf(row);
+        const over = rows.findIndex(r => { const b = r.getBoundingClientRect(); return ev.clientY >= b.top && ev.clientY <= b.bottom; });
+        if (over < 0 || over === me) return;
+        list.insertBefore(row, over > me ? rows[over].nextSibling : rows[over]); moved = true;
+      };
+      grip.onpointerup = grip.onpointercancel = () => {
+        grip.onpointermove = grip.onpointerup = grip.onpointercancel = null; row.classList.remove('drag');
+        if (!moved) return;
+        prov.chain = [...list.children].map(r => prov.chain[+r.dataset.i]); drawModels(); saveModels();
+      };
+    };
+    return row;
+  }));
+  $('prov-note').textContent = n ? 'Сейчас по порядку используются модели с номерами 1–' + n + '.' : 'Не включена ни одна модель с ключом — боту нечем отвечать.';
+}
+async function loadModels() {
+  const d = await api('providers');
+  if (!d.ok) { if (!d.skipped) $('prov-note').textContent = d.error || 'Не удалось загрузить список моделей'; return; }
+  prov = d; drawModels();
+}
+
 async function loadNotes() {
   const d = await api('notes');
   if (!d.ok) return;
@@ -1291,7 +1352,7 @@ $('b-wipe').onclick = async () => {
   if (r.ok) { say('Запрос отправлен — откройте «Избранное» в Telegram'); $('wipe-user').value = ''; } else say(r.error || 'Не получилось', true);
   loadWipe();
 };
-load().then(() => showTab(tabNow)).then(loadSettings).then(loadTemplates).then(loadDip).then(loadNotes).then(loadEleven).then(loadMainChats).then(() => showTab(tabNow)).then(loadUsage); loadWipe(); setInterval(() => { if (!document.hidden) load(); }, 15000);
+load().then(() => showTab(tabNow)).then(loadSettings).then(loadTemplates).then(loadDip).then(loadNotes).then(loadModels).then(loadEleven).then(loadMainChats).then(() => showTab(tabNow)).then(loadUsage); loadWipe(); setInterval(() => { if (!document.hidden) load(); }, 15000);
 </script>
 </body>
 </html>

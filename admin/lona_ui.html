@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LONA — админка</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💬</text></svg>">
+<style>
+:root{color-scheme:dark;
+  --bg:#0d0d0d; --surface:#1a1a19; --surface-2:#222221;
+  --ink:#fff; --ink-2:#c3c2b7; --muted:#898781; --border:rgba(255,255,255,.10);
+  --accent:#3987e5; --good:#0ca30c; --warn:#fab219; --crit:#d03b3b;
+  font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink)}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:14px 20px;border-bottom:1px solid var(--border)}
+header h1{font-size:18px;margin:0;font-weight:650}
+header a{color:var(--ink-2);text-decoration:none;font-size:13px}
+header a:hover{color:var(--accent)}
+.spacer{flex:1}
+main{max-width:980px;margin:0 auto;padding:20px;display:grid;gap:16px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:16px;min-width:0;overflow-x:auto}
+.card h2{font-size:13px;margin:0 0 12px;color:var(--ink-2);font-weight:600;text-transform:uppercase;letter-spacing:.4px}
+.row{display:flex;justify-content:space-between;gap:12px;padding:5px 0;border-bottom:1px solid var(--border)}
+.row:last-child{border:0}
+.row span:first-child{color:var(--muted)}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:middle}
+button{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:8px 14px;font:inherit;cursor:pointer}
+button.ghost{background:var(--surface-2);color:var(--ink-2);border:1px solid var(--border)}
+button:disabled{opacity:.5;cursor:default}
+select{background:var(--surface-2);color:var(--ink);border:1px solid var(--border);border-radius:8px;padding:8px 10px;font:inherit}
+.hint{color:var(--muted);font-size:13px;margin:8px 0}
+.actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+pre{background:var(--surface-2);border-radius:8px;padding:10px;margin:0;max-height:360px;overflow:auto;
+  font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;color:var(--ink-2);white-space:pre-wrap}
+.msg{font-size:13px;min-height:1em}
+.err{color:var(--crit)} .ok{color:var(--good)}
+#kinds button{background:var(--surface-2);color:var(--ink-2);border:1px solid var(--border);border-radius:99px;padding:6px 14px}
+#kinds button[aria-selected="true"]{background:var(--accent);color:#fff;border-color:var(--accent)}
+textarea{width:100%;min-height:340px;background:var(--surface-2);color:var(--ink);border:1px solid var(--border);border-radius:8px;padding:10px;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;resize:vertical}
+input[type=text]{background:var(--surface-2);color:var(--ink);border:1px solid var(--border);border-radius:8px;padding:8px 10px;font:inherit;width:160px}
+.set{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:7px 0;border-bottom:1px solid var(--border);flex-wrap:wrap}
+.set:last-child{border:0} .set span{flex:1;min-width:180px;color:var(--ink-2)}
+.prov{display:flex;gap:10px;align-items:center;padding:10px 8px;margin:6px 0;border:1px solid var(--border);border-radius:10px;background:var(--surface-2)}
+.prov.off{opacity:.45} .prov.drag{opacity:.95;box-shadow:0 4px 14px #0008;position:relative;z-index:5}
+.prov .grip{cursor:grab;touch-action:none;user-select:none;font-size:22px;line-height:1;padding:4px 6px;flex:none}
+.prov input{width:20px;height:20px;flex:none;margin:0} .prov .t{flex:1;min-width:0} .prov .t b{display:block} .prov .t span{font-size:13px;color:var(--muted)}
+.prov .num{flex:none;width:22px;text-align:center;color:var(--muted)}
+.lv{display:grid;grid-template-columns:290px minmax(0,1fr);gap:12px}
+.lv-list{display:flex;flex-direction:column;gap:6px;max-height:560px;overflow-y:auto;min-width:0}
+@media(max-width:720px){.lv{grid-template-columns:minmax(0,1fr)}.lv-list{max-height:260px}}
+.lv-chat{text-align:left;background:var(--surface-2);color:var(--ink);border:1px solid var(--border);border-radius:10px;padding:8px 10px;cursor:pointer;width:100%;min-width:0;overflow:hidden;flex:none}
+.lv-chat.on{border-color:var(--accent);background:rgba(57,135,229,.14)}
+.lv-chat b{display:block;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lv-chat small{display:block;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lv-chat .badge{float:right;background:var(--accent);color:#fff;border-radius:99px;padding:0 7px;font-size:12px;margin-left:6px}
+.lv-pane{min-width:0;display:flex;flex-direction:column;border:1px solid var(--border);border-radius:12px;overflow:hidden}
+.lv-head{padding:9px 12px;border-bottom:1px solid var(--border);background:var(--surface-2)}
+.lv-head b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lv-head small{color:var(--muted)}
+.lv-msgs{height:560px;overflow-y:auto;padding:10px 12px;display:flex;flex-direction:column;gap:6px;overscroll-behavior:contain}
+@media(max-width:720px){.lv-msgs{height:62vh}}
+.lv-m{max-width:86%;align-self:flex-start;background:var(--surface-2);border-radius:12px;padding:6px 10px;overflow-wrap:anywhere;white-space:pre-wrap}
+.lv-m.mine{align-self:flex-end;background:rgba(57,135,229,.22)}
+.lv-m time{display:block;text-align:right;color:var(--muted);font-size:11px;margin-top:2px}
+.lv-day{align-self:center;color:var(--muted);font-size:12px;padding:4px 0}
+.lv-more{align-self:center}
+</style>
+</head>
+<body>
+<header>
+  <h1>💬 LONA</h1>
+  <span class="hint" style="margin:0">основной бот @gemenidickbot</span>
+  <div class="spacer"></div>
+  <a href="/userbot">Юзербот</a>
+  <a href="/">← EcoFlow</a>
+</header>
+<main>
+  <section class="card">
+    <h2>Состояние</h2>
+    <div class="row"><span>Бот</span><span id="st">…</span></div>
+    <div class="row"><span>Работает с</span><span id="since">…</span></div>
+    <div class="row"><span>Всего чатов за всё время</span><span id="total">…</span></div>
+    <div class="row"><span>Сообщений людей по месяцам</span><span id="months">…</span></div>
+    <div class="actions" style="margin-top:12px">
+      <button id="b-restart" class="ghost">Перезапустить бота</button>
+      <button id="b-refresh" class="ghost">Обновить</button>
+      <span id="msg" class="msg"></span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Кто писал</h2>
+    <div class="actions" style="margin-bottom:10px">
+      <span class="hint" style="margin:0">За период:</span>
+      <select id="days"><option value="1">сутки</option><option value="7">неделя</option><option value="30" selected>30 дней</option><option value="365">год</option></select>
+      <span id="count" class="hint" style="margin:0"></span>
+    </div>
+    <div id="kinds" class="actions" style="margin-bottom:10px" role="tablist"></div>
+    <div class="lv">
+      <div id="chats" class="lv-list"></div>
+      <div class="lv-pane">
+        <div class="lv-head"><b id="c-title">Выберите чат слева</b><small id="c-sub"></small></div>
+        <div id="msgs" class="lv-msgs"></div>
+      </div>
+    </div>
+    <p class="hint">«Секретарь» — ваши личные переписки, в которых бот отвечает от вашего имени. «Чаты» — группы, где к боту обращались. «Лички с ботом» — те, кто писал самому боту. Имена берутся у Telegram. Если человек ни разу не писал боту напрямую, вместо имени будет номер. В группах видно, кто именно обращался к боту.</p>
+  </section>
+
+  <section class="card">
+    <h2>Модели для ответов</h2>
+    <p class="hint">Бот идёт по списку сверху вниз и берёт первую модель, которая ответила. Перетащите строку за «⠿», чтобы поменять порядок; снимите галочку, чтобы модель не использовалась. Сохраняется сразу, перезапуск не нужен.</p>
+    <div id="prov-list"></div>
+    <p id="prov-note" class="hint"></p>
+  </section>
+
+  <section class="card">
+    <h2>Внешние инструменты</h2>
+    <p class="hint">Источники, из которых бот сам подбирает инструмент под задачу. В системный промпт они не загружаются: бот ищет нужный и получает его описание только тогда, когда он понадобился.</p>
+    <div id="mcp-list"></div>
+    <p id="mcp-note" class="hint"></p>
+  </section>
+
+  <section class="card">
+    <h2>Промпты и инструкции инструментов</h2>
+    <div class="actions" style="margin-bottom:10px">
+      <select id="p-name"><option value="main">Системный промпт бота</option><option value="secretary">Промпт секретаря</option></select>
+      <span id="p-size" class="hint" style="margin:0"></span>
+    </div>
+    <textarea id="p-text" spellcheck="false" aria-label="Текст промпта"></textarea>
+    <div class="actions" style="margin-top:10px"><button id="b-prompt">Сохранить промпт</button><span id="p-msg" class="msg"></span></div>
+    <p class="hint">В системный промпт идут только короткие описания инструментов; полную инструкцию бот читает сам, когда она ему нужна. Бот подхватывает новый текст со следующего ответа, перезапуск не нужен. Прежняя версия остаётся на сервере рядом с файлом.</p>
+  </section>
+
+  <section class="card">
+    <h2>Настройки</h2>
+    <div id="set-list"></div>
+    <div class="actions" style="margin-top:10px"><button id="b-set">Сохранить и перезапустить бота</button><span id="s-msg" class="msg"></span></div>
+    <p class="hint">Настройки читаются при запуске, поэтому после сохранения бот перезапускается; ответ, который он пишет в эту секунду, оборвётся.</p>
+  </section>
+
+  <section class="card">
+    <h2>Журнал бота</h2>
+    <pre id="log">Нажмите «Показать журнал».</pre>
+    <div class="actions" style="margin-top:10px"><button id="b-log" class="ghost">Показать журнал</button></div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+let current = null, oldest = 0, all = [];
+// Три раздела: «секретарь» — ваши личные переписки, где бот отвечает за вас; группы; лички людей с самим ботом.
+const KINDS = [['sec', 'Секретарь', 'бизнес-чат'], ['group', 'Чаты', 'группа'], ['dm', 'Лички с ботом', 'личка']];
+let kind = localStorage.getItem('lona-kind') || 'sec';
+function drawChats() {
+  $('kinds').replaceChildren(...KINDS.map(([id, title, k]) => {
+    const n = all.filter(c => c.kind === k).length, b = el('button', '', title + ' · ' + n);
+    b.type = 'button'; b.setAttribute('role', 'tab'); b.setAttribute('aria-selected', id === kind ? 'true' : 'false');
+    b.onclick = () => { kind = id; localStorage.setItem('lona-kind', id); drawChats(); };
+    return b;
+  }));
+  const want = KINDS.find(x => x[0] === kind)[2], list = all.filter(c => c.kind === want);
+  $('count').textContent = all.length ? 'всего чатов: ' + all.length : 'никто не писал';
+  if (!list.length) { $('chats').replaceChildren(el('p', 'hint', 'В этом разделе за выбранный период никто не писал.')); return; }
+  $('chats').replaceChildren(...list.map(c => {
+    const b = el('button', 'lv-chat' + (current === c.id ? ' on' : ''));
+    if (c.day) b.append(el('span', 'badge', '+' + c.day));
+    b.append(el('b', '', nameOf(c)), el('small', '', when(c.last) + ' · сообщений: ' + c.user), el('small', '', (c.last_role === 'model' ? 'бот: ' : '') + c.last_text));
+    b.title = 'За сутки: ' + c.day + ', за неделю: ' + c.week;
+    b.onclick = () => openChat(c);
+    return b;
+  }));
+}
+function say(text, err) { $('msg').textContent = text; $('msg').className = 'msg ' + (err ? 'err' : 'ok'); }
+async function api(path, post) {
+  try {
+    const r = await fetch('/api/lona/' + path, post === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(post === true ? {} : post) });
+    return await r.json();
+  } catch (e) { return { ok: false, error: 'Сервер не ответил' }; }
+}
+const when = ts => { const d = new Date(ts * 1000), n = new Date(); return (d.toDateString() === n.toDateString() ? '' : d.toLocaleDateString('ru', { day: 'numeric', month: 'short' }) + ' ') + d.toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' }); };
+const nameOf = c => c.title || (c.kind === 'бизнес-чат' ? 'собеседник ' + (c.id - 1e15) : c.kind + ' ' + c.id);
+async function load() {
+  const d = await api('overview?days=' + $('days').value);
+  if (!d.ok) {
+    say(d.auth ? 'Нужен вход владельца: откройте главную страницу админки и войдите.' : (d.error || 'Не удалось загрузить'), true);
+    return;
+  }
+  $('st').replaceChildren(Object.assign(el('span', 'dot'), { style: 'background:' + (d.running ? 'var(--good)' : 'var(--crit)') }), d.running ? 'работает' : 'остановлен');
+  $('since').textContent = d.since || '—';
+  $('total').textContent = d.total_chats + ' чатов, ' + d.total_messages + ' записей';
+  $('months').textContent = d.months.map(m => m.month.slice(5) + '.' + m.month.slice(2, 4) + ': ' + m.user).join(' · ') || '—';
+  all = d.chats; drawChats();
+}
+function draw(list, prepend) {
+  const box = $('msgs'), frag = document.createDocumentFragment();
+  let day = '';
+  for (const m of list) {
+    const d = new Date(m.ts * 1000).toLocaleDateString('ru', { day: 'numeric', month: 'long' });
+    if (d !== day) { day = d; frag.append(el('div', 'lv-day', d)); }
+    const e = el('div', 'lv-m' + (m.role === 'model' ? ' mine' : ''), m.text);
+    e.append(el('time', '', new Date(m.ts * 1000).toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' })));
+    frag.append(e);
+  }
+  if (prepend) { const h = box.scrollHeight; box.querySelector('.lv-more')?.remove(); box.prepend(frag); box.scrollTop = box.scrollHeight - h; }
+  else { box.replaceChildren(frag); box.scrollTop = box.scrollHeight; }
+}
+async function more(prepend) {
+  const d = await api('chat?id=' + current + '&limit=80' + (prepend && oldest ? '&before=' + oldest : ''));
+  if (!d.ok) { say(d.error || 'Переписка не загрузилась', true); return; }
+  draw(d.messages, prepend);
+  if (d.messages.length) oldest = d.messages[0].id;
+  if (d.more) { const b = el('button', 'ghost lv-more', 'Показать раньше'); b.onclick = () => more(true); $('msgs').prepend(b); }
+}
+async function openChat(c) {
+  current = c.id; oldest = 0;
+  $('c-title').textContent = nameOf(c);
+  $('c-sub').textContent = (c.kind === 'бизнес-чат' ? 'секретарь' : c.kind) + ' · номер ' + c.id + (c.authors.length ? ' · писали: ' + c.authors.map(a => a[0] + ' — ' + a[1]).join(', ') : '');
+  document.querySelectorAll('.lv-chat').forEach(b => b.classList.remove('on'));
+  await more(false);
+  load();
+}
+$('days').onchange = load;
+$('b-refresh').onclick = async e => { e.target.disabled = true; await load(); e.target.disabled = false; say('Обновлено'); };
+$('b-restart').onclick = async e => {
+  if (!confirm('Перезапустить основного бота? Ответы, которые он сейчас пишет, оборвутся.')) return;
+  e.target.disabled = true; const d = await api('restart', true); e.target.disabled = false;
+  say(d.ok ? 'Бот перезапущен' : (d.error || 'Не получилось'), !d.ok); setTimeout(load, 2500);
+};
+$('b-log').onclick = async e => { e.target.disabled = true; const d = await api('log'); e.target.disabled = false; $('log').textContent = d.ok ? d.lines.join('\n') : (d.error || 'Журнал не загрузился'); $('log').scrollTop = $('log').scrollHeight; };
+// ---------- модели: порядок и вкл/выкл ----------
+let chain = [];
+async function saveChain() {
+  const d = await api('providers', { chain: chain.map(x => ({ id: x.id, on: x.on })) });
+  if (d.ok) say('Порядок моделей сохранён'); else { say(d.error || 'Не сохранилось', true); loadChain(); }
+}
+function drawChain() {
+  let n = 0;
+  $('prov-list').replaceChildren(...chain.map((x, i) => {
+    const live = x.on && x.ready, row = el('div', 'prov' + (live ? '' : ' off')); row.dataset.i = i;
+    const grip = el('span', 'grip', '⠿'); grip.title = 'Перетащить';
+    const cb = el('input'); cb.type = 'checkbox'; cb.checked = x.on; cb.disabled = !x.ready; cb.setAttribute('aria-label', 'Использовать');
+    cb.onchange = () => { x.on = cb.checked; drawChain(); saveChain(); };
+    const t = el('div', 't'); t.append(el('b', '', x.name), el('span', '', x.title + (x.ready ? '' : ' · нет ключа')));
+    row.append(grip, el('span', 'num', live ? String(++n) : '–'), cb, t);
+    grip.onpointerdown = e => {
+      e.preventDefault(); grip.setPointerCapture(e.pointerId); row.classList.add('drag');
+      const list = $('prov-list'); let moved = false;
+      grip.onpointermove = ev => {
+        const rows = [...list.children], me = rows.indexOf(row);
+        const over = rows.findIndex(r => { const b = r.getBoundingClientRect(); return ev.clientY >= b.top && ev.clientY <= b.bottom; });
+        if (over < 0 || over === me) return;
+        list.insertBefore(row, over > me ? rows[over].nextSibling : rows[over]); moved = true;
+      };
+      grip.onpointerup = grip.onpointercancel = () => {
+        grip.onpointermove = grip.onpointerup = grip.onpointercancel = null; row.classList.remove('drag');
+        if (!moved) return;
+        chain = [...list.children].map(r => chain[+r.dataset.i]); drawChain(); saveChain();
+      };
+    };
+    return row;
+  }));
+  $('prov-note').textContent = n ? 'Сейчас по порядку используются модели с номерами 1–' + n + '.' : 'Не включена ни одна модель с ключом.';
+}
+async function loadChain() { const d = await api('providers'); if (d.ok) { chain = d.chain; drawChain(); } }
+// ---------- промпты ----------
+async function loadPrompt() {
+  const d = await api('prompt?name=' + $('p-name').value);
+  if (!d.ok) return;
+  $('p-text').value = d.text; $('p-size').textContent = d.text.length + ' знаков'; $('p-msg').textContent = '';
+  if (d.tools && !$('p-name').querySelector('optgroup')) {
+    const g = document.createElement('optgroup'); g.label = 'Инструкции инструментов';
+    d.tools.forEach(t => { const o = el('option', '', t); o.value = 'tool:' + t; g.append(o); });
+    $('p-name').append(g);
+  }
+}
+$('p-name').onchange = loadPrompt;
+$('p-text').oninput = () => { $('p-size').textContent = $('p-text').value.length + ' знаков · не сохранено'; };
+$('b-prompt').onclick = async e => {
+  e.target.disabled = true; const d = await api('prompt?name=' + $('p-name').value, { text: $('p-text').value }); e.target.disabled = false;
+  $('p-msg').textContent = d.ok ? 'Сохранено, ' + d.size + ' знаков' : (d.error || 'Не сохранилось'); $('p-msg').className = 'msg ' + (d.ok ? 'ok' : 'err');
+  if (d.ok) $('p-size').textContent = d.size + ' знаков';
+};
+// ---------- настройки ----------
+let fields = [];
+async function loadSettings() {
+  const d = await api('settings'); if (!d.ok) return;
+  fields = d.fields;
+  $('set-list').replaceChildren(...fields.map(f => {
+    const row = el('label', 'set'); row.append(el('span', '', f.title + (f.kind === 'int' ? ' (' + f.min + '–' + f.max + ')' : '')));
+    let inp;
+    if (f.kind === 'select') { inp = el('select'); f.options.forEach(o => { const op = el('option', '', o); op.value = o; inp.append(op); }); }
+    else { inp = el('input'); inp.type = 'text'; if (f.kind === 'int') inp.inputMode = 'numeric'; }
+    inp.value = f.value; inp.dataset.key = f.key; row.append(inp); return row;
+  }));
+}
+$('b-set').onclick = async e => {
+  if (!confirm('Сохранить настройки и перезапустить основного бота?')) return;
+  const values = {}; document.querySelectorAll('#set-list [data-key]').forEach(i => { values[i.dataset.key] = i.value; });
+  e.target.disabled = true; const d = await api('settings', { values }); e.target.disabled = false;
+  $('s-msg').textContent = d.ok ? 'Сохранено, бот перезапущен' : (d.error || 'Не сохранилось'); $('s-msg').className = 'msg ' + (d.ok ? 'ok' : 'err');
+  setTimeout(load, 2500);
+};
+// ---------- внешние инструменты ----------
+async function loadMcp() {
+  const d = await api('mcp'); if (!d.ok) return;
+  let total = 0;
+  $('mcp-list').replaceChildren(...d.servers.map(s => {
+    const row = el('label', 'prov' + (s.on ? '' : ' off')), cb = el('input'); cb.type = 'checkbox'; cb.checked = s.on;
+    cb.onchange = async () => { const r = await api('mcp', { name: s.name, on: cb.checked }); say(r.ok ? 'Сохранено' : (r.error || 'Не сохранилось'), !r.ok); loadMcp(); };
+    const t = el('div', 't'); if (s.on) total += s.tools.length;
+    t.append(el('b', '', s.title), el('span', '', s.tools.length ? 'инструментов: ' + s.tools.length + ' — ' + s.tools.join(', ') : (s.on ? 'список появится после первого обращения бота' : 'выключено')));
+    row.append(cb, t); return row;
+  }));
+  $('mcp-note').textContent = total ? 'Всего доступно внешних инструментов: ' + total + '.' : '';
+}
+load(); loadChain(); loadPrompt(); loadSettings(); loadMcp();
+</script>
+</body>
+</html>
