@@ -286,12 +286,15 @@ def _clear_sync(chat_id: int) -> None:
         log.warning("Не удалось записать очистку чата %s в архив: %s", chat_id, exc)
 
 
-async def clear(chat_id: int) -> None:
-    """Забывает историю чата — вызывается из /reset."""
-    try:
-        await asyncio.to_thread(_clear_sync, chat_id)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("Не удалось очистить историю чата %s: %s", chat_id, exc)
+async def clear(chat_id: int) -> bool:
+    """Забывает историю чата — вызывается из /reset. False — с диска стереть не вышло."""
+    for attempt in range(2):
+        try:
+            await asyncio.to_thread(_clear_sync, chat_id)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Не удалось очистить историю чата %s (попытка %s): %s", chat_id, attempt + 1, exc)
+    return False
 
 
 def _search_sync(chat_id: int, pattern: str, limit: int) -> list[tuple]:

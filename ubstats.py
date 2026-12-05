@@ -16,10 +16,11 @@ METRICS = [("mat", "мат", 1.5), ("caps", "капс", 1.0), ("flood", "флу�
 
 def collect(chat: str, days: int = 30, min_msgs: int = 150, me_id: int = 0) -> list[dict]:
     since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
-    with ubdb._lock:
-        rows = ubdb.db().execute(
-            "SELECT id, date, sender_id, name, text, media FROM messages WHERE chat = ? AND date >= ? ORDER BY id",
-            (chat, since)).fetchall()
+    # Своим соединением только для чтения: под общим замком базы обход большого чата на секунды
+    # останавливал запись и чтение во всех остальных чатах.
+    rows = ubdb._read_only(
+        "SELECT id, date, sender_id, name, text, media FROM messages WHERE chat = ? AND date >= ? ORDER BY id",
+        (chat, since))
     u = defaultdict(lambda: {"n": 0, "mat": 0, "caps": 0, "night": 0, "excl": 0, "words": 0, "media": 0,
                              "texts": Counter(), "hours": Counter(), "run": 0, "maxrun": 0, "name": ""})
     prev = None

@@ -341,19 +341,30 @@ def split_message(text: str) -> list[str]:
     return [text[i : i + TG_MESSAGE_LIMIT] for i in range(0, len(text), TG_MESSAGE_LIMIT)] or [""]
 
 
-async def forget(chat_id: int) -> None:
+async def forget(chat_id: int) -> bool:
     """Стирает историю чата. Не ждёт текущего ответа (он может идти минутами):
     увеличивает эпоху, и уже начатый ответ потом не запишется в историю."""
     async with _write_locks[chat_id]:
         _epoch[chat_id] += 1
         history.pop(chat_id, None)
-        await storage.clear(chat_id)
+        return await storage.clear(chat_id)
+
+
+_NOT_ERASED = ("Из памяти историю убрал, но стереть её с диска не получилось — после перезапуска она "
+               "может вернуться. Попробуй /clear ещё раз чуть позже.")
 
 
 @dp.message(CommandStart())
 async def on_start(message: Message) -> None:
-    await forget(message.chat.id)
+    if (message.text or "").split()[1:] == ["inline"]:
+        # Сюда приводит подсказка над пустой инлайн-выдачей («/start inline»): это не просьба начать
+        # заново, и стирать переписку из-за неё нельзя.
+        await message.answer("Чтобы спросить меня в любом чате, набери там моё имя через @ и вопрос после него.")
+        return
+    erased = await forget(message.chat.id)
     log.info("chat %s: /start — история очищена", message.chat.id)
+    if not erased:
+        await message.answer(_NOT_ERASED)
     await message.answer(
         "Привет! Я бот на Gemini — просто напиши мне вопрос.\n\n"
         "/reset — очистить историю диалога\n"
@@ -386,7 +397,9 @@ async def on_clear(message: Message) -> None:
     in_memory = len(history.get(chat_id, []))
     on_disk, _, _ = await storage.chat_stats(chat_id)
 
-    await forget(chat_id)
+    if not await forget(chat_id):
+        await message.answer(_NOT_ERASED)
+        return
     log.info("chat %s: история очищена (%s сообщений)", chat_id, on_disk)
 
     if not on_disk and not in_memory:
@@ -473,6 +486,9 @@ async def handle_text(message: Message, user_text: str, epoch: int | None = None
             why = "модель не ответила вовремя" if isinstance(exc, asyncio.TimeoutError) else str(exc)
             again = ("Отправь эти сообщения ещё раз." if count > 1 else "Отправь сообщение ещё раз.")
             await _safe_answer(message, f"Не получилось ответить: {why}\n{again}")
+            # Файлы, которые инструменты успели создать до сбоя, никому уже не уйдут — не копим их на диске.
+            for item in tools.take_files():
+                tools.discard_generated(item["path"])
             return
 
         files = tools.take_files()
@@ -608,6 +624,15 @@ async def _safe_answer(message: Message, text: str) -> None:
 MEDIA_INLINE_MAX = 12 * 1024 * 1024   # ролик крупнее модели целиком не отдаём — берём кадр-превью
 
 
+# Что Gemini принимает картинкой или роликом. Остальное (svg, bmp, psd, mkv…) прикладывать нельзя:
+# запрос с таким вложением отклоняют все модели подряд, и ответ уходил резерву или не приходил вовсе.
+_INLINE_MIME = {
+    "image/png", "image/jpeg", "image/webp", "image/heic", "image/heif",
+    "video/mp4", "video/mpeg", "video/mov", "video/quicktime", "video/avi", "video/x-flv", "video/mpg",
+    "video/webm", "video/wmv", "video/3gpp",
+}
+
+
 async def fetch_attachment(file_id: str, size: int) -> bytes | None:
     """Скачивает вложение из Telegram. None — если слишком большое или сбой."""
     if incoming.too_big(size or 0):
@@ -636,16 +661,26 @@ async def on_document(message: Message) -> None:
         async with typing(chat_id):
             data = await fetch_attachment(doc.file_id, doc.file_size)
         if data is None:
-            await message.answer(
-                f"Файл слишком большой ({(doc.file_size or 0) // 1024 // 1024} МБ). "
-                "Telegram отдаёт ботам не больше 20 МБ."
-            )
+            if incoming.too_big(doc.file_size or 0):
+                await message.answer(
+                    f"Файл слишком большой ({(doc.file_size or 0) // 1024 // 1024} МБ). "
+                    "Telegram отдаёт ботам не больше 20 МБ."
+                )
+            else:
+                await message.answer("Не получилось скачать файл из Telegram. Пришли его ещё раз.")
             return
-        path = incoming.save_incoming(doc.file_name or "file", data)
+        # В отдельном потоке: разбор PDF на сотни страниц идёт десятки секунд, и всё это время бот
+        # не отвечал бы ни в одном чате.
+        saved = await asyncio.to_thread(incoming.save_incoming, doc.file_name or "file", data)
+        path = tools.claim_file(saved, message.chat.id)
         log.info("chat %s: получен документ %s (%s КБ)", chat_id, doc.file_name, len(data) // 1024)
-        body = incoming.describe(path, message.caption or "")
-        mime = doc.mime_type or ""
-        if mime.startswith(("image/", "video/")) and len(data) <= MEDIA_INLINE_MAX:
+        try:
+            body = await asyncio.wait_for(asyncio.to_thread(incoming.describe, path, message.caption or ""), 180)
+        except asyncio.TimeoutError:
+            body = (f"[файл {doc.file_name or 'без имени'}: разобрать содержимое за отведённое время не удалось]"
+                    + (f"\n{message.caption}" if message.caption else ""))
+        mime = (doc.mime_type or "").lower()
+        if mime in _INLINE_MIME and len(data) <= MEDIA_INLINE_MAX:
             # Картинка или ролик, присланные файлом: модель должна их видеть, а не гадать по имени файла.
             async with typing(chat_id):
                 desc = await gemini_client.describe_media(data, mime, "видео" if mime.startswith("video/") else "изображение",
@@ -813,12 +848,33 @@ async def reminder_loop() -> None:
                     log.warning("Не отправить напоминание #%s: %s", rid, str(exc)[:100])
                     # Чат мог быть удалён или бот из него исключён — тогда
                     # повторять бессмысленно, гасим, чтобы не копилось.
-                    if "chat not found" in str(exc).lower() or "blocked" in str(exc).lower():
+                    low = str(exc).lower()
+                    final = any(mark in low for mark in (
+                        "chat not found", "blocked", "kicked", "deactivated", "forbidden",
+                        "not a member", "have no rights", "peer_id_invalid"))
+                    new_id = getattr(exc, "migrate_to_chat_id", None)
+                    if new_id:
+                        # Группа стала супергруппой: у неё новый номер, старый уже не оживёт.
+                        try:
+                            await bot.send_message(new_id, f"Напоминание: {text}")
+                        except Exception as again:  # noqa: BLE001
+                            log.warning("Напоминание #%s: и по новому номеру чата не ушло: %s", rid, str(again)[:100])
+                        final = True
+                    _remind_fails[rid] = _remind_fails.get(rid, 0) + 1
+                    if final or _remind_fails[rid] >= REMINDER_MAX_TRIES:
                         storage.mark_done(rid)
+                        _remind_fails.pop(rid, None)
+                        log.warning("Напоминание #%s снято: доставить его некуда", rid)
         except Exception as exc:  # noqa: BLE001 — цикл не должен умирать
             log.warning("Сбой в цикле напоминаний: %s", exc)
 
         await asyncio.sleep(REMINDER_TICK_SECONDS)
+
+
+# Сколько раз подряд напоминание не ушло. Раньше недоставляемое (бота выгнали из группы, чат удалён)
+# повторялось каждые 20 секунд без конца. 180 попыток — около часа: сбой сети столько не длится.
+_remind_fails: dict[int, int] = {}
+REMINDER_MAX_TRIES = 180
 
 
 async def main() -> None:

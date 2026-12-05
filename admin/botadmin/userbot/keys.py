@@ -34,7 +34,7 @@ def _gem_keys():
 
 
 def _env_write(lines):
-    tmp = UB_ENV.with_suffix(".tmp")
+    tmp = UB_ENV.with_name(f"{UB_ENV.name}.keys.{os.getpid()}.tmp")   # своё имя: «.env.tmp» занят записью настроек
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")

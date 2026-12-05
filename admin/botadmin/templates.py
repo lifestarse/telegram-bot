@@ -5,7 +5,7 @@ from pathlib import Path
 import json
 import os
 import re
-from .core import MAIN, _data, _dir, _env_read, _env_write, _err, _instance, _json_file, _owner_id, _restart_if_running, bp
+from .core import MAIN, _data, _dir, _dip_rescale, _env_read, _env_write, _err, _instance, _json_file, _owner_id, _restart_if_running, bp
 from .people import _chat_key, _chosen_chats, _people
 from .settings_schema import CHAT_FLAGS, TEMPLATE_KEEP, _SET, mod_apply
 
@@ -85,6 +85,7 @@ def _tpl_snapshot(name: str) -> dict:
 
 def _tpl_apply(name: str, snap: dict) -> None:
     env = _env_read(name)
+    old_scale = env.get("USERBOT_DIP_SCALE")
     d = _data(name)
     text = str(snap.get("persona", ""))[:6000]
     if text.strip():
@@ -98,6 +99,7 @@ def _tpl_apply(name: str, snap: dict) -> None:
             env[k] = str(saved[k])
         elif not partial and k not in TEMPLATE_KEEP:
             env.pop(k, None)
+    _dip_rescale(name, old_scale, env.get("USERBOT_DIP_SCALE"))   # иначе счёты остались бы в прежней шкале
     _env_write(name, env)
     for fname in ("roles", "remember", "attitudes"):
         if partial and fname not in snap:

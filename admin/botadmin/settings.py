@@ -4,7 +4,7 @@ from flask import request
 import json
 import re
 import time
-from .core import _data, _dir, _env_read, _env_write, _err, _instance, _json_file, _restart_if_running, bp
+from .core import _data, _dir, _dip_rescale, _env_read, _env_write, _err, _instance, _json_file, _restart_if_running, bp
 from .people import _chat_key, _chat_list, _chosen_chats, _people
 from .settings_schema import (ATTITUDE_NAMES, CHAT_FLAGS, MOD_COMMANDS, MOD_RULES_DEFAULT, ROLE_PRESETS, SETTINGS, _SET,
                               _show, _store, mod_apply, mod_state)
@@ -118,21 +118,7 @@ def settings_save(token):
             env["USERBOT_LIVE_LINES"] = env["USERBOT_CONTEXT"]
     except ValueError:
         pass
-    try:   # шкалу дипломатии поменяли — набранные счёты переводим в новую шкалу, чтобы друзья остались друзьями
-        old_scale = float(_env_read(name).get("USERBOT_DIP_SCALE") or 100)
-        new_scale = float(env.get("USERBOT_DIP_SCALE") or 100)
-        if new_scale != old_scale:
-            f = _data(name) / "diplomacy.json"
-            dip = _json_file(f, {})
-            k = new_scale / old_scale
-            for e in dip.values():
-                e["s"] = round(float(e.get("s", 0)) * k, 2)
-                for ev in e.get("log") or []:
-                    ev["s"] = round(ev.get("s", 0) * k)
-                    ev["d"] = round(ev.get("d", 0) * k, 1)
-            f.write_text(json.dumps(dip, ensure_ascii=False), encoding="utf-8")
-    except (ValueError, OSError):
-        pass
+    _dip_rescale(name, _env_read(name).get("USERBOT_DIP_SCALE"), env.get("USERBOT_DIP_SCALE"))
     _env_write(name, env)
     d = _data(name)
     allowed = {_chat_key(c) for c in _chosen_chats(name, env)}

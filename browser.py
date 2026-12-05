@@ -18,7 +18,23 @@ from config import (
     DNS_OVER_HTTPS,
 )
 
+import netguard
+
 log = logging.getLogger(__name__)
+
+
+async def _route_guard(route) -> None:
+    """Картинки, шрифты, медиа, реклама — не грузим; внутренние адреса сервера и локальной сети — тоже
+    (страница или перенаправление могли бы увести браузер на 127.0.0.1)."""
+    request = route.request
+    try:
+        if (request.resource_type in ("image", "media", "font") or _is_blocked(request.url)
+                or not await netguard.aurl_public(request.url)):
+            await route.abort()
+        else:
+            await route.continue_()
+    except Exception:  # noqa: BLE001 — страница уже закрыта
+        pass
 
 # Заголовки страниц-заглушек, которые показывают защиты вроде Cloudflare,
 # пока проверяют браузер. Настоящий контент появляется через несколько секунд.
@@ -135,15 +151,7 @@ async def render(url: str) -> tuple[str, str]:
 
         # Картинки, шрифты и медиа не нужны — нам важен только текст,
         # а без них страница грузится заметно быстрее.
-        await page.route(
-            "**/*",
-            lambda route: asyncio.ensure_future(
-                route.abort()
-                if route.request.resource_type in ("image", "media", "font")
-                or _is_blocked(route.request.url)
-                else route.continue_()
-            ),
-        )
+        await page.route("**/*", _route_guard)
 
         await page.goto(url, timeout=BROWSER_TIMEOUT_SECONDS * 1000, wait_until="domcontentloaded")
         # Даём JS дорисовать содержимое. networkidle надёжнее, но на сайтах
@@ -160,10 +168,9 @@ async def render(url: str) -> tuple[str, str]:
         if any(marker in title.lower() for marker in _CHALLENGE_MARKERS):
             log.info("Похоже на проверку браузера, жду прохождения: %s", title)
             try:
-                await page.wait_for_function(
-                    "() => !/just a moment|один момент|checking your browser|attention required/i"
-                    ".test(document.title)",
-                    timeout=CHALLENGE_WAIT_MS,
+                await page.wait_for_function(   # тот же список, что в _CHALLENGE_MARKERS («подождите» тут не было)
+                    "(marks) => !marks.some(m => document.title.toLowerCase().includes(m))",
+                    arg=list(_CHALLENGE_MARKERS), timeout=CHALLENGE_WAIT_MS,
                 )
                 await page.wait_for_timeout(1000)
                 title = await page.title()
@@ -320,15 +327,7 @@ async def links(url: str, contains: str = "", limit: int = 200) -> list[dict]:
         page = await context.new_page()
         # Реклама и трекеры не нужны и здесь: без них оглавление
         # с сотнями ссылок грузится заметно быстрее.
-        await page.route(
-            "**/*",
-            lambda route: asyncio.ensure_future(
-                route.abort()
-                if route.request.resource_type in ("image", "media", "font")
-                or _is_blocked(route.request.url)
-                else route.continue_()
-            ),
-        )
+        await page.route("**/*", _route_guard)
         await page.goto(url, timeout=BROWSER_TIMEOUT_SECONDS * 1000, wait_until="domcontentloaded")
         try:
             await page.wait_for_load_state("networkidle", timeout=BROWSER_WAIT_MS)

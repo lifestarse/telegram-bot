@@ -23,8 +23,18 @@ def _assist_state(env: dict, name: str = "") -> dict:
     owner = _owner_id(name, env)
     users = [u for u in env.get("USERBOT_ASSIST_USERS", owner).split(",") if u.strip()]
     return {"on": env.get("USERBOT_ASSIST", "0") == "1", "owner": owner, "users": users,
-            "groups": [{"id": gid, "title": title, "on": not allowed or all(t in allowed for t in names)}
+            "groups": [{"id": gid, "title": title, "on": not allowed or _group_on(names, allowed)}
                        for gid, (title, names) in TOOL_GROUPS.items()]}
+
+
+# Инструменты, добавленные в группы позже остальных. В списках, сохранённых до этого, их нет — и группа
+# показывалась выключенной, а первое же сохранение вкладки убирало из неё рабочие инструменты.
+_ADDED_LATER = {"run_script", "generate_image"}
+
+
+def _group_on(names: list, allowed: set) -> bool:
+    old = [t for t in names if t not in _ADDED_LATER] or names
+    return all(t in allowed for t in old)
 
 
 @bp.route("/ext/<token>/api/user_find", methods=["POST"])

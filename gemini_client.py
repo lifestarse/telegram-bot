@@ -175,6 +175,7 @@ def reload_prompt() -> int:
     """Перечитывает prompt.md и пересобирает конфиг запроса. Возвращает длину промпта."""
     global _CONFIG
     prompt = config.load_prompt()
+    config.SYSTEM_PROMPT = prompt   # резервные провайдеры берут промпт отсюда — иначе жили бы на старом до перезапуска
     _CONFIG = _build_config(prompt)
     log.info("Системный промпт перечитан (%s символов)", len(prompt))
     return len(prompt)
@@ -241,15 +242,30 @@ def _retry_after(exc: Exception) -> float:
     if re.search(r"PerDay|per day|generate_content_free_tier_requests", text, re.IGNORECASE):
         return float(DAILY_COOLDOWN_SECONDS)
 
+    delay = _retry_delay(text)
+    return delay if delay is not None else float(MODEL_COOLDOWN_SECONDS)
+
+
+def _retry_delay(text: str) -> float | None:
+    """Сколько секунд Google просит подождать ('retryDelay': '3.5s'); None — не сказал."""
     match = re.search(r"'retryDelay':\s*'(\d+(?:\.\d+)?)s'", text)
-    if match:
-        return float(match.group(1))
-    return float(MODEL_COOLDOWN_SECONDS)
+    return float(match.group(1)) if match else None
+
+
+def _slot(models: list[str], phase: str) -> str:
+    """Под каким именем хранится указатель «с какой модели начинать». У фазы answer три разных списка
+    (сильные, облегчённые, оба сразу), и общий указатель сбивал их друг другу: после ответа пятой
+    облегчённой модели сильные начинали с пятой же."""
+    if phase != "answer" or models is MODELS:
+        return phase
+    return "answer:lite" if models is WEAK_MODELS else "answer:all"
 
 
 def _order(models: list[str], phase: str, ignore_cooldown: bool = False) -> list[str]:
     """Модели по кругу начиная с текущей; отдыхающие после квоты отбрасываем."""
-    start = _current[phase] % len(models)
+    if not models:
+        return []
+    start = _current.get(_slot(models, phase), 0) % len(models)
     rotated = models[start:] + models[:start]
     if ignore_cooldown:
         return rotated
@@ -287,6 +303,30 @@ def _overhead_tokens(cfg) -> int:
     return total
 
 
+def _has_tool_part(content) -> bool:
+    return any(getattr(p, "function_response", None) or getattr(p, "function_call", None)
+               for p in (content.parts or []))
+
+
+def _content_tokens(content) -> int:
+    """Оценка размера реплики вместе с вызовами инструментов и их результатами (раньше они считались
+    за ноль, и страница на 40 тысяч знаков из open_url не учитывалась в лимите Gemma)."""
+    total = 0
+    for part in content.parts or []:
+        if getattr(part, "text", None):
+            total += config.estimate_tokens(part.text)
+        for attr in ("function_response", "function_call"):
+            item = getattr(part, attr, None)
+            if item is None:
+                continue
+            payload = getattr(item, "response", None) if attr == "function_response" else getattr(item, "args", None)
+            try:
+                total += config.estimate_tokens(json.dumps(payload or {}, ensure_ascii=False, default=str))
+            except (TypeError, ValueError):
+                total += config.estimate_tokens(str(payload))
+    return total
+
+
 def _fit_context(contents: list[types.Content], model: str, cfg=None) -> list[types.Content]:
     """Подрезает историю под конкретную модель.
 
@@ -304,20 +344,22 @@ def _fit_context(contents: list[types.Content], model: str, cfg=None) -> list[ty
         limit = min(limit, max(room, 1000))
     total = 0
     keep_from = len(contents)
+    # Последний обычный вопрос пользователя и всё, что после него (вызовы инструментов и их результаты),
+    # не режем: обрезка посреди цепочки оставляла результат инструмента без его вызова, и Google
+    # отклонял такой запрос целиком.
+    anchor = len(contents) - 1
+    while anchor > 0 and (contents[anchor].role == "model" or _has_tool_part(contents[anchor])):
+        anchor -= 1
 
     for i in range(len(contents) - 1, -1, -1):
-        total += sum(
-            config.estimate_tokens(part.text or "")
-            for part in (contents[i].parts or [])
-            if getattr(part, "text", None)
-        )
-        if total > limit and i != len(contents) - 1:
+        total += _content_tokens(contents[i])
+        if total > limit and i < anchor:
             break
         keep_from = i
 
     # История должна начинаться с реплики пользователя, иначе повисший ответ
-    # модели читается как ответ на неизвестный вопрос.
-    while keep_from < len(contents) and contents[keep_from].role == "model":
+    # модели читается как ответ на неизвестный вопрос. Результат инструмента — тоже не начало.
+    while keep_from < anchor and (contents[keep_from].role == "model" or _has_tool_part(contents[keep_from])):
         keep_from += 1
 
     if keep_from:
@@ -444,10 +486,10 @@ def _track(model: str, index: int, outcome: str, exc: Exception | None = None) -
                 for quota_id, value in found:
                     c.execute("INSERT OR REPLACE INTO limits (model, quota_id, lim, ts) VALUES (?, ?, ?, ?)",
                               (model, quota_id, int(value), time.time()))
-                delay = re.search(r"'retryDelay': '(\d+)s'", text)
+                delay = _retry_delay(text)
                 if found:
                     c.execute("INSERT OR REPLACE INTO exhausted (key, model, quota_id, until) VALUES (?, ?, ?, ?)",
-                              (index + 1, model, found[0][0], time.time() + (int(delay.group(1)) if delay else 60)))
+                              (index + 1, model, found[0][0], time.time() + (delay if delay is not None else 60)))
     except Exception:  # noqa: BLE001
         pass
 
@@ -592,18 +634,25 @@ async def _request(
     ignore_cooldown: bool = False,
     cfg: types.GenerateContentConfig | None = None,
     _waited: bool = False,
+    last_resort: bool = True,
 ) -> tuple[types.GenerateContentResponse, str]:
-    """Один запрос с перебором моделей и ключей. Возвращает ответ и имя модели."""
+    """Один запрос с перебором моделей и ключей. Возвращает ответ и имя модели.
+
+    last_resort=False — у вызывающего есть следующая ступень (облегчённые модели, резерв): если здесь
+    всё на паузе, сразу RuntimeError, без обхода отдыхающих моделей и без ожидания. Иначе каждое
+    сообщение при исчерпанных сильных моделях заново дёргало их и ждало 5 секунд впустую.
+    """
     apply_auto_models()
     last_error: Exception | None = None
 
     plan = _order(models, phase, ignore_cooldown)
-    if not plan and not ignore_cooldown:
+    if not plan and not ignore_cooldown and last_resort:
         # Все модели списка «отдыхают» после перегрузки. Раньше это сразу давало «все модели недоступны»,
         # хотя ни одного запроса не было сделано. Лучше попробовать отдыхающих, чем промолчать:
         # исчерпанные за сутки ключи и минутный лимит при этом по-прежнему соблюдаются.
         plan = _order(models, phase, True)
     for model in plan:
+        model_error: Exception | None = None   # ошибки именно этой модели: чужая не должна отправлять её отдыхать
         for index, client in enumerate(_clients):
             if not key_alive(index):
                 continue
@@ -626,7 +675,7 @@ async def _request(
                 _track(model, index, "err")
                 raise
             except Exception as exc:  # noqa: BLE001 — SDK бросает разные типы
-                last_error = exc
+                last_error = model_error = exc
                 if note_key_error(index, exc):  # раньше проверки модели: в тексте 401 бывает слово «unsupported»
                     _track(model, index, "err")
                     continue
@@ -636,9 +685,9 @@ async def _request(
                 if _is_quota_error(exc):
                     log.warning("%s: ключ #%s исчерпан", model, index + 1)
                     _track(model, index, "quota", exc)
-                    wait = re.search(r"'retryDelay': '(\d+)s'", str(exc))
+                    wait = _retry_delay(str(exc))
                     # отдыхает ключ для всего семейства: под другим именем той же модели запас тот же
-                    _key_rest[(family, index)] = time.monotonic() + min(int(wait.group(1)) if wait else 60, 6 * 3600)
+                    _key_rest[(family, index)] = time.monotonic() + min(wait if wait is not None else 60, 6 * 3600)
                     continue
                 _track(model, index, "err")
                 log.warning("%s: ошибка на ключе #%s: %s", model, index + 1, str(exc)[:120])
@@ -657,7 +706,7 @@ async def _request(
 
             _track(model, index, "ok")
             # Успех: следующий запрос этой фазы стартует отсюда.
-            _current[phase] = models.index(model)
+            _current[_slot(models, phase)] = models.index(model)
             _cooldown.pop(model, None)
             # Отмечаем модель сразу, а не после готового ответа: инструменты
             # вызываются в середине цепочки, и model_status должен показывать
@@ -667,8 +716,8 @@ async def _request(
             return response, model
         else:
             # Ни один ключ не сработал — отправляем модель отдыхать.
-            if last_error and not is_key_dead(last_error) and _is_quota_error(last_error):
-                pause = _retry_after(last_error)
+            if model_error and not is_key_dead(model_error) and _is_quota_error(model_error):
+                pause = _retry_after(model_error)
                 if pause:
                     # вместе с ней отдыхают и другие имена того же семейства: квота у них общая
                     for sibling in set(MODELS + WEAK_MODELS + [model]):
@@ -678,13 +727,13 @@ async def _request(
 
     if last_error is None and not any(key_alive(i) for i in range(len(_clients))):
         raise RuntimeError(f"Все модели ({phase}) недоступны: все ключи Gemini отключены Google")
-    if last_error is None and not _waited:
+    if last_error is None and not _waited and last_resort:
         # Ни одного запроса не сделано: все пары «модель — ключ» пропущены (минутный лимит ключа выбран
         # предыдущими запросами, модели на паузе после 503). Через несколько секунд окно освобождается —
         # одна повторная попытка вместо мгновенного «недоступны» (из-за него бот молчал).
         log.info("%s: все модели и ключи на паузе — жду 5 с и пробую ещё раз", phase)
         await asyncio.sleep(5)
-        return await _request(models, phase, contents, True, cfg, _waited=True)
+        return await _request(models, phase, contents, True, cfg, _waited=True, last_resort=True)
     raise RuntimeError(f"Все модели ({phase}) недоступны. Последняя ошибка: {last_error}")
 
 
@@ -872,28 +921,33 @@ async def ask(history: list[types.Content]) -> tuple[str, str]:
     # Ступень 1: сильные модели Gemini — быстрые и качественные, но всего
     # 20 запросов в сутки на модель.
     chain = chain_ids()
+    carry: list[types.Content] = []   # инструменты, уже выполненные упавшими ступенями (см. _ask_gemini)
     if chain != ["gemini:strong", "gemini:lite"] + [f"fallback:{p['name']}" for p in FALLBACK_PROVIDERS]:
         # Порядок задан в админке: идём по нему. Не ответил никто — ниже прежний каскад «вопреки таймерам».
         for eid in chain:
             try:
                 if eid == "gemini:strong":
-                    text, model = await _ask_gemini(history, MODELS)
+                    text, model = await _ask_gemini(history, MODELS, carry, last_resort=False)
                 elif eid == "gemini:lite":
-                    text, model = await _ask_gemini(history, WEAK_MODELS)
+                    text, model = await _ask_gemini(history, WEAK_MODELS, carry, last_resort=False)
                 else:
                     fallback.begin_trace()
-                    text, model = await fallback.ask(history, only=eid.split(":", 1)[1])
-                    _trace_buf()[:] = _simple_trace(fallback.take_trace())
+                    try:
+                        text, model = await fallback.ask(history + _done_note(carry), only=eid.split(":", 1)[1])
+                    finally:
+                        made = _simple_trace(fallback.take_trace())
+                        carry.extend(made)
+                    _trace_buf()[:] = list(carry)
                 remember_model(model)
                 return text, model
             except Exception as exc:  # noqa: BLE001
                 log.warning("Очередь моделей: %s не ответил (%s)", eid, str(exc)[:120])
         log.warning("Все ступени очереди не ответили — пробую Gemini вопреки таймерам")
-        response, model = await _request(MODELS + WEAK_MODELS, "answer", history, ignore_cooldown=True)
+        response, model = await _request(MODELS + WEAK_MODELS, "answer", history + carry, ignore_cooldown=True)
         remember_model(model)
         return (response.text or "").strip() or "Пустой ответ от модели.", model
     try:
-        text, model = await _ask_gemini(history, MODELS)
+        text, model = await _ask_gemini(history, MODELS, carry, last_resort=False)
         remember_model(model)
         return text, model
     except RuntimeError as exc:
@@ -907,7 +961,7 @@ async def ask(history: list[types.Content]) -> tuple[str, str]:
     if WEAK_MODELS:
         try:
             log.info("Перехожу на lite-модели Gemini")
-            text, model = await _ask_gemini(history, WEAK_MODELS)
+            text, model = await _ask_gemini(history, WEAK_MODELS, carry, last_resort=False)
             remember_model(model)
             return text, model
         except RuntimeError as exc:
@@ -917,11 +971,14 @@ async def ask(history: list[types.Content]) -> tuple[str, str]:
     if FALLBACK_PROVIDERS:
         try:
             fallback.begin_trace()
-            text, model = await fallback.ask(history)
+            try:
+                text, model = await fallback.ask(history + _done_note(carry))
+            finally:
+                carry.extend(_simple_trace(fallback.take_trace()))
             remember_model(model)
             # Вызовы инструментов резерва — в тот же трейс: иначе пометка в истории
             # терялась как раз тогда, когда Gemini исчерпан и резерв ищет сам.
-            _trace_buf()[:] = _simple_trace(fallback.take_trace())
+            _trace_buf()[:] = list(carry)
             return text, model
         except Exception as exc:  # noqa: BLE001
             log.warning("Резервные провайдеры недоступны: %s", str(exc)[:120])
@@ -930,31 +987,62 @@ async def ask(history: list[types.Content]) -> tuple[str, str]:
     # ответа от «отдыхающей» модели, чем промолчать. Квота могла и обновиться.
     log.warning("Все ступени в паузе — пробую вопреки таймерам")
     response, model = await _request(
-        MODELS + WEAK_MODELS, "answer", history, ignore_cooldown=True
+        MODELS + WEAK_MODELS, "answer", history + carry, ignore_cooldown=True
     )
     remember_model(model)
     return (response.text or "").strip() or "Пустой ответ от модели.", model
 
 
+def _done_note(carry: list[types.Content]) -> list[types.Content]:
+    """Резервные провайдеры вызовов Gemini не понимают: уже сделанное пересказываем им текстом."""
+    lines = []
+    for content in carry:
+        for part in content.parts or []:
+            call = getattr(part, "function_call", None)
+            if call is not None:
+                lines.append(f"вызов {call.name}({_short(json.dumps(dict(call.args or {}), ensure_ascii=False, default=str), 300)})")
+            answer = getattr(part, "function_response", None)
+            if answer is not None:
+                lines.append(f"результат {answer.name}: {_short((answer.response or {}).get('result', ''), 3000)}")
+    if not lines:
+        return []
+    text = ("[Служебно: эти инструменты уже выполнены по этому запросу, повторно их не вызывай — "
+            "опирайся на результаты]\n" + "\n".join(lines))
+    return [types.Content(role="user", parts=[types.Part(text=text)])]
+
+
 async def _ask_gemini(
-    history: list[types.Content], models: list[str]
+    history: list[types.Content], models: list[str],
+    carry: list[types.Content] | None = None, last_resort: bool = True,
 ) -> tuple[str, str]:
+    """carry — общий на все ступени каскада список уже сделанных вызовов инструментов. Ступень, упавшая
+    посреди цепочки (квота кончилась после set_reminder или create_file), оставляет их там, и следующая
+    продолжает с того же места, а не выполняет инструменты заново: раньше выходило два напоминания
+    и два одинаковых файла."""
     history = list(history)  # трейс ниже считается от длины именно этого снимка
-    extra, used_tools = await _tool_phase(history)
+    done = carry if carry is not None else []
+    if done:
+        extra, used_tools = list(done), True
+    else:
+        extra, used_tools = await _tool_phase(history)
+        done.extend(extra)
     contents = history + extra
 
-    response, model = await _request(models, "answer", contents)
+    response, model = await _request(models, "answer", contents, last_resort=last_resort)
 
     # Сильная модель всё же попросила инструмент — обслуживаем прямо здесь,
     # иначе пользователь получит пустой ответ.
     steps = 0
     while response.function_calls and steps < config.MAX_TOOL_CALLS:
         steps += 1
-        contents = contents + [
+        step = [
             response.candidates[0].content,
             types.Content(role="user", parts=await _run_tools(response)),
         ]
-        response, model = await _request(models, "answer", contents)
+        contents = contents + step
+        done.extend(step)
+        _trace_buf()[:] = contents[len(history):]
+        response, model = await _request(models, "answer", contents, last_resort=last_resort)
 
     # Запоминаем цепочку инструментов этого захода: если сторожок в bot.py
     # погонит модель на второй круг, он вернёт ей эти реплики — без них

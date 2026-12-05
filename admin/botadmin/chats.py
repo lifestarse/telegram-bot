@@ -135,7 +135,12 @@ def main_chats(token):
             if not m:
                 return _err("Нужна ссылка t.me/имя, @имя или id вида -100…")
             g = m.group(1) or m.group(2) or m.group(3)
-            known.append(g)
+            # Тот же чат в другом написании (hell_ps / Hell_PS / @hell_ps) — не второй чат: иначе бот
+            # обслуживал бы его дважды и отвечал бы по два раза.
+            same = next((k for k in known if k.lstrip("@").lower() == g.lower()), None)
+            g = same or g
+            if same is None:
+                known.append(g)
             on.append(g)
         if "on" in body:
             want = [str(x) for x in body.get("on") or []]

@@ -397,9 +397,14 @@ async def wipe_group(c, ent, opts: set, served: bool) -> None:
 
 async def wipe_old_group(c, ent, opts: set) -> None:
     """Обычная группа, ставшая супергруппой: её старая история видна участникам отдельно."""
+    erased = False
     if "in_groups_all" in opts and is_admin(ent):
-        await _step(ent, "стереть старую историю у всех", _delete_where(c, ent, lambda m: not m.action))
-    elif "out_groups" in opts:
+        async def everyone():
+            nonlocal erased
+            await _delete_where(c, ent, lambda m: not m.action)
+            erased = True
+        await _step(ent, "стереть старую историю у всех", everyone())
+    if "out_groups" in opts and not erased:   # у всех стереть не дали — убираем хотя бы свои, как в wipe_group
         async def own():
             count("msgs_groups", await _delete_where(c, ent, lambda m: bool(m.out), from_user="me"))
         await _step(ent, "удалить мои сообщения", own())

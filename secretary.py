@@ -62,11 +62,21 @@ def reveals_bot(text: str) -> bool:
     return bool(_REVEAL.search(text))
 
 
+OWNER_FIRST = "[владелец написал первым]"
+
+
 def _last_incoming(chat_id: int) -> str:
+    """Все сообщения собеседника после последнего ответа, а не одно последнее: «ты бот что ли?» и следом
+    «ау» раньше доходили до проверки только как «ау», и сомнение собеседника проходило мимо."""
+    lines = []
     for content in reversed(_history.get(key(chat_id), [])):
-        if content.role == "user":
-            return content.parts[0].text or ""
-    return ""
+        text = (content.parts[0].text or "") if content.parts else ""
+        if content.role != "user" or text.startswith(OWNER_FIRST):
+            if lines:
+                break
+            continue
+        lines.append(text)
+    return "\n".join(reversed(lines))
 
 
 async def _notify_owner(bot: Bot, chat_id: int, reason: str, incoming: str, draft: str) -> None:
@@ -160,16 +170,23 @@ async def on_business_message(message: Message, bot: Bot) -> None:
 
     chat_id = message.chat.id
     text = _describe(message)
-    if not text:
-        return
 
-    # Владелец написал сам: отменяем ожидающий ответ бота.
+    # Владелец написал сам: отменяем ожидающий ответ бота. Проверка стоит до «пустого текста»:
+    # ответ опросом, кубиком или местом встречи — тоже ответ.
     if message.from_user and message.from_user.id == conn.user.id:
         task = _pending.pop(chat_id, None)
         if task:
             task.cancel()
             log.info("secretary: chat %s — владелец ответил сам, бот молчит", chat_id)
-        await _append(chat_id, "model", f"[владелец] {text}")
+        text = text or "[сообщение]"
+        if _history.get(key(chat_id)):
+            await _append(chat_id, "model", f"[владелец] {text}")
+        else:
+            # Разговор начал владелец. Реплику модели в начале истории обрезка выбрасывает (история обязана
+            # начинаться с пользователя), и секретарь потом не знал, о чём его спросили в ответ.
+            await _append(chat_id, "user", f"{OWNER_FIRST} {text}")
+        return
+    if not text:
         return
 
     user_id = message.from_user.id if message.from_user else chat_id
@@ -189,12 +206,19 @@ async def on_business_message(message: Message, bot: Bot) -> None:
 
 
 async def _reply_later(bot: Bot, chat_id: int, conn_id: str) -> None:
+    # Задача остаётся в _pending до самой отправки: владелец может ответить сам, пока модель думает
+    # (это до минуты), и тогда ответ бота надо отменить, а не слать следом.
     try:
         await asyncio.sleep(SECRETARY_DELAY)
+        await _reply(bot, chat_id, conn_id)
     except asyncio.CancelledError:
         return
-    _pending.pop(chat_id, None)
+    finally:
+        if _pending.get(chat_id) is asyncio.current_task():
+            _pending.pop(chat_id, None)
 
+
+async def _reply(bot: Bot, chat_id: int, conn_id: str) -> None:
     try:
         await bot.send_chat_action(chat_id, "typing", business_connection_id=conn_id)
     except Exception:  # noqa: BLE001
@@ -245,5 +269,6 @@ async def _reply_later(bot: Bot, chat_id: int, conn_id: str) -> None:
         log.warning("secretary: chat %s — не удалось отправить ответ: %s", chat_id, exc)
         return
 
-    await _append(chat_id, "model", answer)
+    # Отправленное обязано попасть в историю, даже если задачу как раз отменяют.
+    await asyncio.shield(_append(chat_id, "model", answer))
     log.info("secretary: chat %s — ответила %s", chat_id, model)

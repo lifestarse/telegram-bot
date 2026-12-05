@@ -956,7 +956,7 @@ function dipDraw() {
   rows.forEach(p => {
     const here = p.log.filter(evIn), sum = here.reduce((a, e) => a + e.d, 0);
     const tr = el('tr'); tr.style.cursor = 'pointer'; tr.title = 'Показать историю';
-    const sc = el('td'), num = el('b', '', (p.score > 0 ? '+' : '') + p.score); num.style.color = p.score >= 25 ? '#6ee7a0' : p.score <= -25 ? '#ff8a8a' : '';
+    const sc = el('td'), num = el('b', '', (p.score > 0 ? '+' : '') + p.score); const lim = (dipData.scale || 100) * 0.25; num.style.color = p.score >= lim ? '#6ee7a0' : p.score <= -lim ? '#ff8a8a' : '';
     sc.append(num, el('br'), el('span', 'dim', p.rank || 'никто'));
     const last = here[0] || p.log[0], nm = el('td'); nm.append(document.createTextNode(p.name), el('br'), el('span', 'dim', last ? last.why : ''));
     const hc = el('td'); if (here.length) hc.append(document.createTextNode((sum > 0 ? '+' : '') + Math.round(sum * 10) / 10), el('br'), el('span', 'dim', here.length + ' соб.')); else hc.append('—');

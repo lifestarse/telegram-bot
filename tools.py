@@ -23,11 +23,13 @@ import zipfile
 from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse
 from zoneinfo import ZoneInfo
 
 import aiohttp
 from ddgs import DDGS
+
+import netguard
 
 from config import (
     BROWSER_ENABLED,
@@ -42,6 +44,7 @@ from config import (
     PROTECTED_DIRS,
     PROTECTED_FILES,
     PROTECTED_PATTERNS,
+    ARCHIVE_DB_PATH,
     HTTP_TIMEOUT_SECONDS,
     MIN_PAGE_CHARS,
     PAGE_MAX_CHARS,
@@ -122,7 +125,9 @@ async def web_search(query: str, also: list | None = None) -> str:
     variants = variants[: SEARCH_MAX_VARIANTS]
     log.info("web_search: %s", " | ".join(variants))
 
-    if BROWSER_ENABLED and len(variants) > 1:
+    # Ключи поисковых API работают и без браузера: раньше при BROWSER=0 они не использовались вовсе.
+    can_search = bool(BROWSER_ENABLED or BRAVE_SEARCH_KEY or SERPER_KEY or (GOOGLE_SEARCH_KEY and GOOGLE_SEARCH_CX))
+    if can_search and len(variants) > 1:
         merged = await _multi_search(variants)
         if merged:
             return merged
@@ -131,11 +136,11 @@ async def web_search(query: str, also: list | None = None) -> str:
     # но качество несопоставимо: на запросе про новеллу ddgs выдал статью из
     # Википедии о хронологии эволюции, а Startpage (проксирует Google) — нужную
     # страницу первой строкой. Плюс браузер видит сайты на JavaScript.
-    if BROWSER_ENABLED:
+    if can_search:
         found = await _browser_search(query)
         if "Результаты поиска" in found:
             return found
-        log.warning("web_search: браузер не дал результатов, пробую ddgs")
+        log.warning("web_search: основной поиск не дал результатов, пробую ddgs")
 
     try:
         # DDGS синхронный и лезет в сеть — уводим в поток, чтобы не блокировать
@@ -433,6 +438,19 @@ _NAMES.update(
 )
 
 
+_BIG_BITS = 200_000   # ~60 тысяч десятичных цифр: больше — это уже не расчёт, а нагрузка на сервер
+
+
+def _guard_big(op, left, right) -> None:
+    """Не даёт собрать число на гигабайты памяти: степень и сдвиг целых оцениваем заранее."""
+    if isinstance(op, ast.Pow) and isinstance(left, int) and isinstance(right, int) and right > 0:
+        if abs(left) > 1 and left.bit_length() * right > _BIG_BITS:
+            raise ValueError("слишком большое число: уменьши показатель степени")
+    if isinstance(op, ast.Mult) and isinstance(left, int) and isinstance(right, int):
+        if left.bit_length() + right.bit_length() > _BIG_BITS * 2:
+            raise ValueError("слишком большое число")
+
+
 def _eval_node(node: ast.AST) -> float:
     if isinstance(node, ast.Expression):
         return _eval_node(node.body)
@@ -444,7 +462,9 @@ def _eval_node(node: ast.AST) -> float:
         op = _ALLOWED_BINOP.get(type(node.op))
         if op is None:
             raise ValueError("Недопустимая операция")
-        return op(_eval_node(node.left), _eval_node(node.right))
+        left, right = _eval_node(node.left), _eval_node(node.right)
+        _guard_big(node.op, left, right)
+        return op(left, right)
     if isinstance(node, ast.UnaryOp):
         op = _ALLOWED_UNARY.get(type(node.op))
         if op is None:
@@ -490,7 +510,16 @@ async def calculate(expression: str) -> str:
     log.info("calculate: %s", expression)
     try:
         tree = ast.parse(expression, mode="eval")
-        value = _eval_node(tree)
+        # В потоке и с лимитом на размер чисел (_guard_big): «9**9**9» считалось минутами прямо в цикле
+        # событий, и на это время вставали все чаты.
+        value = await asyncio.wait_for(asyncio.to_thread(_eval_node, tree), 10)
+        if isinstance(value, int) and not isinstance(value, bool) and abs(value) >= 10 ** 300:
+            digits = int(value.bit_length() * 0.30103) + 1
+            return f"{expression} ≈ {str(value // 10 ** (digits - 16))[:15]}… × 10^{digits - 15} (число из {digits} цифр)"
+    except asyncio.TimeoutError:
+        return "Выражение считается слишком долго. Упрости его или уменьши числа."
+    except RecursionError:
+        return "Слишком глубокое выражение."
     except SyntaxError:
         return f"Не удалось разобрать выражение «{expression}». Проверь скобки и синтаксис."
     except ZeroDivisionError:
@@ -539,10 +568,34 @@ CALC_DECLARATION = {
 _HEADERS = {"User-Agent": "TelegramGeminiBot/1.0 (+https://t.me)"}
 
 
+class PrivateAddress(aiohttp.ClientError):
+    """Адрес ведёт на сам сервер или в локальную сеть."""
+
+
+async def _fetch(session: aiohttp.ClientSession, url: str, params: dict | None = None) -> aiohttp.ClientResponse:
+    """GET только по публичным адресам. Перенаправления проходим сами и проверяем каждый шаг: иначе
+    публичная ссылка с ответом «302 → http://127.0.0.1:…» отдавала внутренние сервисы сервера."""
+    for _hop in range(8):
+        if not await netguard.aurl_public(url):
+            raise PrivateAddress(f"адрес не публичный: {urlparse(url).hostname}")
+        response = await session.get(url, params=params, allow_redirects=False)
+        target = response.headers.get("Location")
+        if response.status in (301, 302, 303, 307, 308) and target:
+            response.release()
+            url, params = urljoin(str(response.url), target), None
+            continue
+        return response
+    raise aiohttp.ClientError("слишком много перенаправлений")
+
+
 async def _get(url: str, params: dict | None = None) -> aiohttp.ClientResponse:
     timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
     session = aiohttp.ClientSession(timeout=timeout, headers=_HEADERS)
-    return session, await session.get(url, params=params)
+    try:
+        return session, await _fetch(session, url, params)
+    except BaseException:
+        await session.close()
+        raise
 
 
 async def _get_json(url: str, params: dict | None = None) -> dict:
@@ -555,7 +608,7 @@ async def _get_json(url: str, params: dict | None = None) -> dict:
 # --- Текущие дата и время ---
 
 
-async def get_datetime(timezone: str = "Europe/Moscow") -> str:
+async def get_datetime(timezone: str = "") -> str:
     """Возвращает текущие дату, время и день недели в указанном часовом поясе.
 
     Вызывай всегда, когда в вопросе есть «сегодня», «сейчас», «завтра»,
@@ -564,11 +617,13 @@ async def get_datetime(timezone: str = "Europe/Moscow") -> str:
 
     Args:
         timezone: Часовой пояс в формате IANA, например "Europe/Moscow",
-            "Europe/Kyiv", "America/New_York", "UTC".
+            "Europe/Kyiv", "America/New_York", "UTC". Не указан — пояс бота,
+            тот же, в котором ставятся напоминания.
 
     Returns:
         Строку с датой, временем и днём недели.
     """
+    timezone = (timezone or "").strip() or DEFAULT_TIMEZONE
     log.info("get_datetime: %s", timezone)
     try:
         now = datetime.now(ZoneInfo(timezone))
@@ -785,6 +840,8 @@ async def open_url(url: str, use_browser: bool = False) -> str:
             if "html" not in ctype and "text" not in ctype and "json" not in ctype:
                 return f"Не текстовая страница (Content-Type: {ctype})."
             raw = await response.text(errors="replace")
+    except PrivateAddress:
+        return "Этот адрес открыть нельзя: он не публичный."
     except Exception as exc:  # noqa: BLE001
         # 403/503 — обычный ответ защиты вроде Cloudflare на «неживой» запрос.
         # Настоящий браузер её нередко проходит, поэтому пробуем им, а не сдаёмся.
@@ -874,6 +931,8 @@ async def wikipedia(title: str, lang: str = "ru") -> str:
         Заголовок, краткое описание и ссылку на статью.
     """
     log.info("wikipedia: %s (%s)", title, lang)
+    if not re.fullmatch(r"[a-z]{2,3}(?:-[a-z]{2,12})?", str(lang or "")):   # иначе в lang можно вписать чужой хост
+        lang = "ru"
     try:
         # Сначала ищем точное название — прямой запрос summary чувствителен
         # к регистру и падежам, а поиск нормализует запрос.
@@ -1016,7 +1075,7 @@ async def create_file(filename: str, content: str) -> str:
     try:
         FILES_DIR.mkdir(parents=True, exist_ok=True)
         # Уникальный префикс: два чата могут одновременно делать report.txt.
-        path = FILES_DIR / f"{uuid.uuid4().hex[:8]}_{name}"
+        path = claim_file(FILES_DIR / f"{uuid.uuid4().hex[:8]}_{name}")
         path.write_text(content, encoding="utf-8")
     except Exception as exc:  # noqa: BLE001
         log.warning("create_file: %s", exc)
@@ -1042,6 +1101,35 @@ def _inside(path: Path, root: Path) -> bool:
         return True
     except (OSError, ValueError):
         return False
+
+
+# Чей файл: путь файла или рабочей папки (run_*, script_*) в FILES_DIR -> чат, где он появился. Папка
+# generated/ одна на все чаты, и без этого любой собеседник мог прочитать и переписать файл, который боту
+# прислал другой человек. Живёт в памяти процесса: после перезапуска бот чистит generated/ целиком.
+_file_owner: dict[str, int] = {}
+
+
+def claim_file(path: Path, chat_id: int | None = None) -> Path:
+    """Записывает файл или папку за чатом (по умолчанию — за текущим)."""
+    if len(_file_owner) > 5000:
+        for key in [k for k in _file_owner if not os.path.exists(k)]:
+            _file_owner.pop(key, None)
+    _file_owner[str(path)] = _current_chat.get() if chat_id is None else chat_id
+    return path
+
+
+def _mine(path: Path) -> bool:
+    """Файл из FILES_DIR принадлежит текущему чату. Чат 0 — юзербот: он чаты здесь не различает."""
+    chat = _current_chat.get()
+    if not chat:
+        return True
+    for p in (path, *path.parents):
+        if p == FILES_DIR or p == p.parent:
+            break
+        owner = _file_owner.get(str(p))
+        if owner is not None:
+            return owner == chat
+    return _owner_chat()   # чей — неизвестно (создан другим процессом): только владельцу
 
 
 def is_generated(path: Path) -> bool:
@@ -1174,6 +1262,8 @@ def _write_target(filename: str) -> Path | None:
         return None
     path = FILES_DIR / _safe_name(raw)
     try:
+        if path.exists() and not _mine(path):   # такое имя уже занял другой чат — пишем рядом, а не поверх
+            path = FILES_DIR / f"{uuid.uuid4().hex[:8]}_{_safe_name(raw)}"
         if path.is_symlink() or not _inside(path, FILES_DIR):
             return None
     except (OSError, ValueError):
@@ -1195,14 +1285,14 @@ def _find_file(filename: str, write: bool = False) -> Path | None:
     try:
         candidate = Path(raw)
         direct = candidate if candidate.is_absolute() else FILES_DIR / candidate
-        if _inside(direct, FILES_DIR) and is_generated(direct):
+        if _inside(direct, FILES_DIR) and is_generated(direct) and _mine(direct):
             return direct
 
         name = _safe_name(raw).lower()
         if FILES_DIR.exists():
             for path in FILES_DIR.rglob("*"):
                 low = path.name.lower()
-                if (low == name or low.endswith("_" + name)) and is_generated(path):
+                if (low == name or low.endswith("_" + name)) and is_generated(path) and _mine(path):
                     return path
 
         if not write and _owner_chat():
@@ -1295,6 +1385,10 @@ async def run_agents(tasks: list) -> str:
     """
     import agents
 
+    if agents.inside.get():
+        # Исполнитель дотягивался сюда через call_tool, хотя в его списке инструментов run_agents нет:
+        # вызовы размножались бы и за минуты выжигали суточную квоту.
+        return "Исполнителю нельзя запускать других исполнителей — сделай эту работу сам."
     if isinstance(tasks, str):
         tasks = [tasks]
     tasks = [str(t).strip() for t in (tasks or []) if str(t).strip()]
@@ -1342,7 +1436,9 @@ async def youtube_transcript(url: str, language: str = "ru") -> str:
         log.warning("youtube_transcript: %s", text[:150])
         # Различаем два разных случая: у видео нет субтитров (тут ничего
         # не поделать) и YouTube блокирует наш адрес (пройдёт само).
-        if "blocking" in text.lower() or "429" in text or "ip" in text.lower()[:200]:
+        # «ip» искали подстрокой — а она есть в слове «transcript», с которого начинается любая ошибка библиотеки.
+        if re.search(r"blocking|blocked|too many requests|\b429\b|\bip\b", text[:400], re.IGNORECASE) \
+                or type(exc).__name__ in ("IpBlocked", "RequestBlocked", "YouTubeRequestFailed"):
             # Субтитры закрыты, но публичный oembed обычно доступен — из него
             # хотя бы название и автор, чтобы поиск шёл по верным словам.
             about = await _youtube_oembed(video_id)
@@ -1554,7 +1650,7 @@ async def search_history(pattern: str, limit: int = 20) -> str:
 
     lines = [f"Найдено в переписке ({len(rows)} из {total} сообщений):"]
     for role, text, ts in rows:
-        when = datetime.fromtimestamp(ts).strftime("%d.%m %H:%M") if ts else "?"
+        when = datetime.fromtimestamp(ts, ZoneInfo(DEFAULT_TIMEZONE)).strftime("%d.%m %H:%M") if ts else "?"
         who = {"user": "пользователь", "note": "инструменты"}.get(role, "я")
         body = " ".join((text or "").split())
         lines.append(f"[{when}, {who}] {body[:300]}")
@@ -1641,7 +1737,7 @@ async def list_files() -> str:
     if not FILES_DIR.exists():
         return "Файлов пока нет."
     # Только настоящие файлы: ссылка показала бы имя и размер чужого файла.
-    items = [p for p in FILES_DIR.rglob("*") if p.name != "_script.py" and is_generated(p)]
+    items = [p for p in FILES_DIR.rglob("*") if p.name != "_script.py" and is_generated(p) and _mine(p)]
     if not items:
         return "Файлов пока нет."
     lines = ["Созданные файлы:"]
@@ -1761,6 +1857,7 @@ async def write_file(filename: str, content: str) -> str:
         return "Не удалось записать файл: недопустимое место."
     with os.fdopen(fd, "wb") as fh:
         fh.write((content or "").encode("utf-8"))
+    claim_file(path)
 
     _queue_file(path, _safe_name(filename))
     note = ""
@@ -1908,7 +2005,13 @@ async def save_page_text(url: str, filename: str = "", use_browser: bool = False
             session, response = await _get(url)
             async with session:
                 response.raise_for_status()
+                ctype = response.headers.get("Content-Type", "").lower()
+                if ctype and not any(x in ctype for x in ("html", "text", "json", "xml")):
+                    return (f"По ссылке не страница, а файл ({ctype.split(';')[0]}). "
+                            "Скачай его через download_file.")
                 raw = await response.text(errors="replace")
+        except PrivateAddress:
+            return "Этот адрес открыть нельзя: он не публичный."
         except Exception as exc:  # noqa: BLE001
             # Как и в open_url: 403/503 от защиты — повод достать браузер,
             # а не повод сдаваться. Модель не должна угадывать это заранее.
@@ -2008,7 +2111,7 @@ async def save_page_text(url: str, filename: str = "", use_browser: bool = False
 
     try:
         FILES_DIR.mkdir(parents=True, exist_ok=True)
-        path = FILES_DIR / f"{uuid.uuid4().hex[:8]}_{name}"
+        path = claim_file(FILES_DIR / f"{uuid.uuid4().hex[:8]}_{name}")
         header = f"{title}\nИсточник: {url}\n{'-' * 60}\n\n" if title else f"Источник: {url}\n\n"
         path.write_text(header + text, encoding="utf-8")
     except Exception as exc:  # noqa: BLE001
@@ -2155,12 +2258,12 @@ async def download_file(url: str, filename: str = "") -> str:
         name = _safe_name(unquote(urlparse(url).path.rsplit("/", 1)[-1])) or "file"
 
     FILES_DIR.mkdir(parents=True, exist_ok=True)
-    path = FILES_DIR / f"{uuid.uuid4().hex[:8]}_{name}"
+    path = claim_file(FILES_DIR / f"{uuid.uuid4().hex[:8]}_{name}")
 
     try:
         timeout = aiohttp.ClientTimeout(total=DOWNLOAD_TIMEOUT_SECONDS)
         async with aiohttp.ClientSession(timeout=timeout, headers=_HEADERS) as session:
-            async with session.get(url) as response:
+            async with await _fetch(session, url) as response:
                 response.raise_for_status()
 
                 # Если сервер честно сообщил размер — не начинаем качать заведомо лишнее.
@@ -2337,7 +2440,7 @@ async def run_python(code: str) -> str:
     if not code or not code.strip():
         return "Пустой код."
 
-    workdir = FILES_DIR / f"run_{uuid.uuid4().hex[:8]}"
+    workdir = claim_file(FILES_DIR / f"run_{uuid.uuid4().hex[:8]}")
     try:
         workdir.mkdir(parents=True, exist_ok=True)
         script = workdir / "_script.py"
@@ -2445,7 +2548,10 @@ async def run_python(code: str) -> str:
         _pending_files.set(pending)
     pending.extend(created)
 
-    report = [f"Код выполнен. Вывод:\n{output.strip() or '(пусто)'}"]
+    output = output.strip()
+    if len(output) > 20000:   # весь вывод уходит модели: без предела «print в цикле» съедал запрос целиком
+        output = output[:20000] + f"\n[вывод обрезан: показано 20000 из {len(output)} символов]"
+    report = [f"Код выполнен. Вывод:\n{output or '(пусто)'}"]
     if created:
         listing = ", ".join(f"{f['name']} ({_human_size(f['size'])})" for f in created)
         report.append(f"Файлы отправлены пользователю: {listing}. Не пересказывай их содержимое.")
@@ -2501,7 +2607,7 @@ async def bot_stats(days: int = 14) -> str:
         names = {}
 
     def read() -> list:
-        with sqlite3.connect(f"file:{root / 'archive.db'}?mode=ro", uri=True, timeout=5) as c:
+        with sqlite3.connect(f"file:{ARCHIVE_DB_PATH}?mode=ro", uri=True, timeout=5) as c:
             rows = c.execute("SELECT chat_id, SUM(role = 'user'), SUM(role = 'model'), MAX(ts) FROM messages "
                              "WHERE ts > ? GROUP BY chat_id ORDER BY MAX(ts) DESC LIMIT 60", (now - days * 86400,)).fetchall()
             out = []
@@ -2580,7 +2686,7 @@ async def generate_image(prompt: str) -> str:
     if not raw:
         return ("Картинка не получилась: сервис не ответил вовремя или отклонил описание. Можно попробовать ещё раз "
                 "с другим описанием или нарисовать кодом через run_python.")
-    workdir = FILES_DIR / f"run_{uuid.uuid4().hex[:8]}"
+    workdir = claim_file(FILES_DIR / f"run_{uuid.uuid4().hex[:8]}")
     workdir.mkdir(parents=True, exist_ok=True)
     path = workdir / "image.jpg"
     path.write_bytes(raw)
@@ -2642,7 +2748,7 @@ async def run_script(code: str) -> str:
     allowed, check = _code_scope.get() or (None, None)
     names = [n for n in CODE_TOOLS if n in HANDLERS and (allowed is None or n in allowed)]
     import sandbox
-    workdir = FILES_DIR / f"script_{uuid.uuid4().hex[:8]}"
+    workdir = claim_file(FILES_DIR / f"script_{uuid.uuid4().hex[:8]}")
     workdir.mkdir(parents=True, exist_ok=True)
     started = None
     calls = 0
@@ -2668,6 +2774,7 @@ async def run_script(code: str) -> str:
         log.info("run_script: %s(%s) → %s символов", name, str(args)[:80], len(str(res)))
         return {"result": str(res)[:CODE_RESULT_CHARS]}
 
+    started = None
     try:
         (workdir / "_code.py").write_text(code, encoding="utf-8")
         (workdir / "_runner.py").write_text(_CM_RUNNER, encoding="utf-8")
@@ -2684,11 +2791,16 @@ async def run_script(code: str) -> str:
                 if not line:
                     return
                 text = line.decode("utf-8", errors="replace")
-                if not text.startswith(_CM_MARK):
-                    if size < 20000:
-                        out.append(text)
-                        size += len(text)
+                # Маркер ищем по всей строке: после print(..., end="") запрос приходит не с начала строки,
+                # и раньше скрипт висел до таймаута, не дождавшись ответа.
+                at = text.find(_CM_MARK)
+                plain = text if at < 0 else text[:at]
+                if plain and size < 20000:
+                    out.append(plain)
+                    size += len(plain)
+                if at < 0:
                     continue
+                text = text[at:]
                 try:
                     req = json.loads(text[len(_CM_MARK):])
                     if "parallel" in req:
@@ -2713,7 +2825,13 @@ async def run_script(code: str) -> str:
             raise
     except Exception as exc:  # noqa: BLE001
         log.warning("run_script: %s", exc)
-        return f"Не удалось выполнить скрипт ({type(exc).__name__}: {exc})."
+        if started:   # контейнер не бросаем работать, а уже собранный вывод отдаём
+            try:
+                await sandbox.stop(started[2], started[1], started[0])
+            except Exception:  # noqa: BLE001
+                pass
+        got = "".join(out).strip()
+        return f"Не удалось выполнить скрипт ({type(exc).__name__}: {exc})." + (f"\nВывод до сбоя:\n{got[:4000]}" if got else "")
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
     text = "".join(out).strip()
@@ -2728,8 +2846,9 @@ def _normalize_url(url: str) -> str:
     Модель пишет /read/v01/c08, а сайт такой адрес не понимает: RanobeLib
     отдаёт на него не главу 8, а страницу книги. Правильный вид — /read/v1/c8.
     """
-    fixed = re.sub(r"(?i)(/v)0+(\d)", r"\1\2", url)
-    fixed = re.sub(r"(?i)(/c)0+(\d)", r"\1\2", fixed)
+    # Только в адресе главы (/read/v01/c08): «/c0123abc/» на чужом сайте и код видео YouTube не трогаем.
+    fixed = re.sub(r"(?i)(/read/v)0+(\d)", r"\1\2", url)
+    fixed = re.sub(r"(?i)(/read/v\d+/c)0+(\d)", r"\1\2", fixed)
     if fixed != url:
         log.info("Адрес приведён к виду %s", fixed.rsplit("/", 2)[-2:])
     return fixed

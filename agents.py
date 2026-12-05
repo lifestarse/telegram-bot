@@ -7,6 +7,7 @@
 """
 import asyncio
 import logging
+from contextvars import ContextVar
 
 from google.genai import types
 
@@ -26,6 +27,10 @@ AGENT_PROMPT = """Ты — исполнитель одной конкретно�
   Выдуманный ответ хуже честного «не вышло»."""
 
 
+# Истина внутри исполнителя — по ней tools.run_agents отказывает во вложенном запуске.
+inside: ContextVar[bool] = ContextVar("agent_inside", default=False)
+
+
 def _agent_tools():
     """Инструменты подагента: все, кроме запуска других подагентов.
 
@@ -40,8 +45,8 @@ def _agent_tools():
 async def run_one(task: str, index: int = 0) -> str:
     """Выполняет одну подзадачу. Возвращает результат текстом."""
     import gemini_client
-    from tools import HANDLERS
 
+    inside.set(True)   # у задачи asyncio свой контекст: наружу отметка не утекает
     log.info("агент #%s: %s", index + 1, task[:70])
 
     contents = [types.Content(role="user", parts=[types.Part(text=task)])]
@@ -51,26 +56,15 @@ async def run_one(task: str, index: int = 0) -> str:
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
     )
 
-    models = config.MODELS + config.WEAK_MODELS
+    # Через общий _request, а не своим перебором: так исполнители уважают отдых ключей, минутный лимит
+    # и паузы моделей и попадают в учёт расхода (раньше таблица показывала запас при исчерпанных ключах).
+    models = gemini_client.MODELS + gemini_client.WEAK_MODELS
     for step in range(config.AGENT_MAX_STEPS):
-        response = None
-        for model in models:
-            for key_index, client in enumerate(gemini_client._clients):
-                if not gemini_client.key_alive(key_index):
-                    continue
-                try:
-                    response = await client.aio.models.generate_content(
-                        model=model, contents=contents, config=cfg
-                    )
-                    break
-                except Exception as exc:  # noqa: BLE001
-                    gemini_client.note_key_error(key_index, exc)
-                    log.debug("агент #%s, %s: %s", index + 1, model, str(exc)[:80])
-            if response is not None:
-                break
-
-        if response is None:
-            return "Модели недоступны — задача не выполнена."
+        try:
+            response, _ = await gemini_client._request(models, "agent", contents, cfg=cfg)
+        except RuntimeError as exc:
+            log.warning("агент #%s: модели недоступны: %s", index + 1, str(exc)[:120])
+            return "Модели недоступны — задача не выполнена." + _interim(contents)
 
         if not response.function_calls:
             return (response.text or "").strip() or "Пустой ответ."
@@ -84,9 +78,21 @@ async def run_one(task: str, index: int = 0) -> str:
             types.Content(role="user", parts=await gemini_client._run_tools(response))
         )
 
-    return "Не уложился в отведённые шаги. Промежуточный итог: " + (
-        (contents[-1].parts[0].text or "")[:500] if contents[-1].parts else "нет данных"
-    )
+    return "Не уложился в отведённые шаги." + (_interim(contents) or " Данных собрать не успел.")
+
+
+def _interim(contents: list) -> str:
+    """Что исполнитель успел узнать: результаты последних инструментов. Раньше сюда попадал текст
+    части с результатом инструмента, а у такой части текста нет — итог всегда был пустым."""
+    found = []
+    for content in contents:
+        for part in content.parts or []:
+            answer = getattr(part, "function_response", None)
+            if answer is not None:
+                result = " ".join(str((answer.response or {}).get("result", "")).split())
+                if result:
+                    found.append(f"{answer.name}: {result[:700]}")
+    return (" Промежуточный итог:\n" + "\n".join(found[-4:])) if found else ""
 
 
 async def run_many(tasks: list[str]) -> list[str]:

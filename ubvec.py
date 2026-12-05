@@ -11,6 +11,7 @@ import asyncio
 import logging
 import os
 import re
+import threading
 import time
 
 import numpy as np
@@ -86,6 +87,7 @@ def _spent(index: int) -> int:
 
 
 def _spend(index: int, n: int) -> None:
+    _init()   # без этого на новой базе запись падала, и удачный ответ засчитывался ключу как сбой
     with ubdb._lock:
         ubdb.db().execute("INSERT INTO vec_budget (day, key, n) VALUES (?, ?, ?) "
                           "ON CONFLICT(day, key) DO UPDATE SET n = n + excluded.n", (_day(), index, n))
@@ -116,7 +118,10 @@ async def embed(texts: list[str], background: bool = False) -> list[bytes] | Non
             if len(r.embeddings) != len(texts):
                 raise RuntimeError(f"вернулось {len(r.embeddings)} векторов на {len(texts)} текстов")
             gemini_client._track(MODEL, index, "ok")
-            _spend(index, len(texts))
+            try:
+                _spend(index, len(texts))
+            except Exception as exc:  # noqa: BLE001 — учёт расхода не повод выбрасывать готовые векторы
+                log.warning("векторы: расход не записан: %s", exc)
             _next_key[0] = (index + 1) % len(clients)
             return [_pack(e.values) for e in r.embeddings]
         except Exception as exc:  # noqa: BLE001
@@ -238,23 +243,26 @@ class Index:
         self.ids = np.array([r[0] - base for r in rows], dtype=np.int64)
         self.mat = (np.frombuffer(b"".join(r[1] for r in rows), dtype=np.int8).reshape(-1, DIM).copy()
                     if rows else np.zeros((0, DIM), dtype=np.int8))
-        self._new_ids: list[int] = []
-        self._new_vecs: list[bytes] = []
+        # Пополнение идёт из основного цикла, а поиск — в отдельном потоке: без замка новые векторы
+        # терялись или съезжали относительно своих id.
+        self._guard = threading.Lock()
+        self._new: list[tuple[int, bytes]] = []
 
     def add(self, ids: list[int], vecs: list[bytes]) -> None:
-        self._new_ids += ids
-        self._new_vecs += vecs
+        with self._guard:
+            self._new += list(zip(ids, vecs))
 
     def _merge(self) -> None:
-        if not self._new_ids:
-            return
-        ids = np.concatenate([self.ids, np.array(self._new_ids, dtype=np.int64)])
-        mat = np.concatenate([self.mat, np.frombuffer(b"".join(self._new_vecs), dtype=np.int8).reshape(-1, DIM)])
-        self._new_ids, self._new_vecs = [], []
-        # Один id мог прийти дважды (сообщение переписали) — оставляем последний вектор.
-        _u, first = np.unique(ids[::-1], return_index=True)
-        keep = np.sort(len(ids) - 1 - first)
-        self.ids, self.mat = ids[keep], mat[keep]
+        with self._guard:
+            if not self._new:
+                return
+            fresh, self._new = self._new, []
+            ids = np.concatenate([self.ids, np.array([i for i, _ in fresh], dtype=np.int64)])
+            mat = np.concatenate([self.mat, np.frombuffer(b"".join(v for _, v in fresh), dtype=np.int8).reshape(-1, DIM)])
+            # Один id мог прийти дважды (сообщение переписали) — оставляем последний вектор.
+            _u, first = np.unique(ids[::-1], return_index=True)
+            keep = np.sort(len(ids) - 1 - first)
+            self.ids, self.mat = ids[keep], mat[keep]
 
     def search(self, qvec: bytes, k: int = 20, max_id: int | None = None) -> list[tuple[int, float]]:
         """(id сообщения, близость 0…1) — самые близкие по смыслу первыми."""

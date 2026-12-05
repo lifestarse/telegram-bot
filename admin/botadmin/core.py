@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 
 
 HERE = Path(os.environ.get("ECOFLOW_DIR", "/opt/ecoflow"))   # папка панели: токены и ссылки на страницы
@@ -86,10 +87,37 @@ def _env_write(name: str, env: dict) -> None:
         else:
             lines.append(line)
     lines += [f"{k}={v}" for k, v in left.items()]
-    tmp = f.with_name(f.name + ".tmp")
-    tmp.write_text("\n".join(lines) + "\n")
-    os.chmod(tmp, 0o600)
-    tmp.replace(f)
+    # Имя временного файла своё на каждую запись: два сохранения разом (и запись ключей со страницы
+    # владельца) раньше писали в один и тот же «.env.tmp» и могли подменить друг другу содержимое.
+    tmp = f.with_name(f"{f.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text("\n".join(lines) + "\n")
+        os.chmod(tmp, 0o600)
+        tmp.replace(f)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _dip_rescale(name: str, old, new) -> None:
+    """Шкалу дипломатии поменяли — набранные счёты переводим в новую шкалу, чтобы друзья остались друзьями.
+    Вызывается до записи настроек и из сохранения вкладки, и из применения шаблона."""
+    try:
+        old_scale, new_scale = float(old or 100), float(new or 100)
+        if new_scale == old_scale or old_scale <= 0 or new_scale <= 0:
+            return
+        f = _data(name) / "diplomacy.json"
+        if not f.exists():
+            return
+        dip = _json_file(f, {})
+        k = new_scale / old_scale
+        for e in dip.values():
+            e["s"] = round(float(e.get("s", 0)) * k, 2)
+            for ev in e.get("log") or []:
+                ev["s"] = round(ev.get("s", 0) * k)
+                ev["d"] = round(ev.get("d", 0) * k, 1)
+        f.write_text(json.dumps(dip, ensure_ascii=False), encoding="utf-8")
+    except (ValueError, OSError, AttributeError, TypeError):
+        pass
 
 
 def _keys(env: dict) -> list[tuple[str, str]]:

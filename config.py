@@ -195,7 +195,8 @@ PROTECTED_FILES = {"bot.pid", "code_hash", "qr_status", ".netrc"}
 # «history.db.bak-тег», «account.session.bak», и их нужно закрыть тоже.
 PROTECTED_PATTERNS = (".env*", "*.env*", "*.session*", "*.db*", "*.sqlite*", "*.pem*", "*.key*",
                       "id_rsa*", "id_ed25519*", "*secret*", "*token*", "*credential*", "*.out")
-PROTECTED_DIRS = {".venv", ".git", ".ssh", "__pycache__"}
+# instances/ и userbot_data/ — ключи и данные других экземпляров (instances/<имя>/env под шаблоны .env* не попадал).
+PROTECTED_DIRS = {".venv", ".git", ".ssh", "__pycache__", "instances", "userbot_data"}
 
 # База с историей диалогов: контекст переживает перезапуск бота.
 DB_PATH = str(Path(__file__).parent / os.getenv("DB_FILE", "history.db"))

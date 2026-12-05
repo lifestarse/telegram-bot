@@ -372,7 +372,7 @@ $("btn-pw").onclick = async () => {
   const r = await api("/api/userbot/password", {password: $("pw").value});
   $("btn-pw").disabled = false;
   $("pw").value = "";
-  $("qrmsg").innerHTML = r.ok ? `<span class="ok">Готово: ${r.result}</span>` : `<span class="err">${r.error}</span>`;
+  { const s = document.createElement("span"); s.className = r.ok ? "ok" : "err"; s.textContent = r.ok ? "Готово: " + r.result : r.error; $("qrmsg").replaceChildren(s); }
   refresh();
 };
 $("pw").onkeydown = e => { if (e.key === "Enter") $("btn-pw").click(); };
@@ -545,7 +545,7 @@ async function loadKeys() {
     del.onclick = async () => {
       if (!confirm("Удалить " + k.mask + "? Боты перезапустятся.")) return;
       const d = await api("/api/userbot/keys/delete", {name: k.name});
-      $("keymsg").innerHTML = d.ok ? '<span class="ok">Удалён, боты перезапускаются</span>' : `<span class="err">${d.error}</span>`;
+      { const s = document.createElement("span"); s.className = d.ok ? "ok" : "err"; s.textContent = d.ok ? "Удалён, боты перезапускаются" : d.error; $("keymsg").replaceChildren(s); }
       loadKeys();
     };
     right.appendChild(del);

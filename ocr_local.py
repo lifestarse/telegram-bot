@@ -87,8 +87,10 @@ def _clean(lines: list[str], count: bool = False) -> str:
             continue
         # Та же надпись, прочитанная с соседнего кадра чуть иначе («Пишем бредик» /
         # «Пишеморедик») — оставляем первый вариант.
-        near = next((k for k in seen if difflib.SequenceMatcher(None, key, k).ratio() > 0.6
-                     or (len(key) >= 4 and key in k)), None)
+        # Только для видео: на снимке похожие строки (таблица, список, чат) — это разные строки, и склейка
+        # превращала «Вася: 100 очков», «Петя: 120 очков» в одну строку «×2».
+        near = None if count else next((k for k in seen if difflib.SequenceMatcher(None, key, k).ratio() > 0.6
+                                        or (len(key) >= 4 and key in k)), None)
         if near is not None:
             reps[seen[near]] += 1
             continue

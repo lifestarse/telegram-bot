@@ -12,6 +12,7 @@ import asyncio
 import logging
 import os
 import shutil
+import time
 import uuid
 
 from config import (
@@ -27,6 +28,12 @@ log = logging.getLogger(__name__)
 # Как звать docker: () — не найден, иначе префикс команды.
 _docker_cmd: tuple | None = None
 _checked = False
+_checked_at = 0.0
+_probe_lock: asyncio.Lock | None = None
+# Неудачную проверку помним недолго: docker мог просто ещё не подняться после перезагрузки.
+_RETRY_AFTER = 300
+# Больше этого из вывода кода не читаем: бесконечный print не должен съесть память бота.
+_OUTPUT_LIMIT = 2_000_000
 
 
 async def _probe(cmd: tuple) -> bool:
@@ -45,14 +52,24 @@ async def _probe(cmd: tuple) -> bool:
 
 async def docker_command() -> tuple | None:
     """Ищет рабочий docker. Результат запоминается на весь запуск."""
-    global _docker_cmd, _checked
-    if _checked:
+    global _probe_lock
+    if _checked and (_docker_cmd or not SANDBOX_ENABLED or time.monotonic() - _checked_at < _RETRY_AFTER):
         return _docker_cmd
+    if _probe_lock is None:
+        _probe_lock = asyncio.Lock()
+    # Под замком: иначе второй запрос, пришедший во время проверки, увидит «не найден» и пойдёт без контейнера.
+    async with _probe_lock:
+        if _checked and (_docker_cmd or not SANDBOX_ENABLED or time.monotonic() - _checked_at < _RETRY_AFTER):
+            return _docker_cmd
+        return await _find_docker()
 
-    _checked = True
+
+async def _find_docker() -> tuple | None:
+    global _docker_cmd, _checked, _checked_at
     if not SANDBOX_ENABLED:
         log.info("Песочница отключена в настройках")
         _docker_cmd = None
+        _checked = True
         return None
 
     candidates = []
@@ -67,6 +84,8 @@ async def docker_command() -> tuple | None:
         if await _probe(cmd):
             log.info("Песочница: docker найден (%s)", " ".join(cmd))
             _docker_cmd = cmd
+            _checked = True
+            _checked_at = time.monotonic()
             return cmd
 
     log.warning(
@@ -74,7 +93,26 @@ async def docker_command() -> tuple | None:
         "Ключи защищены, но доступ к файлам машины остаётся."
     )
     _docker_cmd = None
+    _checked = True
+    _checked_at = time.monotonic()
     return None
+
+
+async def _read_capped(proc) -> bytes:
+    """Читает вывод до конца, но хранит только первые _OUTPUT_LIMIT байт."""
+    chunks, size = [], 0
+    while True:
+        chunk = await proc.stdout.read(65536)
+        if not chunk:
+            break
+        if size < _OUTPUT_LIMIT:
+            chunks.append(chunk[: _OUTPUT_LIMIT - size])
+        size += len(chunk)
+    await proc.wait()
+    raw = b"".join(chunks)
+    if size > _OUTPUT_LIMIT:
+        raw += "\n[вывод обрезан: слишком длинный]".encode()
+    return raw
 
 
 def _to_container_path(windows_path: str, cmd: tuple) -> str:
@@ -169,7 +207,11 @@ async def run(workdir: str, script_name: str, timeout: int,
         proc = await asyncio.create_subprocess_exec(
             *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
         )
-        raw, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout + 15)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Контейнер не запустился (%s), выполняю без него", exc)
+        return "", False
+    try:
+        raw = await asyncio.wait_for(_read_capped(proc), timeout=timeout + 15)
         return raw.decode("utf-8", errors="replace"), True
     except asyncio.TimeoutError:
         await _stop(cmd, name, proc)
@@ -225,9 +267,6 @@ async def _stop(cmd: tuple, name: str, proc) -> None:
         await asyncio.wait_for(killer.wait(), timeout=20)
     except Exception as exc:  # noqa: BLE001
         log.warning("Песочница: контейнер %s не удалён: %s", name, exc)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("Контейнер не запустился (%s), выполняю без него", exc)
-        return "", False
 
 
 def status() -> str:
@@ -238,4 +277,4 @@ def status() -> str:
         return "ещё не проверялась"
     if _docker_cmd:
         return f"контейнер ({' '.join(_docker_cmd)}, образ {SANDBOX_IMAGE})"
-    return "docker не найден — код идёт обычным процессом"
+    return "docker не найден — код не выполняется (см. RUN_PYTHON_UNSANDBOXED)"

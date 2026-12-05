@@ -61,6 +61,7 @@ def phone(token):
     _last_code[name] = time.time()
     rc, out = _cli(name, "send-code")
     if rc != 0:
+        _last_code.pop(name, None)   # код не ушёл — ждать минуту незачем (например, поправили номер)
         return _err(_tg_error(out))
     where = next((line[7:] for line in out.splitlines() if line.startswith("WHERE: ")), "Код отправлен")
     return jsonify({"ok": True, "where": where})

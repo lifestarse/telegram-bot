@@ -89,7 +89,21 @@ def _to_messages(history) -> list[dict]:
     # Диалог должен начинаться с реплики пользователя.
     while messages and messages[0]["role"] == "assistant":
         messages.pop(0)
-    return [{"role": "system", "content": config.SYSTEM_PROMPT}] + messages
+    return [{"role": "system", "content": _system_text()}] + messages
+
+
+def _system_text() -> str:
+    """Тот же системный текст, что у Gemini: промпт и, в режиме ссылок, список инструментов. Без списка
+    резервная модель видела две безымянные функции и отвечала по памяти или тратила шаг на справку."""
+    import tools
+
+    prompt = config.SYSTEM_PROMPT
+    if getattr(tools, "TOOLS_MODE", "") == "links":
+        try:
+            prompt += "\n\n" + tools.catalog_text()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Список инструментов для резерва не собран: %s", exc)
+    return prompt
 
 
 async def _run_tool_calls(tool_calls) -> list[dict]:
