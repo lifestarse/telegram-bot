@@ -1533,6 +1533,47 @@ class ModRetry(Exception):
     """Проверка не состоялась (модели недоступны) — сообщение нужно перепроверить позже."""
 
 
+# Когда фильтр Google не пропускает картинку, раньше это сразу считалось нарушением. Теперь (по умолчанию) — только если
+# модель NVIDIA, посмотрев кадр, подтвердит. USERBOT_MOD_SECOND_OPINION=0 — прежнее строгое поведение.
+MOD_SECOND_OPINION = os.getenv("USERBOT_MOD_SECOND_OPINION", "1") == "1"
+MOD_NV_MODEL = os.getenv("USERBOT_MOD_NV_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b")
+MOD_NV_PROMPT = ("Ты модератор чата. Оцени картинку. Верни только JSON: {\"bad\": bool, \"kind\": \"nsfw|gore|hate|none\"}. "
+                 "bad = true только при явном нарушении: nsfw — обнажённые половые органы, обнажённая женская грудь "
+                 "(соски), голые ягодицы, половой акт; gore — расчленёнка, трупы, натуралистичная жестокость; hate — "
+                 "нацистская и иная запрещённая символика. Бельё, купальники, декольте, косплей, обтягивающая одежда, "
+                 "откровенные позы без обнажёнки — НЕ нарушение. Сомневаешься — bad = false.")
+
+
+async def nvidia_mod_picture(data: bytes) -> dict | None:
+    """Второе мнение о картинке от модели NVIDIA. None — не вышло (нет ключей, сбой)."""
+    import base64
+    import tools
+    keys = tools.nvidia_keys()
+    if not keys or not data:
+        return None
+    mime = "image/webp" if data[:4] == b"RIFF" else "image/png" if data[:4] == b"\x89PNG" else "image/jpeg"
+    try:
+        import httpx
+        async with httpx.AsyncClient(timeout=45, trust_env=False) as hc:
+            r = await hc.post("https://integrate.api.nvidia.com/v1/chat/completions",
+                              headers={"Authorization": "Bearer " + random.choice(keys)},
+                              json={"model": MOD_NV_MODEL, "max_tokens": 600, "temperature": 0,
+                                    "messages": [{"role": "system", "content": MOD_NV_PROMPT},
+                                                 {"role": "user", "content": [
+                                                     {"type": "text", "text": "Оцени эту картинку."},
+                                                     {"type": "image_url", "image_url": {
+                                                         "url": f"data:{mime};base64," + base64.b64encode(data).decode()}}]}]})
+        if r.status_code != 200:
+            log.info("модерация: NVIDIA ответила %s: %s", r.status_code, r.text[:120])
+            return None
+        out = (r.json()["choices"][0]["message"].get("content") or "")
+        m = re.search(r"\{.*\}", re.sub(r"<think>.*?</think>", "", out, flags=re.S), re.S)
+        return json.loads(m.group(0)) if m else None
+    except Exception as exc:  # noqa: BLE001
+        log.info("модерация: второе мнение NVIDIA не получено: %s", str(exc)[:100] or type(exc).__name__)
+        return None
+
+
 def mod_pic_questions(video: bool = False) -> dict[str, str]:
     """Вопросы модели решений о картинке. Для ролика — про любой его кадр, а не про первый."""
     where = "Хотя бы в одном кадре видео" if video else "На изображении"
@@ -1695,7 +1736,8 @@ MOD_RULES_DEFAULT = ("прямые грубые оскорбления и тра
 # USERBOT_WAIT_SERIES=0 — не дочитывать: на каждое сообщение человека бот отвечает сразу, не дожидаясь, пока тот
 # допишет, и не бросает ответ на старое сообщение, если пришло новое (по умолчанию — дочитывает и отвечает разом).
 WAIT_SERIES = os.getenv("USERBOT_WAIT_SERIES", "1") == "1"
-SERIES_PAUSE = float(os.getenv("USERBOT_SERIES_PAUSE", "1.5"))   # пауза перед ответом: успеет ли он начать печатать ещё
+SERIES_PAUSE = float(os.getenv("USERBOT_SERIES_PAUSE", "1.5"))
+SERIES_MAX = float(os.getenv("USERBOT_SERIES_MAX", "20"))   # дольше этого серию не ждём — отвечаем на то, что пришло   # пауза перед ответом: успеет ли он начать печатать ещё
 
 
 # Поручения от «доверенных» в чате (style → "listen": [id], "listen_admins": true — и админы чата). Это не хозяин:
@@ -2084,6 +2126,82 @@ def parse_command(text: str) -> tuple[str, str] | None:
 
 
 # ---------- расшифровка голосовых ----------
+# Личные переписки тоже индексируются для поиска по смыслу — все (их немного): тогда человека можно «вспомнить»
+# где угодно, и в личке, и в группе. USERBOT_VEC_DM=0 выключает, список id через запятую — только эти люди.
+_VEC_DM = os.getenv("USERBOT_VEC_DM", "all").strip().lower()
+_dm_list = {"at": 0.0, "chats": []}
+
+
+def vec_dm_chats() -> list[str]:
+    """Личные чаты, которые индексируем (список обновляется раз в 10 минут: появляются новые собеседники)."""
+    if _VEC_DM in ("0", "", "off", "no"):
+        return []
+    if time.time() - _dm_list["at"] > 600:
+        try:
+            with ubdb._lock:
+                rows = [r[0] for r in ubdb.db().execute("SELECT DISTINCT chat FROM messages WHERE chat LIKE 'dm\\_%' ESCAPE '\\'")]
+            if _VEC_DM != "all":
+                want = {"dm_" + x.strip() for x in _VEC_DM.split(",") if x.strip()}
+                rows = [c for c in rows if c in want]
+            _dm_list.update(at=time.time(), chats=rows)
+        except Exception as exc:  # noqa: BLE001
+            log.info("векторы: список личных чатов не прочитан: %s", str(exc)[:80])
+    return _dm_list["chats"]
+
+
+async def person_recall(sender_id, said: str, here: str, me_id: int) -> str:
+    """Что бот помнит об этом человеке ИЗ ДРУГИХ мест — других чатов и лички — на тему его сообщения.
+    Поиск по смыслу сразу по всем проиндексированным чатам; берём только связанное с этим человеком:
+    его реплики и ответы бота ему. Текущий чат сюда не входит — у него своё воспоминание."""
+    if not sender_id or len(re.findall(r"[^\W\d_]", said or "")) < 8:
+        return ""
+    try:
+        with ubdb._lock:
+            chats = [r[0] for r in ubdb.db().execute("SELECT chat FROM vec_state WHERE chat != ?", (here,))]
+        hits = await asyncio.wait_for(ubvec.search_all(said, chats, k=20, floor=0.72), 15) if chats else []
+    except Exception as exc:  # noqa: BLE001
+        log.debug("память о человеке: поиск не удался: %s", exc)
+        return ""
+    picks = []
+    for r in hits:
+        if len((r.get("text") or "").split()) < 3:
+            continue
+        mine = r["sender_id"] == me_id
+        if r["sender_id"] != sender_id and not mine:
+            continue
+        if mine and r["chat"] != f"dm_{sender_id}":
+            parent = ubdb.get(r["chat"], r["reply_to"]) if r.get("reply_to") else None
+            if not parent or parent.get("sender_id") != sender_id:
+                continue   # бот говорил это кому-то другому
+        if any(x["chat"] == r["chat"] and abs(x["id"] - r["id"]) < 6 for x in picks):
+            continue
+        picks.append(r)
+        if len(picks) >= 3:
+            break
+    if not picks:
+        return ""
+    try:
+        titles = json.loads((DATA / "titles.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        titles = {}
+    blocks, private = [], False
+    for r in picks:
+        dm = r["chat"].startswith("dm_")
+        private = private or dm
+        where = "личка" if dm else str(titles.get(r["chat"], r["chat"]))[:30]
+        try:
+            near = ubdb.around(r["chat"], r["id"], 1, 1)
+        except Exception:  # noqa: BLE001
+            near = [r]
+        lines = [f"  {'ты' if x['sender_id'] == me_id else 'он' if x['sender_id'] == sender_id else (x.get('name') or 'кто-то')[:20]}: "
+                 f"{(x.get('text') or x.get('media') or '')[:200]}" for x in near if (x.get("text") or x.get("media"))]
+        blocks.append(f"{r['date'][:10]} [{where}]:\n" + "\n".join(lines))
+    log.info("память о человеке %s: вспомнил из других мест %d (%s)", sender_id, len(picks),
+             ", ".join(sorted({"личка" if r["chat"].startswith("dm_") else "чат" for r in picks})))
+    return ("\n\nЧто ты помнишь о разговорах с этим человеком в других местах на похожую тему (опирайся, только если к "
+            "месту; не пересказывай и не путай с этим чатом"
+            + ("; то, что было в личке, при других вслух не цитируй и не раскрывай" if private and not here.startswith("dm_") else "")
+            + "):\n" + soften("\n".join(blocks)))
 VEC_INTERVAL = float(os.getenv("USERBOT_VEC_INTERVAL", "20"))  # секунд между порциями векторов; 0 — выключить
 HEAR_MODEL = os.getenv("USERBOT_HEAR_MODEL", "gemini-3.5-transcribe")  # 25 запросов в сутки на ключ
 HEAR_MAX_SECONDS = int(os.getenv("USERBOT_HEAR_MAX_SECONDS", "180"))
@@ -2209,7 +2327,7 @@ async def eleven_speak(text: str) -> bytes | None:
         return None
     try:
         import httpx
-        async with httpx.AsyncClient(timeout=60) as hc:
+        async with httpx.AsyncClient(timeout=60, trust_env=False) as hc:
             r = await hc.post(f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVEN_VOICE}?output_format=mp3_44100_128",
                               headers={"xi-api-key": ELEVEN_KEY, "accept": "audio/mpeg"},
                               json={"text": text, "model_id": ELEVEN_MODEL})
@@ -3009,12 +3127,18 @@ def _mention_ids(msg) -> list[tuple[str, int]]:
 def _record(msg, sender) -> dict:
     _note_bot(sender)
     topic = norm_topic(msg)
+    sid, name = msg.sender_id, _name(sender)
+    if sid is None and getattr(msg, "chat_id", None):
+        # Анонимный админ (пишет от имени группы): у сообщения нет автора. Раньше это был «?» без id, и серию
+        # таких сообщений нельзя было ни склеить, ни отличить от других людей. Считаем одним участником.
+        sid = msg.chat_id
+        name = (getattr(msg, "post_author", None) or "Аноним") + " (анонимный админ)"
     return {
         **({"topic": topic} if topic is not None else {}),
         "id": msg.id,
         "date": msg.date.isoformat(),
-        "sender_id": msg.sender_id,
-        "name": _name(sender),
+        "sender_id": sid,
+        "name": name,
         "text": msg.message or "",
         "media": _media(msg),
         "reply_to": msg.reply_to_msg_id,
@@ -3496,7 +3620,7 @@ async def nvidia_text(system: str, text: str, force: bool = False, models: list 
     try:
         import httpx
         if _nv["http"] is None:
-            _nv["http"] = httpx.AsyncClient(timeout=NVIDIA_TIMEOUT)
+            _nv["http"] = httpx.AsyncClient(timeout=NVIDIA_TIMEOUT, trust_env=False)   # к моделям — напрямую, мимо прокси из окружения
     except Exception:  # noqa: BLE001
         return None
     if time.time() < _nv.get("down", 0):
@@ -3578,7 +3702,7 @@ async def deepseek_text(system: str, text: str) -> str | None:
     try:
         import httpx
         if _ds["http"] is None:
-            _ds["http"] = httpx.AsyncClient(timeout=DEEPSEEK_TIMEOUT)
+            _ds["http"] = httpx.AsyncClient(timeout=DEEPSEEK_TIMEOUT, trust_env=False)   # к моделям — напрямую, мимо прокси из окружения
         r = await _ds["http"].post("https://api.deepseek.com/chat/completions",
                                    headers={"Authorization": "Bearer " + DEEPSEEK_KEY},
                                    json={"model": DEEPSEEK_MODEL, "max_tokens": 3000, "reasoning_effort": DEEPSEEK_EFFORT,
@@ -4486,6 +4610,11 @@ async def phone_call(c, user_id: int, text: str, voice: str = "") -> tuple[bool,
             pass
 
 
+# Ответ-«разбор» вместо реплики: так слабая модель иногда пересказывает задание (сообщение, контекст, тон, план).
+META_ANSWER = re.compile(r"(?im)^\s*(?:сообщение от\b|контекст\s*:|тон\s*(?:ответа)?\s*:|тон\b.{0,40}\b(?:иронич|ленив|дружел|грубый)"
+                         r"|ответ\s*:|черновик\s*:|реплика\s*:|задача\s*:|анализ\s*:|стиль\s*:|цель\s*:|план ответа)")
+
+
 def split_voice(answer: str) -> tuple[str, str | None]:
     """Отделяет строку «VOICE: что сказать» — модель решила ответить голосовым (её попросили по смыслу)."""
     m = VOICE_LINE.search(answer)
@@ -4758,6 +4887,49 @@ async def promises(text: str) -> bool:
     return got.get("promise", 0) >= 0.6
 
 
+async def dm_recall(chat: str, feed, me_id: int, said: str) -> str:
+    """Старые куски личной переписки на ту же тему — то, чего уже нет в последних 30 сообщениях.
+    Ищем по смыслу (векторы) и по словам; каждую находку даём с соседними репликами."""
+    if len(re.findall(r"[^\W\d_]", said or "")) < 8 or not feed:
+        return ""
+    oldest = min(r["id"] for r in feed)
+    try:
+        close = await asyncio.wait_for(ubvec.search(said, chat, k=20, max_id=oldest, floor=0.72), 15)
+    except Exception as exc:  # noqa: BLE001
+        close = []
+        log.debug("личка: поиск по смыслу не удался: %s", exc)
+    words = [w for w in re.findall(r"[^\W\d_]{4,}", said.lower())][:8]
+    try:
+        found = ubdb.search(" ".join(words), chat=chat, limit=20, any_word=True, max_id=oldest) if len(set(words)) >= 2 else []
+    except Exception:  # noqa: BLE001
+        found = []
+    seen, picks = set(), []
+    for r in close + found:
+        if r["id"] in seen or len((r.get("text") or "").split()) < 3:
+            continue
+        if any(abs(r["id"] - x["id"]) < 6 for x in picks):
+            continue   # соседние реплики одного разговора — хватит одной: её окружение и так покажем
+        seen.add(r["id"])
+        picks.append(r)
+        if len(picks) >= 3:
+            break
+    if not picks:
+        return ""
+    blocks = []
+    for r in sorted(picks, key=lambda x: x["id"]):
+        try:
+            near = ubdb.around(chat, r["id"], 2, 2)
+        except Exception:  # noqa: BLE001
+            near = [r]
+        lines = [f"  {'ты' if x['sender_id'] == me_id else 'он'}: {(x.get('text') or x.get('media') or '')[:200]}"
+                 for x in near if (x.get("text") or x.get("media"))]
+        blocks.append(f"{r['date'][:10]}:\n" + "\n".join(lines))
+    log.info("личка %s: вспомнил старых разговоров %d (по смыслу %d, по словам %d)", chat, len(picks),
+             sum(1 for r in picks if r.get("how") == "по смыслу"), sum(1 for r in picks if r.get("how") != "по смыслу"))
+    return ("\n\nИз вашей старой переписки на похожую тему (ты это помнишь; опирайся, только если к месту, и не "
+            "пересказывай):\n" + soften("\n".join(blocks)))
+
+
 async def serve_private(c: TelegramClient, me) -> None:
     """Отвечает в личке: так же, как в группах, но по своей переписке с этим человеком."""
     pending: dict[int, asyncio.Task] = {}
@@ -4815,6 +4987,9 @@ async def serve_private(c: TelegramClient, me) -> None:
             reason += NO_PROMISES
         reason += dm_media_hint()
         reason += shared_hint(last["sender_id"], chat, me.id)
+        said_dm = last.get("text") or heard_text(last.get("media", ""))
+        reason += droppable(await dm_recall(chat, feed, me.id, said_dm), 2)            # эта же переписка, давнее
+        reason += droppable(await person_recall(last["sender_id"], said_dm, chat, me.id), 2)   # с ним же в группах
         reason += dm_length_hint(last.get("text") or "")
         role = role_for(last["sender_id"], "")
         if role:
@@ -5355,8 +5530,9 @@ async def run() -> None:
         while True:
             try:
                 done = 0
-                for chat in served:                      # новое — сразу, во всех чатах
-                    r = await ubvec.step(chat, backfill=False, me_id=me.id)
+                dms = vec_dm_chats()                     # в личке нужны все сообщения — без отбора «только его разговоры»
+                for chat in dms + list(served):          # новое — сразу, во всех чатах
+                    r = await ubvec.step(chat, backfill=False, me_id=0 if chat in dms else me.id)
                     if r < 0:
                         await asyncio.sleep(300)             # квота — подождём, а не каждые VEC_INTERVAL секунд
                         break
@@ -5370,8 +5546,10 @@ async def run() -> None:
                                 if r < 0:
                                     await asyncio.sleep(300)  # дневной запас исчерпан — подождём
                                 break
-                    if not done and served:              # и старые разговоры
-                        r = await ubvec.step(served[turn % len(served)], me_id=me.id)
+                    old = dms + list(served)
+                    if not done and old:                 # и старые разговоры
+                        chat = old[turn % len(old)]
+                        r = await ubvec.step(chat, me_id=0 if chat in dms else me.id)
                         turn += 1
                         done = max(r, 0)
                         if r < 0:
@@ -5849,6 +6027,13 @@ async def serve_group(c: TelegramClient, me, group: str):
     lock = asyncio.Lock()
     pending: dict[str, asyncio.Task] = {}
     latest_direct: dict[int, int] = {}  # sender_id -> id его последнего обращения
+    series_since: dict = {}             # sender_id -> когда началась его серия сообщений, ещё без ответа
+
+    def series_overdue(sid) -> bool:
+        """Серия идёт дольше SERIES_MAX секунд: человек шлёт по слову без перерыва. Ждать конца уже нельзя —
+        отвечаем на то, что есть (вся серия и так видна в ленте), иначе бот молчал всю серию."""
+        t0 = series_since.get(sid)
+        return bool(t0) and time.time() - t0 > SERIES_MAX
     last_help = [0.0]  # когда последний раз пробовал ответить на вопрос в общий чат
     last_react = [time.time()]  # когда последний раз пробовал поставить реакцию «просто так»
     typing_until: dict[int, float] = {}  # sender_id -> до какого момента он «печатает…»
@@ -6756,6 +6941,29 @@ async def serve_group(c: TelegramClient, me, group: str):
                 raise
             except Exception as exc:  # noqa: BLE001
                 raise ModRetry(str(exc)[:80] or type(exc).__name__) from None
+        elif MOD_SECOND_OPINION:
+            # Фильтр Google отказался смотреть. Он отказывает и на бельё, декольте и косплей, а это не нарушение —
+            # раньше за такой отказ сразу шёл варн. Теперь второе мнение: модель NVIDIA смотрит сам кадр.
+            img = data
+            if video:
+                tmp = DATA / f"modv_{msg.id}_{time.time_ns()}.mp4"
+                try:
+                    tmp.write_bytes(video[0])
+                    img = await _mid_frame(str(tmp)) or data
+                finally:
+                    tmp.unlink(missing_ok=True)
+            second = await nvidia_mod_picture(img) if img else None
+            if second is None:
+                log.info("%s: модерация: %s #%s Google не пропустил, второе мнение недоступно — не наказываю",
+                         title, "ролик" if video else "картинку", msg.id)
+            elif second.get("bad") and second.get("kind") in MOD_PIC_REASON:
+                verdict = (("Откровенное видео" if video else "Откровенная картинка") if second["kind"] == "nsfw"
+                           else MOD_PIC_REASON[second["kind"]], 0.9)
+                log.info("%s: модерация: %s #%s Google не пропустил, NVIDIA подтвердила: %s", title,
+                         "ролик" if video else "картинку", msg.id, second["kind"])
+            else:
+                log.info("%s: модерация: %s #%s Google не пропустил, но NVIDIA нарушения не видит — не наказываю",
+                         title, "ролик" if video else "картинку", msg.id)
         else:
             # Быстрая модель отказалась смотреть: «input image violates Google's policy». На деле так она отвечает
             # на эротику и обнажёнку (бельё, эротический косплей), а мемы и обычные фото оценивает. Отказ — нарушение.
@@ -7823,12 +8031,35 @@ async def serve_group(c: TelegramClient, me, group: str):
             if WAIT_SERIES and direct and not key.startswith("voice"):
                 await asyncio.sleep(SERIES_PAUSE)
                 await wait_typing(getattr(event, "sender_id", None), 10)
-            if WAIT_SERIES and direct and latest_direct.get(getattr(event, "sender_id", None), event.id) != event.id:
+            if WAIT_SERIES and direct and latest_direct.get(getattr(event, "sender_id", None), event.id) != event.id \
+                    and not series_overdue(getattr(event, "sender_id", None)):
                 log.info("%s: #%s устарело ещё до ответа — отвечу на следующее", title, event.id)
                 return
             # Вопрос по фактам — сначала проверить в интернете, а не отвечать по памяти.
             facts = ""
             target = next((r for r in reversed(feed) if r["id"] == event.id), None)
+            # Отвечаем на голосовое или кружок, который ещё не расшифрован (не хозяин и не ответ боту): слушаем
+            # сейчас. Не вышло — честно говорим, что не разобрали, а не делаем вид, что слышали.
+            unheard = ""
+            if target and direct and target.get("media") in ("[голосовое]", "[кружок]"):
+                try:
+                    vm = await c.get_messages(entity, ids=target["id"])
+                    said_v = await asyncio.wait_for(hear(vm), 60) if vm and (vm.voice or vm.video_note) else ""
+                except Exception as exc:  # noqa: BLE001
+                    said_v = ""
+                    log.info("%s: голосовое #%s не расшифровалось: %s", title, target["id"], str(exc)[:100] or type(exc).__name__)
+                if said_v:
+                    target["media"] = f"[{target['media'].strip('[]')}: «{said_v}»]"
+                    try:
+                        ubdb.add(chat, target)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    log.info("%s: голосовое #%s от %s: %s", title, target["id"], target.get("name"), said_v[:120])
+                else:
+                    unheard = ("\n\nЭто голосовое сообщение, и разобрать его не получилось: что в нём сказано, ты НЕ знаешь. "
+                               "Не делай вид, что слышала, и не выдумывай содержание — скажи, что не разобрала, и попроси "
+                               "написать текстом или записать ещё раз.")
+            reason += unheard
             try:
                 facts = await lookup(feed, me.id, target) if key not in ("react", "own") else ""
             except Exception as exc:  # noqa: BLE001
@@ -7875,6 +8106,9 @@ async def serve_group(c: TelegramClient, me, group: str):
                 log.info("%s: память о картинке не прочитана: %s", title, exc)
             if direct:
                 reason += droppable(await recall_hint(target), 2)
+                # …и то, что было с этим человеком в других чатах и в личке (поиск по смыслу)
+                reason += droppable(await person_recall(target.get("sender_id"), target.get("text") or heard_text(
+                    target.get("media", "")), chat, me.id), 2)
             # С этим человеком у него особая роль — она важнее и текущей манеры, и общих правил тона.
             role = role_for(target["sender_id"], chat) if target else ""
             obey = bool(target and target["sender_id"] in obey_ids)
@@ -8058,6 +8292,16 @@ async def serve_group(c: TelegramClient, me, group: str):
                     text = no_pings(text)
                 if not text:
                     break
+                if META_ANSWER.search(text):
+                    # Модель вместо реплики выдала разбор: «Сообщение от X: … Контекст: … Тон: …». В чат это
+                    # уходить не должно ни при каких настройках — одна переделка, потом молчание.
+                    log.warning("%s: вместо реплики — разбор сообщения, %s: %r", title,
+                                "молчу" if attempt else "переделываю", text[:150])
+                    if attempt:
+                        return
+                    fix = ("Ты написал не реплику, а разбор сообщения (кто написал, контекст, тон). Так нельзя. Напиши "
+                           "саму реплику в чат — одну-две фразы от себя, как участник разговора, без пояснений. Или SKIP.")
+                    continue
                 # 1) длина: нейросеть пишет длиннее людей — режем на корню.
                 words = len(text.split())
                 rut = sorted(w for w, k in worn().items() if k >= 3 and w in stems(text))
@@ -8154,7 +8398,7 @@ async def serve_group(c: TelegramClient, me, group: str):
             if owner_took(event, direct, started):
                 log.info("%s: на #%s владелец ответил сам — молчу", title, getattr(event, "id", "?"))
                 return
-            if WAIT_SERIES and direct and latest_direct.get(sender, event.id) != event.id:
+            if WAIT_SERIES and direct and latest_direct.get(sender, event.id) != event.id and not series_overdue(sender):
                 # Пока думал, он дописал ещё: на это уже готовится ответ по полной
                 # картине. Два ответа подряд на «половинки» выглядят глупо.
                 log.info("%s: #%s устарело (собеседник дописал) — отвечу на следующее", title, event.id)
@@ -8182,6 +8426,7 @@ async def serve_group(c: TelegramClient, me, group: str):
                     if target and target["sender_id"]:
                         partners[target["sender_id"]] = time.time()
                     answered.setdefault(sender, deque()).append(time.time())
+                    series_since.pop(sender, None)   # ответили — новая серия начнётся заново
                     own.append(spoken)
                     log.info("%s: голосовое отправлено: %r", title, spoken[:100])
                     if reposts:
@@ -8267,7 +8512,7 @@ async def serve_group(c: TelegramClient, me, group: str):
                 if owner_took(event, direct, started):
                     log.info("%s: на #%s владелец ответил сам, пока бот печатал — молчу", title, event.id)
                     return
-                if WAIT_SERIES and direct and latest_direct.get(sender, event.id) != event.id:
+                if WAIT_SERIES and direct and latest_direct.get(sender, event.id) != event.id and not series_overdue(sender):
                     log.info("%s: #%s устарело, пока печатал — отвечу на следующее", title, event.id)
                     return
                 # parse_mode=None: иначе Telethon разбирает ** и __ как markdown.
@@ -8386,6 +8631,7 @@ async def serve_group(c: TelegramClient, me, group: str):
                 # Комментарии «обо мне» тоже считаем: иначе подсказка «ты уже ответил ему
                 # N раз» не срабатывала, и перепалка шла без тормозов.
                 answered.setdefault(sender, deque()).append(time.time())
+                series_since.pop(sender, None)   # ответили — новая серия начнётся заново
             if sent and direct:
                 missed.pop(getattr(event, "sender_id", None), None)  # ответили — долга нет
                 maybe_leave(sender)
@@ -8488,8 +8734,12 @@ async def serve_group(c: TelegramClient, me, group: str):
             # Голосовое или кружок в ответ на его сообщение — расшифровываем, иначе он видит
             # только пометку «[голосовое]» и отвечает наугад. Только ответы ему: квота на
             # расшифровку маленькая (25 в сутки на ключ), на все войсы чата её не хватит.
-            if (msg.voice or msg.video_note) and msg.reply_to_msg_id and any(
-                    r["id"] == msg.reply_to_msg_id and r["sender_id"] == me.id for r in feed):
+            # Ещё — голосовые хозяина и тех, с кем он прямо сейчас разговаривает: они обычно шлют голос без
+            # «ответить», и раньше бот отвечал на «[голосовое]» вслепую («ловлю звуки твоей речи»).
+            if (msg.voice or msg.video_note) and (
+                    (msg.reply_to_msg_id and any(r["id"] == msg.reply_to_msg_id and r["sender_id"] == me.id for r in feed))
+                    or msg.sender_id in obey_ids or msg.sender_id in OWNER_IDS
+                    or time.time() - partners.get(msg.sender_id, 0) < 600):
                 try:
                     said = await asyncio.wait_for(hear(msg), 60)
                 except Exception as exc:  # noqa: BLE001
@@ -8722,6 +8972,7 @@ async def serve_group(c: TelegramClient, me, group: str):
                              title, msg.id, rec["name"], newer)
                     return
                 latest_direct[msg.sender_id] = msg.id
+                series_since.setdefault(msg.sender_id, time.time())
             spawn(open_chat())
             if PROVOKE.search(rec["text"]):
                 mood.bump(1.0)
@@ -8810,7 +9061,12 @@ async def serve_group(c: TelegramClient, me, group: str):
         else:
             return
         # Серия сообщений подряд — один ответ на последнее.
-        old = pending.pop(key, None)
+        old = pending.get(key)
+        if old and not old.done() and key.startswith("direct:") and series_overdue(msg.sender_id):
+            # Серия тянется дольше SERIES_MAX: ответ уже пишется — не обрываем его каждым новым словом
+            # (раньше так бот молчал всю серию). Он увидит в ленте всё, что пришло до отправки.
+            return
+        pending.pop(key, None)
         if old:
             old.cancel()
         pending[key] = spawn(respond(key, event, reason, reply, limited))

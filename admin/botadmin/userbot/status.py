@@ -83,6 +83,67 @@ def userbot_settings_api(rest):
     return current_app.view_functions[endpoint](**args)
 
 
+# ---------- экземпляры без публичной ссылки: только из админки владельца ----------
+# У такого экземпляра нет адреса вида /cat/<токен>/ — войти в его настройки можно лишь отсюда,
+# за входом владельца. Внутренний пропуск случайный, наружу не выдаётся и живёт до перезапуска панели.
+_PRIVATE: dict[str, str] = {}
+
+
+def _private_names() -> list[str]:
+    """Экземпляры, у которых нет публичной ссылки (и это не основной бот)."""
+    try:
+        public = set(json.loads(_ext_admin.TOKENS_FILE.read_text()).values())
+    except Exception:  # noqa: BLE001
+        public = set()
+    root = _ext_admin.BOT / "instances"
+    return sorted(d.name for d in root.iterdir()
+                  if d.is_dir() and d.name != _ext_admin.MAIN and d.name not in public and (d / "env").exists())
+
+
+def _private_token(name: str) -> str | None:
+    if name not in _private_names():
+        return None
+    if name not in _PRIVATE:
+        _PRIVATE[name] = _secrets.token_urlsafe(32)
+        _ext_admin._INTERNAL[_PRIVATE[name]] = name
+    return _PRIVATE[name]
+
+
+def _owner_or_401():
+    tokens = valid_tokens()
+    if tokens and getattr(g, "role", None) != "admin" and _role_from_cookie(tokens) != "admin":
+        return jsonify({"ok": False, "error": "только для владельца", "auth": True}), 401
+    return None
+
+
+@bp.get("/userbot/i/<name>")
+def userbot_private_redirect(name):
+    from flask import redirect
+    return redirect(f"/userbot/i/{name}/")
+
+
+@bp.get("/userbot/i/<name>/")
+def userbot_private_page(name):
+    if name not in _private_names():
+        return jsonify({"ok": False, "error": "нет такого бота"}), 404
+    return send_file(_ext_admin.PAGE, max_age=0)
+
+
+@bp.route("/userbot/i/<name>/api/<path:rest>", methods=["GET", "POST"])
+def userbot_private_api(name, rest):
+    # путь не начинается с /api/, поэтому общий сторож его не проверяет — проверяем здесь
+    if (r := _owner_or_401()) is not None:
+        return r
+    token = _private_token(name)
+    if not token:
+        return jsonify({"ok": False, "error": "нет такого бота"}), 404
+    try:
+        endpoint, args = current_app.url_map.bind("").match(f"/ext/{token}/api/{rest}", method=request.method)
+    except Exception:  # noqa: BLE001
+        return jsonify({"ok": False, "error": "нет такого раздела"}), 404
+    return current_app.view_functions[endpoint](**args)
+
+
 @bp.get("/api/userbot/status")
 def api_userbot_status():
     if (r := admin_only()) is not None:

@@ -190,7 +190,7 @@ async function loadGuests() {
   const box = document.getElementById('guest-links'); box.replaceChildren();
   d.guests.forEach(g => {
     const a = document.createElement('a'); a.href = g.url; a.target = '_blank'; a.rel = 'noopener noreferrer';
-    a.textContent = '🐾 ' + g.title; a.title = 'Гостевая админка: ' + g.title + (g.running ? ' — бот работает' : ' — бот остановлен');
+    a.textContent = (g.private ? '🔒 ' : '🐾 ') + g.title; a.title = (g.private ? 'Настройки бота (только отсюда): ' : 'Гостевая админка: ') + g.title + (g.running ? ' — бот работает' : ' — бот остановлен');
     a.style.marginRight = '10px'; a.style.whiteSpace = 'nowrap';
     box.append(a);
   });

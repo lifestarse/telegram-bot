@@ -308,3 +308,35 @@ async def search(query: str, chat: str, k: int = 20, max_id: int | None = None,
         if rec:
             out.append({**rec, "chat": chat, "how": "по смыслу", "score": round(sim, 3)})
     return out
+
+
+async def search_all(query: str, chats: list[str] | None = None, k: int = 20, floor: float = 0.72,
+                     skip: dict | None = None) -> list[dict]:
+    """То же, что search(), но сразу по нескольким чатам (по умолчанию — по всем, где есть векторы) и с
+    одним запросом на вектор вопроса. skip — {чат: id}: в этом чате брать только сообщения старше этого id
+    (свежие и так перед глазами). Самые близкие по смыслу первыми."""
+    if len(_LETTERS.findall(query)) < 4:
+        return []
+    if chats is None:
+        _init()
+        with ubdb._lock:
+            chats = [r[0] for r in ubdb.db().execute("SELECT chat FROM vec_state")]
+    if not chats:
+        return []
+    vecs = await embed([query[:500]])
+    if not vecs:
+        return []
+    out = []
+    for chat in chats:
+        try:
+            hits = await asyncio.to_thread(index(chat).search, vecs[0], k, (skip or {}).get(chat))
+        except Exception:  # noqa: BLE001
+            continue
+        for msg_id, sim in hits:
+            if sim < floor:
+                break
+            rec = ubdb.get(chat, msg_id)
+            if rec:
+                out.append({**rec, "chat": chat, "how": "по смыслу", "score": round(sim, 3)})
+    out.sort(key=lambda r: -r["score"])
+    return out
