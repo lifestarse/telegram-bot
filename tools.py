@@ -1472,6 +1472,10 @@ async def youtube_transcript(url: str, language: str = "ru") -> str:
     return f"Субтитры видео {video_id}:\n" + "\n".join(lines)
 
 
+# Лимит Telegram на сообщение минус префикс «Напоминание: », который добавляет reminder_loop в bot.py.
+_REMINDER_TEXT_MAX = 4096 - len("Напоминание: ")
+
+
 async def set_reminder(text: str, minutes: int = 0, at: str = "") -> str:
     """Ставит напоминание — бот сам напишет в чат в нужный момент.
 
@@ -1494,6 +1498,14 @@ async def set_reminder(text: str, minutes: int = 0, at: str = "") -> str:
         return "Не удалось определить чат — напоминание не поставлено."
     if not (text or "").strip():
         return "Не указано, о чём напоминать."
+    # Напоминание уходит одним сообщением «Напоминание: …», а Telegram не берёт
+    # больше 4096 символов: длинный текст в момент срабатывания не отправился бы
+    # и повторялся бы впустую. Отказываем сразу, пока модель может сократить.
+    if len(text.strip()) > _REMINDER_TEXT_MAX:
+        return (
+            f"Текст напоминания слишком длинный ({len(text.strip())} символов, "
+            f"максимум {_REMINDER_TEXT_MAX}). Сократи его и поставь снова."
+        )
 
     zone = ZoneInfo(DEFAULT_TIMEZONE)
     now = datetime.now(zone)
@@ -1533,18 +1545,28 @@ def _parse_when(value: str, zone: ZoneInfo) -> datetime | None:
         "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
         "%d.%m.%Y %H:%M", "%d.%m %H:%M", "%H:%M",
     )
+    now = datetime.now(zone)
     for fmt in formats:
-        try:
-            parsed = datetime.strptime(value, fmt)
-        except ValueError:
-            continue
-        now = datetime.now(zone)
-        # В коротких форматах год и дата не указаны — подставляем сегодняшние.
-        if "%Y" not in fmt:
-            parsed = parsed.replace(year=now.year)
-            if "%m" not in fmt:
-                parsed = parsed.replace(month=now.month, day=now.day)
-        return parsed.replace(tzinfo=zone)
+        if "%Y" in fmt:
+            try:
+                return datetime.strptime(value, fmt).replace(tzinfo=zone)
+            except ValueError:
+                continue
+        if "%m" not in fmt:
+            # Только время — подставляем сегодняшнюю дату.
+            try:
+                parsed = datetime.strptime(value, fmt)
+            except ValueError:
+                continue
+            return parsed.replace(year=now.year, month=now.month, day=now.day, tzinfo=zone)
+        # День и месяц без года. strptime без %Y берёт 1900 год, где нет 29 февраля,
+        # поэтому год подставляем в саму строку. Если в этом году такой даты нет
+        # (29.02 в невисокосный), берём ближайший следующий год, где она есть.
+        for year in range(now.year, now.year + 8):
+            try:
+                return datetime.strptime(f"{year} {value}", "%Y " + fmt).replace(tzinfo=zone)
+            except ValueError:
+                continue
     return None
 
 

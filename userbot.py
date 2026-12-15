@@ -5327,6 +5327,30 @@ def _json_file_safe(path: Path) -> dict:
         return {}
 
 
+def _ctl_answer(req: Path, text: str) -> None:
+    """Кладёт ответ на служебный запрос админки рядом с ним и убирает сам запрос.
+
+    Никогда не бросает: раньше одна ошибка записи (диск полон, нет прав) роняла
+    весь ctl_loop, и админка до перезапуска бота считала его глухим. Запрос
+    удаляем и при сбое записи — иначе он разбирался бы заново каждую секунду.
+    """
+    res = req.with_name(req.name.replace(".req.json", ".res.json"))
+    tmp = res.with_suffix(".tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(res)
+    except OSError as exc:
+        log.warning("служебный запрос %s: ответ не записан: %s", req.name, exc)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    try:
+        req.unlink(missing_ok=True)
+    except OSError as exc:
+        log.warning("служебный запрос %s: не удалить файл запроса: %s", req.name, exc)
+
+
 async def run() -> None:
     c = client()
     await c.start(phone=PHONE)  # сессия уже есть — код не спросит
@@ -5400,16 +5424,24 @@ async def run() -> None:
                 out = {"ok": False, "error": "Не получилось: " + (str(exc)[:100] or type(exc).__name__)}
             finally:
                 _BORROWED.reset(token)
-            res = req.with_name(req.name.replace(".req.json", ".res.json"))
-            tmp = res.with_suffix(".tmp")
-            tmp.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(res)
-            req.unlink(missing_ok=True)
+            try:
+                text = json.dumps(out, ensure_ascii=False)
+            except (TypeError, ValueError) as exc:   # ответ не сериализуется — всё равно отвечаем, иначе запрос повиснет
+                text = json.dumps({"ok": False, "error": type(exc).__name__}, ensure_ascii=False)
+            _ctl_answer(req, text)
             saying.discard(req)
 
         while True:
-            (box / "alive").touch()
-            for req in sorted(box.glob("*.req.json")):
+            try:
+                (box / "alive").touch()
+            except OSError as exc:
+                log.warning("служебные запросы: не обновить метку alive: %s", exc)
+            try:
+                reqs = sorted(box.glob("*.req.json"))
+            except OSError as exc:
+                log.warning("служебные запросы: папку не прочитать: %s", exc)
+                reqs = []
+            for req in reqs:
                 out = ""
                 try:
                     data = json.loads(req.read_text(encoding="utf-8"))
@@ -5435,11 +5467,7 @@ async def run() -> None:
                 except Exception as exc:  # noqa: BLE001
                     log.warning("служебный запрос не выполнен: %s", str(exc)[:150] or type(exc).__name__)
                     out = json.dumps({"ok": False, "error": type(exc).__name__, "errors": [type(exc).__name__]})
-                res = req.with_name(req.name.replace(".req.json", ".res.json"))
-                tmp = res.with_suffix(".tmp")
-                tmp.write_text(out, encoding="utf-8")
-                tmp.replace(res)
-                req.unlink(missing_ok=True)
+                _ctl_answer(req, out)
             await asyncio.sleep(1)
     spawn(ctl_loop())
     if PHOTO_BLINK:
