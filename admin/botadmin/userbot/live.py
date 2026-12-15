@@ -62,6 +62,12 @@ def api_userbot_guests():
         st = _sp.run(["systemctl", "is-active", f"userbot-{name}"], capture_output=True, text=True).stdout.strip()
         out.append({"name": name, "title": acc.get("name") or name, "running": st == "active",
                     "url": f"https://lifestarse.com/cat/{tok}/"})
+    from .status import _private_names
+    for name in _private_names():   # экземпляры без публичной ссылки — настройки только здесь, в админке
+        acc = _ext_admin._json_file(_ext_admin._dir(name) / "account.json", {})
+        st = _sp.run(["systemctl", "is-active", f"userbot-{name}"], capture_output=True, text=True).stdout.strip()
+        out.append({"name": name, "title": acc.get("name") or name, "running": st == "active",
+                    "url": f"/userbot/i/{name}/", "private": True})
     return jsonify(ok=True, guests=out)
 
 

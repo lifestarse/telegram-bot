@@ -24,3 +24,4 @@ models_auto.json
 # рабочее состояние: имена и номера чатов, кэш внешних инструментов
 lona_names.json
 mcp_tools_cache.json
+lona_models.json

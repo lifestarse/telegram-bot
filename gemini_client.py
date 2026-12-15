@@ -831,24 +831,61 @@ _prompt_mtime = [0.0]
 _catalog_seen = [""]
 
 
+MODELS_FILE = Path(__file__).parent / "lona_models.json"   # какие модели сейчас известны боту — для админки
+
+
+def _all_model_ids() -> list[str]:
+    """Каждая модель — отдельная ступень: «gemini:<модель>» и «fallback:<провайдер>/<модель>»."""
+    return ([f"gemini:{m}" for m in MODELS + WEAK_MODELS]
+            + [f"fallback:{p['name']}/{m}" for p in FALLBACK_PROVIDERS for m in p["models"]])
+
+
+def _expand(eid: str) -> list[str]:
+    """Прежние записи очереди называли группу целиком (сильные Gemini, провайдер) — раскрываем в модели."""
+    if eid == "gemini:strong":
+        return [f"gemini:{m}" for m in MODELS]
+    if eid == "gemini:lite":
+        return [f"gemini:{m}" for m in WEAK_MODELS]
+    if eid.startswith("fallback:") and "/" not in eid:
+        return [f"fallback:{p['name']}/{m}" for p in FALLBACK_PROVIDERS if p["name"] == eid[9:] for m in p["models"]]
+    return [eid]
+
+
 def chain_ids() -> list[str]:
+    """Очередь по моделям, как её задали в админке. Файла нет — порядок по умолчанию (как было всегда)."""
     try:
         mtime = CHAIN_FILE.stat().st_mtime
     except OSError:
         mtime = 0.0
-    if _chain_state["ids"] is not None and mtime == _chain_state["mtime"]:
+    known = _all_model_ids()
+    key = (mtime, tuple(known))
+    if _chain_state["ids"] is not None and key == _chain_state["mtime"]:
         return _chain_state["ids"]
-    default = ["gemini:strong", "gemini:lite"] + [f"fallback:{p['name']}" for p in FALLBACK_PROVIDERS]
-    ids = default
+    ids = known
     if mtime:
         try:
             data = json.loads(CHAIN_FILE.read_text(encoding="utf-8"))
-            have = {f"fallback:{p['name']}" for p in FALLBACK_PROVIDERS} | {"gemini:strong", "gemini:lite"}
-            ids = [str(x["id"]) for x in data.get("chain") or [] if isinstance(x, dict) and x.get("on") and x.get("id") in have]
+            listed, ids = set(), []
+            for x in data.get("chain") or []:
+                if not isinstance(x, dict):
+                    continue
+                for eid in _expand(str(x.get("id", ""))):
+                    if eid in known and eid not in listed:
+                        listed.add(eid)
+                        if x.get("on"):
+                            ids.append(eid)
+            # Новая модель Gemini (список обновляется сам) в сохранённой очереди ещё не значится — ставим в конец.
+            ids += [eid for eid in known if eid not in listed and eid.startswith("gemini:")]
         except (OSError, ValueError, KeyError, TypeError):
-            ids = default
-    _chain_state.update(mtime=mtime, ids=ids or default)
-    log.info("Очередь моделей: %s", ", ".join(_chain_state["ids"]))
+            ids = known
+    _chain_state.update(mtime=key, ids=ids or known)
+    try:
+        MODELS_FILE.write_text(json.dumps({
+            "strong": list(MODELS), "lite": list(WEAK_MODELS),
+            "fallback": {p["name"]: list(p["models"]) for p in FALLBACK_PROVIDERS}}, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+    log.info("Очередь моделей: %s", ", ".join(x.split(":", 1)[1] for x in _chain_state["ids"]))
     return _chain_state["ids"]
 
 
@@ -922,18 +959,27 @@ async def ask(history: list[types.Content]) -> tuple[str, str]:
     # 20 запросов в сутки на модель.
     chain = chain_ids()
     carry: list[types.Content] = []   # инструменты, уже выполненные упавшими ступенями (см. _ask_gemini)
-    if chain != ["gemini:strong", "gemini:lite"] + [f"fallback:{p['name']}" for p in FALLBACK_PROVIDERS]:
-        # Порядок задан в админке: идём по нему. Не ответил никто — ниже прежний каскад «вопреки таймерам».
+    if chain != _all_model_ids():
+        # Порядок задан в админке: идём по нему, модель за моделью. Соседние модели Gemini спрашиваем одним
+        # заходом (общий учёт квот и пауз), но строго в заданном порядке. Не ответил никто — «вопреки таймерам».
+        steps: list = []
         for eid in chain:
+            if eid.startswith("gemini:") and steps and steps[-1][0] == "gemini":
+                steps[-1][1].append(eid[7:])
+            elif eid.startswith("gemini:"):
+                steps.append(("gemini", [eid[7:]]))
+            else:
+                steps.append(("fallback", eid[9:]))
+        for kind, what in steps:
             try:
-                if eid == "gemini:strong":
-                    text, model = await _ask_gemini(history, MODELS, carry, last_resort=False)
-                elif eid == "gemini:lite":
-                    text, model = await _ask_gemini(history, WEAK_MODELS, carry, last_resort=False)
+                if kind == "gemini":
+                    _current["answer"] = 0   # начинать с первой модели списка, а не с той, что ответила в прошлый раз
+                    text, model = await _ask_gemini(history, what, carry, last_resort=False)
                 else:
+                    prov, _, one = what.partition("/")
                     fallback.begin_trace()
                     try:
-                        text, model = await fallback.ask(history + _done_note(carry), only=eid.split(":", 1)[1])
+                        text, model = await fallback.ask(history + _done_note(carry), only=prov, model=one or None)
                     finally:
                         made = _simple_trace(fallback.take_trace())
                         carry.extend(made)
@@ -941,7 +987,7 @@ async def ask(history: list[types.Content]) -> tuple[str, str]:
                 remember_model(model)
                 return text, model
             except Exception as exc:  # noqa: BLE001
-                log.warning("Очередь моделей: %s не ответил (%s)", eid, str(exc)[:120])
+                log.warning("Очередь моделей: %s не ответил (%s)", what, str(exc)[:120])
         log.warning("Все ступени очереди не ответили — пробую Gemini вопреки таймерам")
         response, model = await _request(MODELS + WEAK_MODELS, "answer", history + carry, ignore_cooldown=True)
         remember_model(model)

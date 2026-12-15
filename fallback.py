@@ -211,7 +211,7 @@ async def _generate(provider: dict, model: str, index: int, history) -> str:
     )
 
 
-async def ask(history, only: str | None = None) -> tuple[str, str]:
+async def ask(history, only: str | None = None, model: str | None = None) -> tuple[str, str]:
     """Перебирает провайдеры -> модели -> ключи. Возвращает (ответ, "провайдер/модель").
     only — имя одного провайдера (очередь моделей из админки зовёт их по одному)."""
     providers = [p for p in FALLBACK_PROVIDERS if only is None or p["name"] == only]
@@ -221,8 +221,11 @@ async def ask(history, only: str | None = None) -> tuple[str, str]:
     last_error: Exception | None = None
     now = time.monotonic()
 
+    only_model = model   # очередь моделей может звать одну конкретную модель провайдера
     for provider in providers:
         for model in provider["models"]:
+            if only_model and model != only_model:
+                continue
             tag = f"{provider['name']}/{model}"
             # Модель недавно вернула 429 — не тратим на неё время снова.
             # Без этого бот каждый раз перебирал все модели SambaNova,

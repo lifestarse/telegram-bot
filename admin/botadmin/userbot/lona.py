@@ -201,20 +201,61 @@ def _has_key(env: dict, prefix: str) -> bool:
     return any(k.startswith(prefix) and v for k, v in env.items())
 
 
+MODELS_SNAPSHOT = BOT_DIR / "lona_models.json"   # какие модели сейчас знает бот (он сам обновляет этот файл)
+PROVIDER_INFO = {   # провайдер -> (название, пояснение, ключ в .env)
+    "nvidia": ("NVIDIA", "бесплатно", "NVIDIA_API_KEY"),
+    "deepseek": ("DeepSeek", "платно, около $0.002 за ответ", "DEEPSEEK_API_KEY"),
+    "sambanova": ("SambaNova", "бесплатно", "SAMBANOVA_API_KEY"),
+}
+NO_KEY_MODELS = {"deepseek": ["deepseek-flash"]}   # показать строку и без ключа: видно, что провайдер есть
+
+
+def _chain_known(env: dict) -> dict:
+    """Все модели по одной: id -> (название, пояснение, есть ли ключ). Порядок — как у бота по умолчанию."""
+    try:
+        snap = json.loads(MODELS_SNAPSHOT.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        snap = {}
+    gem = _has_key(env, "GEMINI_API_KEY")
+    known = {}
+    for m in snap.get("strong") or []:
+        known[f"gemini:{m}"] = (f"Gemini: {m}", "сильная, около 20 ответов в сутки на ключ", gem)
+    for m in snap.get("lite") or []:
+        known[f"gemini:{m}"] = (f"Gemini: {m}", "облегчённая, около 500 в сутки на ключ", gem)
+    fb = dict(snap.get("fallback") or {})
+    for prov, models in NO_KEY_MODELS.items():
+        fb.setdefault(prov, models)
+    for prov, models in fb.items():
+        title, note, key = PROVIDER_INFO.get(prov, (prov, "", prov.upper() + "_API_KEY"))
+        for m in models:
+            known[f"fallback:{prov}/{m}"] = (f"{title}: {m.split('/')[-1]}", note, _has_key(env, key))
+    return known
+
+
+def _chain_expand(eid: str, known: dict) -> list:
+    """Старые записи называли группу целиком («сильные Gemini», провайдер) — раскрываем в отдельные модели."""
+    if eid in ("gemini:strong", "gemini:lite"):
+        word = "сильная" if eid.endswith("strong") else "облегчённая"
+        return [k for k, v in known.items() if k.startswith("gemini:") and v[1].startswith(word)]
+    if eid.startswith("fallback:") and "/" not in eid:
+        return [k for k in known if k.startswith(eid + "/")]
+    return [eid]
+
+
 @bp.route("/api/lona/providers", methods=["GET", "POST"])
 def lona_providers():
     if (r := admin_only()) is not None:
         return r
     env = _env_read(MAIN)
-    ready = {eid: _has_key(env, t[2]) for eid, t in CHAIN_TITLES.items()}
+    known = _chain_known(env)
     if request.method == "POST":
         chain, seen = [], set()
         for x in (request.get_json(silent=True) or {}).get("chain") or []:
             eid = str((x or {}).get("id", ""))
-            if eid in CHAIN_TITLES and eid not in seen:
+            if eid in known and eid not in seen:
                 seen.add(eid)
                 chain.append({"id": eid, "on": bool(x.get("on"))})
-        if not any(x["on"] and ready[x["id"]] for x in chain):
+        if not any(x["on"] and known[x["id"]][2] for x in chain):
             return jsonify({"ok": False, "error": "Нужна хотя бы одна включённая модель с ключом — иначе боту нечем отвечать"})
         CHAIN.write_text(json.dumps({"chain": chain}, ensure_ascii=False, indent=1), encoding="utf-8")
         return jsonify({"ok": True})
@@ -223,13 +264,19 @@ def lona_providers():
     except (OSError, ValueError, AttributeError):
         saved = None
     custom = isinstance(saved, list)
-    chain = [x for x in saved if isinstance(x, dict) and x.get("id") in CHAIN_TITLES] if custom \
-        else [{"id": eid, "on": ready[eid]} for eid in CHAIN_DEFAULT]
-    have = {x["id"] for x in chain}
-    chain += [{"id": eid, "on": False} for eid in CHAIN_DEFAULT if eid not in have]
+    chain, have = [], set()
+    for x in (saved if custom else [{"id": eid, "on": known[eid][2]} for eid in known]):
+        if not isinstance(x, dict):
+            continue
+        for eid in _chain_expand(str(x.get("id", "")), known):
+            if eid in known and eid not in have:
+                have.add(eid)
+                chain.append({"id": eid, "on": bool(x.get("on"))})
+    # новая модель, которой в сохранённой очереди ещё нет: Gemini — в конец включённой (как у бота), прочие — выключенными
+    chain += [{"id": eid, "on": eid.startswith("gemini:")} for eid in known if eid not in have]
     return jsonify({"ok": True, "custom": custom, "chain": [
-        {"id": x["id"], "on": bool(x.get("on")), "name": CHAIN_TITLES[x["id"]][0], "title": CHAIN_TITLES[x["id"]][1],
-         "ready": ready[x["id"]]} for x in chain]})
+        {"id": x["id"], "on": x["on"], "name": known[x["id"]][0], "title": known[x["id"]][1], "ready": known[x["id"]][2]}
+        for x in chain]})
 
 
 @bp.route("/api/lona/prompt", methods=["GET", "POST"])
