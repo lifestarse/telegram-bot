@@ -92,6 +92,17 @@ SERVICE_FIELDS = (
     "video_chat_scheduled", "video_chat_started", "video_chat_ended", "video_chat_participants_invited",
     "giveaway_created", "giveaway_completed", "boost_added", "chat_background_set",
     "successful_payment", "refunded_payment", "connected_website",
+    # Новые служебные типы Bot API (aiogram 3.3x): подарки, итоги розыгрышей, цены платных сообщений,
+    # отметки в чек-листах и т. п. Их тоже никто боту не пишет — без них в личке летело бы «не понимаю».
+    # getattr с None безопасен и на старых версиях aiogram, где этих полей ещё нет.
+    "gift", "unique_gift", "gift_upgrade_sent", "giveaway_winners",
+    "paid_message_price_changed", "paid_messages_waived", "direct_message_price_changed",
+    "checklist_tasks_done", "checklist_tasks_added",
+    "chat_owner_changed", "chat_owner_left", "user_shared",
+    "suggested_post_approved", "suggested_post_approval_failed", "suggested_post_declined",
+    "suggested_post_paid", "suggested_post_refunded",
+    "poll_option_added", "poll_option_deleted", "managed_bot_created",
+    "community_chat_added", "community_chat_joined", "community_chat_removed",
 )
 
 

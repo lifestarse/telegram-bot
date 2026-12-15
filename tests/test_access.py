@@ -1,6 +1,7 @@
 """Доступ и утечки: служебные сообщения, команды владельца, закрытые настройки, пароль 2FA, OWNER_IDS."""
 import ast
 import asyncio
+import contextlib
 import io
 import os
 import subprocess
@@ -51,6 +52,16 @@ class ServiceAndAddressTest(unittest.TestCase):
         self.assertTrue(msgctx.is_service(msg(pinned_message=object())))
         self.assertTrue(msgctx.is_service(msg(new_chat_title="Новое имя")))
         self.assertFalse(msgctx.is_service(msg(text="привет")))
+
+    def test_new_service_types_detected(self):
+        # Новые служебные типы Bot API (подарки, итоги розыгрыша, чек-листы) тоже молча пропускаем.
+        for f in ("gift", "unique_gift", "giveaway_winners", "paid_message_price_changed",
+                  "checklist_tasks_done", "checklist_tasks_added", "direct_message_price_changed"):
+            self.assertIn(f, msgctx.SERVICE_FIELDS)
+            self.assertTrue(msgctx.is_service(msg(**{f: object()})), f)
+        # Обычный контент в списке служебных оказаться не должен — иначе бот перестанет на него отвечать.
+        for f in ("text", "caption", "photo", "document", "voice", "video", "sticker", "poll", "location"):
+            self.assertNotIn(f, msgctx.SERVICE_FIELDS)
 
     def test_addressed(self):
         bot_id = 42
@@ -147,6 +158,42 @@ class SettingsGuardTest(unittest.TestCase):
         self.assertTrue(ok({"t": "admin"}, "admin", lambda t: None))
         self.assertTrue(ok({"t": "admin"}, None, lambda t: "admin"))
         self.assertFalse(ok({"t": "admin"}, "guest", lambda t: "guest"))
+
+
+class UserbotApiGuardTest(unittest.TestCase):
+    """/api/userbot/* (статус, QR, пароль 2FA): без токенов — отказ, даже если хост выставил g.role='admin'."""
+
+    def setUp(self):
+        self.tokens = {}
+        self.role = "admin"  # так хост делает при пустом списке токенов
+        ns = {
+            "os": os,
+            "valid_tokens": lambda: self.tokens,
+            "jsonify": lambda d: d,
+            "admin_only": lambda: None if self.role == "admin" else ({"error": "только для владельца"}, 403),
+        }
+        self.guard = load_defs(ROOT / "admin/botadmin/userbot/status.py", {"_ub_admin_only"}, ns)["_ub_admin_only"]
+        self.addCleanup(os.environ.pop, "BOTADMIN_ALLOW_NO_AUTH", None)
+        os.environ.pop("BOTADMIN_ALLOW_NO_AUTH", None)
+
+    def test_no_tokens_fails_closed(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            r = self.guard()
+        self.assertIsNotNone(r)
+        self.assertEqual(r[1], 401)
+        os.environ["BOTADMIN_ALLOW_NO_AUTH"] = "1"
+        self.assertIsNone(self.guard())
+
+    def test_with_tokens_uses_admin_only(self):
+        self.tokens = {"t": "admin"}
+        self.assertIsNone(self.guard())
+        self.role = "guest"
+        self.assertEqual(self.guard()[1], 403)
+
+    def test_all_userbot_api_routes_guarded(self):
+        src = (ROOT / "admin/botadmin/userbot/status.py").read_text(encoding="utf-8")
+        self.assertNotIn("(r := admin_only())", src)
+        self.assertEqual(src.count("(r := _ub_admin_only())"), 4)
 
 
 class PasswordNotInArgvTest(unittest.TestCase):

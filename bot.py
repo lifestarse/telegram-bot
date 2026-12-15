@@ -921,6 +921,11 @@ async def main() -> None:
     secretary.setup(history, trim_history)
     me = await bot.get_me()
     log.info("Запущен как @%s", me.username)
+    if not OWNER_IDS:
+        # Предупреждение config.py уходит в stderr при импорте и легко теряется; здесь — в журнал
+        # бота уровнем ERROR, чтобы после выкладки без OWNER_IDS в .env это сразу бросилось в глаза.
+        log.error("OWNER_IDS не задан в .env — /model, /reload, общая /stats и прочие функции "
+                  "владельца выключены. Добавьте OWNER_IDS=<ваш id> в .env и перезапустите бота.")
     # Напоминания живут отдельной задачей: они срабатывают сами по времени,
     # а не в ответ на сообщение.
     reminders = asyncio.create_task(reminder_loop())

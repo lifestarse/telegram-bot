@@ -69,6 +69,20 @@ def _settings_owner_ok(tokens, role, cookie_role) -> bool:
     return role == "admin" or cookie_role(tokens) == "admin"
 
 
+def _ub_admin_only():
+    """admin_only для /api/userbot/*, но закрытый при пустом списке токенов.
+
+    Общий сторож хоста без токенов считает каждый запрос владельческим (g.role='admin'), и тогда
+    статус, QR входа и ввод пароля 2FA были бы открыты всем — достаточно убрать гостевой токен
+    или сломать чтение конфигурации. Здесь, как и в настройках, без токенов — отказ,
+    кроме явно включённой локальной разработки (BOTADMIN_ALLOW_NO_AUTH=1)."""
+    if not valid_tokens() and os.environ.get("BOTADMIN_ALLOW_NO_AUTH") != "1":
+        print("юзербот: токены входа не заданы — доступ закрыт "
+              "(для локальной разработки: BOTADMIN_ALLOW_NO_AUTH=1)")
+        return jsonify({"ok": False, "error": "только для владельца", "auth": True}), 401
+    return admin_only()
+
+
 @bp.get("/userbot/settings")
 def userbot_settings_redirect():
     from flask import redirect
@@ -100,7 +114,7 @@ def userbot_settings_api(rest):
 
 @bp.get("/api/userbot/status")
 def api_userbot_status():
-    if (r := admin_only()) is not None:
+    if (r := _ub_admin_only()) is not None:
         return r
     st = UB_DATA / "qr_status"
     logf = UB_DATA / "userbot.log"
@@ -140,7 +154,7 @@ def api_userbot_status():
 
 @bp.get("/api/userbot/qr.png")
 def api_userbot_qr():
-    if (r := admin_only()) is not None:
+    if (r := _ub_admin_only()) is not None:
         return r
     f = UB_DATA / "qr.png"
     if not f.exists():
@@ -152,7 +166,7 @@ def api_userbot_qr():
 
 @bp.post("/api/userbot/qr_start")
 def api_userbot_qr_start():
-    if (r := admin_only()) is not None:
+    if (r := _ub_admin_only()) is not None:
         return r
     _sp.run(["pkill", "-f", "userbot_data/qr_login.py"])
     (UB_DATA / "qr.png").unlink(missing_ok=True)
@@ -166,7 +180,7 @@ def api_userbot_qr_start():
 
 @bp.post("/api/userbot/password")
 def api_userbot_password():
-    if (r := admin_only()) is not None:
+    if (r := _ub_admin_only()) is not None:
         return r
     pw = (request.get_json(silent=True) or {}).get("password", "")
     if not pw:
