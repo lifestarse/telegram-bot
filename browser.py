@@ -6,18 +6,35 @@ Chromium, ждём отрисовки и забираем итоговый те�
 
 Браузер запускается один раз на весь процесс и переиспользуется: холодный
 старт Chromium стоит пару секунд, и платить их на каждой странице незачем.
+
+Chromium открывает чужие ссылки, а его песочница от root не работает (--no-sandbox). Поэтому
+на сервере он живёт не в процессе бота, а в отдельной временной службе systemd от пользователя
+SANDBOX_USER: без доступа к .env, сессиям Telegram и базам, с потолком памяти. Там работает
+сервер Playwright (run-server), бот подключается к нему по WebSocket — страницы, поиск, ссылки
+и фильтр запросов (_route_guard) работают как прежде. Нет пользователя или systemd — запускаем
+как раньше, с предупреждением в логе.
 """
 import asyncio
+import json
 import logging
+import os
+import secrets
+import shutil
+import socket
+import subprocess
+from pathlib import Path
 
 from config import (
     BROWSER_ENGINE,
+    BROWSER_ISOLATED,
+    BROWSER_MEMORY_MAX,
     BROWSER_TIMEOUT_SECONDS,
     BROWSER_WAIT_MS,
     CHALLENGE_WAIT_MS,
     DNS_OVER_HTTPS,
 )
 
+import lowpriv
 import netguard
 
 log = logging.getLogger(__name__)
@@ -88,6 +105,117 @@ _CHALLENGE_MARKERS = (
 _playwright = None
 _browser = None
 _lock = asyncio.Lock()
+_server_unit: str | None = None       # служба с сервером Playwright, если браузер вынесен из процесса бота
+_server_endpoint: str | None = None
+SERVER_START_SECONDS = 25             # сколько ждём, пока служба поднимется и запустит браузер
+
+
+def _own_unit() -> str | None:
+    """Служба, в которой работает сам бот (по /proc/self/cgroup): браузер привязываем к ней (BindsTo),
+    чтобы после падения или остановки бота он не остался висеть в памяти."""
+    try:
+        last = Path("/proc/self/cgroup").read_text().strip().splitlines()[-1].rsplit("/", 1)[-1]
+    except (OSError, IndexError):
+        return None
+    return last if last.endswith(".service") else None
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _server_argv(unit: str, port: int, path: str) -> list[str]:
+    """systemd-run для сервера Playwright — так же, как гостевой браузер админки (admin/botadmin/browser.py):
+    файлы ботов скрыты (/opt и домашние папки подменены пустыми), видны только драйвер Playwright
+    и сами браузеры, только для чтения."""
+    import playwright
+    driver = Path(playwright.__file__).parent / "driver"
+    browsers = os.getenv("PLAYWRIGHT_BROWSERS_PATH") or str(Path.home() / ".cache" / "ms-playwright")
+    argv = [
+        "systemd-run", f"--unit={unit}", "--collect", "-q",
+        "-p", f"User={lowpriv.SANDBOX_USER}", "-p", "PrivateTmp=yes", "-p", "ProtectSystem=strict",
+        "-p", "ProtectHome=tmpfs", "-p", "NoNewPrivileges=yes", "-p", "PrivateDevices=yes",
+        "-p", "ProtectKernelTunables=yes", "-p", "ProtectKernelModules=yes", "-p", "ProtectControlGroups=yes",
+        "-p", "RestrictSUIDSGID=yes", "-p", "TemporaryFileSystem=/opt:ro",
+        "-p", f"BindReadOnlyPaths={driver}:/opt/pwdriver", "-p", f"BindReadOnlyPaths={browsers}:/opt/pw",
+        "-p", f"MemoryMax={BROWSER_MEMORY_MAX}", "-p", "CPUQuota=150%", "-p", "TasksMax=512",
+        "-E", "PLAYWRIGHT_BROWSERS_PATH=/opt/pw", "-E", "HOME=/tmp",
+    ]
+    own = _own_unit()
+    if own:
+        argv += ["-p", f"BindsTo={own}", "-p", f"After={own}"]
+    # --unsafe — чтобы сервер принял наши ключи запуска Chromium (args); подключиться может лишь тот,
+    # кто знает случайный путь, а запущенное всё равно остаётся внутри этой же службы.
+    return argv + ["/opt/pwdriver/node", "/opt/pwdriver/package/cli.js", "run-server", "--host", "127.0.0.1",
+                   "--port", str(port), "--path", path, "--unsafe"]
+
+
+def _unit_active(unit: str | None) -> bool:
+    if not unit:
+        return False
+    try:
+        return subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True,
+                              timeout=10).stdout.strip() == "active"
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _stop_unit(unit: str | None) -> None:
+    if unit:
+        try:
+            subprocess.run(["systemctl", "stop", unit], capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def _isolation_ready() -> bool:
+    """Можно ли вынести браузер в отдельную службу. Нет — работаем как раньше и говорим об этом в логе."""
+    if not BROWSER_ISOLATED:
+        return False
+    if lowpriv.account() is None:
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            log.warning("Браузер запускается от root: нет пользователя %s (см. SANDBOX_USER)", lowpriv.SANDBOX_USER)
+        return False
+    if not shutil.which("systemd-run"):
+        log.warning("Браузер запускается от root: нет systemd-run")
+        return False
+    return True
+
+
+async def _connect_isolated(engine, launch_options: dict):
+    """Подключается к браузеру в отдельной службе, при необходимости поднимая её. None — не вышло."""
+    global _server_unit, _server_endpoint
+    if not await asyncio.to_thread(_unit_active, _server_unit):
+        await asyncio.to_thread(_stop_unit, _server_unit)
+        unit = f"lona-browser-{os.getpid()}"
+        port, path = _free_port(), "/" + secrets.token_urlsafe(24)
+        await asyncio.to_thread(subprocess.run, ["systemctl", "reset-failed", unit], capture_output=True, timeout=10)
+        try:
+            p = await asyncio.to_thread(subprocess.run, _server_argv(unit, port, path), capture_output=True,
+                                        text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log.warning("Служба браузера не запустилась: %s", exc)
+            return None
+        if p.returncode != 0:
+            log.warning("Служба браузера не запустилась: %s", (p.stderr or "").strip()[-200:])
+            return None
+        _server_unit, _server_endpoint = unit, f"ws://127.0.0.1:{port}{path}"
+        log.info("Браузер вынесен в службу %s (пользователь %s)", unit, lowpriv.SANDBOX_USER)
+    headers = {"x-playwright-launch-options": json.dumps(launch_options)}
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + SERVER_START_SECONDS
+    while True:
+        try:
+            return await engine.connect(_server_endpoint, headers=headers, timeout=SERVER_START_SECONDS * 1000)
+        except Exception as exc:  # noqa: BLE001 — служба ещё поднимается
+            if loop.time() > deadline or not await asyncio.to_thread(_unit_active, _server_unit):
+                log.warning("Не подключился к браузеру в службе %s: %s", _server_unit, str(exc)[:150])
+                await asyncio.to_thread(_stop_unit, _server_unit)
+                _server_unit = _server_endpoint = None
+                return None
+            await asyncio.sleep(0.5)
 
 
 async def _get_browser():
@@ -125,7 +253,14 @@ async def _get_browser():
                 ]
                 log.info("DNS с фильтрацией: %s", DNS_OVER_HTTPS)
             kwargs["args"] = args
-        _browser = await engine.launch(**kwargs)
+        _browser = None
+        isolated = _isolation_ready()
+        if isolated:
+            _browser = await _connect_isolated(engine, {**kwargs, "headless": True})
+        if _browser is None:
+            if isolated:
+                log.warning("Браузер запускается прямо в процессе бота (от root) — служба не поднялась")
+            _browser = await engine.launch(**kwargs)
         return _browser
 
 
@@ -347,10 +482,13 @@ async def links(url: str, contains: str = "", limit: int = 200) -> list[dict]:
 
 async def shutdown() -> None:
     """Закрывает браузер при остановке бота."""
-    global _browser, _playwright
+    global _browser, _playwright, _server_unit, _server_endpoint
     if _browser is not None:
         await _browser.close()
         _browser = None
     if _playwright is not None:
         await _playwright.stop()
         _playwright = None
+    if _server_unit:
+        await asyncio.to_thread(_stop_unit, _server_unit)
+        _server_unit = _server_endpoint = None

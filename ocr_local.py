@@ -9,10 +9,11 @@ import io
 import os
 import re
 import subprocess
-import tempfile
 from pathlib import Path
 
 from PIL import Image, ImageOps
+
+import lowpriv
 
 LANGS = os.getenv("OCR_LANGS", "rus+eng")
 MIN_CONF = 60          # слова увереннее этого считаем прочитанными
@@ -49,7 +50,9 @@ def _tesseract(png: bytes) -> list[str]:
     """Строки уверенно прочитанного текста. Мусор, который Tesseract «видит» на
     фото без текста, отсекаем по уверенности каждого слова."""
     try:
-        p = subprocess.run(["nice", "-n", "10", "tesseract", "stdin", "stdout", "-l", LANGS, "--psm", "11", "tsv"],
+        # Картинка чужая: Tesseract — без прав root и с потолком ресурсов (см. lowpriv).
+        p = subprocess.run(lowpriv.cmd(["nice", "-n", "10", "tesseract", "stdin", "stdout", "-l", LANGS, "--psm", "11",
+                                        "tsv"], cpu=30, mem_mb=1536, fsize_mb=16),
                            input=png, capture_output=True, timeout=25, env=_ENV)
     except (subprocess.TimeoutExpired, OSError):
         return []
@@ -124,12 +127,18 @@ def _ahash(img: Image.Image) -> int:
 
 
 def video_text_sync(path: str) -> str:
-    with tempfile.TemporaryDirectory(prefix="ocr_") as tmp:
+    # Ролик чужой: ffmpeg работает без прав root, поэтому сам файл копируем в его рабочую папку —
+    # до папки бота, где ролик скачан, он не дотянется.
+    with lowpriv.workdir(prefix="ocr_") as tmp:
+        try:
+            path = str(lowpriv.stage(path, tmp, "src"))
+        except OSError:
+            return ""
         # Встроенные субтитры — текст даром, без распознавания.
         subs = ""
         try:
-            p = subprocess.run(["ffmpeg", "-v", "error", "-t", str(MAX_SECONDS), "-i", path, "-map", "0:s:0",
-                                "-f", "srt", "-"], capture_output=True, timeout=15)
+            p = subprocess.run(lowpriv.cmd(["ffmpeg", "-v", "error", "-t", str(MAX_SECONDS), "-i", path, "-map", "0:s:0",
+                                            "-f", "srt", "-"], cpu=20), capture_output=True, timeout=15)
             if p.returncode == 0:
                 rows = [l.strip() for l in p.stdout.decode("utf-8", "replace").splitlines()]
                 subs = _clean([re.sub(r"<[^>]+>", "", l) for l in rows
@@ -140,24 +149,24 @@ def video_text_sync(path: str) -> str:
         # сменившаяся подпись на том же фоне сменой сцены не считается.
         dur = 0.0
         try:
-            p = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                                "-of", "csv=p=0", path], capture_output=True, timeout=10)
+            p = subprocess.run(lowpriv.cmd(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                            "-of", "csv=p=0", path], cpu=15), capture_output=True, timeout=10)
             dur = float(p.stdout.decode().strip() or 0)
         except (subprocess.TimeoutExpired, OSError, ValueError):
             pass
         span = min(dur, MAX_SECONDS) if dur > 0 else 0
         fps = MAX_FRAMES / span if span > MAX_FRAMES / 2 else 2
         try:
-            subprocess.run(["nice", "-n", "10", "ffmpeg", "-v", "error", "-t", str(MAX_SECONDS), "-i", path,
-                            "-vf", f"fps={fps:.4f},scale='min(960,iw)':-2",
-                            "-frames:v", str(MAX_FRAMES), "-threads", "1",
-                            str(Path(tmp) / "f%03d.png")], capture_output=True, timeout=30)
+            subprocess.run(lowpriv.cmd(["nice", "-n", "10", "ffmpeg", "-v", "error", "-t", str(MAX_SECONDS), "-i", path,
+                                        "-vf", f"fps={fps:.4f},scale='min(960,iw)':-2",
+                                        "-frames:v", str(MAX_FRAMES), "-threads", "1",
+                                        str(Path(tmp) / "f%03d.png")], cpu=40), capture_output=True, timeout=30)
         except (subprocess.TimeoutExpired, OSError):
             pass
         hashes, lines = [], []
         for f in sorted(Path(tmp).glob("f*.png")):
             try:
-                img = Image.open(f)
+                img = Image.open(io.BytesIO(lowpriv.read_out(f) or b""))   # не по ссылке — см. read_out
                 img.load()
             except Exception:  # noqa: BLE001
                 continue
