@@ -54,7 +54,7 @@ class MediaModerationTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.quick = []   # тексты, с которыми спросили отдельную текстовую проверку
 
-    def make(self, gemini: FakeGemini, quick_answer=None, video=None):
+    def make(self, gemini: FakeGemini, quick_answer=None, video=None, **extra):
         async def quick_decide(text, questions):
             self.quick.append((text, set(questions)))
             return quick_answer
@@ -63,7 +63,7 @@ class MediaModerationTest(unittest.IsolatedAsyncioTestCase):
             return video
         return moderation_chat({"moderate": True}, PARTS, chat=f"media_{next(_chats)}", me=SimpleNamespace(id=ME),
                                obey_ids=set(), listen_ids=set(), chat_admins=set(), feed=deque(), mod_pics={},
-                               quick_decide=quick_decide, gemini_client=gemini, mod_video=mod_video)
+                               quick_decide=quick_decide, gemini_client=gemini, mod_video=mod_video, **extra)
 
     async def check(self, ns, msg) -> list:
         rec = {"id": msg.id, "date": "2026-11-25T12:00:00+00:00", "sender_id": AUTHOR, "name": "Новичок",
@@ -119,9 +119,42 @@ class MediaModerationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.quick), 1, "подпись проверяется отдельно, со смягчением мата")
         self.assertIn("сука пиши в лс", self.quick[0][0])
 
-    async def test_google_block_of_picture_itself_is_violation(self):
-        g = FakeGemini("blocked", "blocked")
-        self.assertEqual(await self.check(self.make(g), photo("смотри")), [("chat", "Варн\nОткровенная картинка", 500)])
+    def second_opinion(self, answer):
+        """Второе мнение NVIDIA (nvidia_mod_picture) подменяем: в тестах сети нет."""
+        if not hasattr(u, "nvidia_mod_picture"):
+            self.skipTest("в этой версии userbot.py второго мнения NVIDIA ещё нет")
+        seen = []
+
+        async def nvidia_mod_picture(data):
+            seen.append(data)
+            return answer
+        return seen, {"MOD_SECOND_OPINION": True, "nvidia_mod_picture": nvidia_mod_picture}
+
+    async def test_google_block_confirmed_by_nvidia_is_violation(self):
+        # Отказ фильтра Google сам по себе больше не нарушение: наказываем, только если NVIDIA подтвердила.
+        seen, extra = self.second_opinion({"bad": True, "kind": "nsfw"})
+        ns = self.make(FakeGemini("blocked", "blocked"), **extra)
+        self.assertEqual(await self.check(ns, photo("смотри")), [("chat", "Варн\nОткровенная картинка", 500)])
+        self.assertEqual(len(seen), 1, "NVIDIA смотрит сам кадр")
+
+    async def test_google_block_denied_by_nvidia_is_not_violation(self):
+        # Google отказывает и на бельё или косплей — если NVIDIA нарушения не видит, варна нет.
+        _seen, extra = self.second_opinion({"bad": False, "kind": "none"})
+        ns = self.make(FakeGemini("blocked", "blocked"), **extra)
+        self.assertEqual(await self.check(ns, photo("смотри")), [])
+
+    async def test_google_block_without_nvidia_answer_is_not_violation(self):
+        # Второе мнение не получено (нет ключей, сбой) — по одному отказу Google не наказываем.
+        _seen, extra = self.second_opinion(None)
+        ns = self.make(FakeGemini("blocked", "blocked"), **extra)
+        self.assertEqual(await self.check(ns, photo("смотри")), [])
+
+    async def test_google_block_is_violation_when_second_opinion_off(self):
+        # USERBOT_MOD_SECOND_OPINION=0 (и версии без второго мнения) — прежнее строгое поведение: отказ = нарушение.
+        async def never(data):
+            self.fail("второе мнение выключено — NVIDIA не спрашиваем")
+        ns = self.make(FakeGemini("blocked", "blocked"), MOD_SECOND_OPINION=False, nvidia_mod_picture=never)
+        self.assertEqual(await self.check(ns, photo("смотри")), [("chat", "Варн\nОткровенная картинка", 500)])
 
     async def test_seen_picture_checks_only_caption(self):
         g = FakeGemini({**CLEAN_PIC, **CLEAN_TEXT})

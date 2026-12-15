@@ -1,7 +1,7 @@
 [Unit]
 Description=Telegram bot (Gemini)
-# Песочница для кода живёт в докере — без него бот стартует,
-# но выполняет код обычным процессом.
+# Песочница для кода живёт в докере — без него бот стартует, но код
+# не выполняет (обычным процессом — только при RUN_PYTHON_UNSANDBOXED=1).
 After=network-online.target docker.service
 Wants=network-online.target
 Requires=docker.service
