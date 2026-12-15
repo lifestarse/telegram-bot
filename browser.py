@@ -15,6 +15,7 @@ SANDBOX_USER: без доступа к .env, сессиям Telegram и база
 как раньше, с предупреждением в логе.
 """
 import asyncio
+import time
 import json
 import logging
 import os
@@ -139,6 +140,52 @@ _lock = asyncio.Lock()
 # Сколько страниц открыто одновременно. Каждая вкладка Chromium — сотни мегабайт, и без предела
 # пачка сообщений со ссылками открывала их десятками разом. Остальные запросы ждут своей очереди.
 _tabs = asyncio.Semaphore(BROWSER_MAX_TABS)
+# Простой браузер держал ~300 МБ (Chromium в своей службе + драйвер Playwright в процессе бота), хотя нужен
+# от силы несколько раз в час. Теперь после BROWSER_IDLE секунд без страниц он закрывается целиком,
+# а при следующем поиске или ссылке поднимается заново (несколько секунд). 0 — не закрывать.
+BROWSER_IDLE = int(os.getenv("BROWSER_IDLE", "300"))
+_busy = 0                 # сколько страниц открыто прямо сейчас
+_last_used = 0.0          # когда закончилась последняя
+_reaper: asyncio.Task | None = None
+
+
+class _use:
+    """Учёт занятости браузера вокруг одной операции (страница, поиск, ссылки) — поверх предела вкладок."""
+
+    async def __aenter__(self):
+        global _busy
+        await _tabs.acquire()
+        _busy += 1
+
+    async def __aexit__(self, *exc):
+        global _busy, _last_used
+        _busy -= 1
+        _last_used = time.monotonic()
+        _tabs.release()
+
+
+async def _reap_idle() -> None:
+    """Закрывает браузер, когда им давно не пользовались."""
+    global _reaper
+    try:
+        while True:
+            await asyncio.sleep(30)
+            if _browser is None and _playwright is None and not _server_unit:
+                return   # закрывать нечего; задача поднимется заново вместе с браузером
+            if _busy or time.monotonic() - _last_used < BROWSER_IDLE:
+                continue
+            async with _lock:
+                if _busy or time.monotonic() - _last_used < BROWSER_IDLE:
+                    continue
+                log.info("Браузер простаивал %d мин — закрываю, чтобы не держать память",
+                         int((time.monotonic() - _last_used) // 60))
+                try:
+                    await _close_all()
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Браузер не закрылся: %s", exc)
+            return
+    finally:
+        _reaper = None
 
 
 async def _proxy_settings() -> dict | None:
@@ -211,6 +258,7 @@ def _server_argv(unit: str, port: int, secret: Path) -> list[str]:
         "-p", "ProtectKernelTunables=yes", "-p", "ProtectKernelModules=yes", "-p", "ProtectControlGroups=yes",
         "-p", "RestrictSUIDSGID=yes", "-p", "TemporaryFileSystem=/opt:ro",
         "-p", f"BindReadOnlyPaths={driver}:/opt/pwdriver", "-p", f"BindReadOnlyPaths={browsers}:/opt/pw",
+        "-p", "TimeoutStopSec=5",   # сервер Playwright не выходит по SIGTERM сам — без этого служба висела бы ещё 90 с
         "-p", f"MemoryMax={BROWSER_MEMORY_MAX}", "-p", "CPUQuota=150%", "-p", "TasksMax=512",
         "-E", "PLAYWRIGHT_BROWSERS_PATH=/opt/pw", "-E", "HOME=/tmp",
         "-p", f"LoadCredential=wspath:{secret}",
@@ -268,7 +316,7 @@ async def _connect_isolated(engine, launch_options: dict):
     global _server_unit, _server_endpoint
     if not await asyncio.to_thread(_unit_active, _server_unit):
         await asyncio.to_thread(_stop_unit, _server_unit)
-        unit = f"lona-browser-{os.getpid()}"
+        unit = f"lona-browser-{os.getpid()}-{secrets.token_hex(3)}"   # своё имя на каждый запуск: прежняя служба после остановки ещё может числиться в systemd
         port, path = _free_port(), "/" + secrets.token_urlsafe(24)
         await asyncio.to_thread(subprocess.run, ["systemctl", "reset-failed", unit], capture_output=True, timeout=10)
         try:
@@ -308,7 +356,11 @@ async def _get_browser():
 
     # Блокировка нужна, чтобы два одновременных запроса не запустили
     # два браузера: проверка и запуск не атомарны сами по себе.
+    global _reaper, _last_used
     async with _lock:
+        _last_used = time.monotonic()
+        if BROWSER_IDLE > 0 and _reaper is None:
+            _reaper = asyncio.create_task(_reap_idle())
         if _browser is not None and _browser.is_connected():
             return _browser
 
@@ -362,7 +414,7 @@ async def render(url: str) -> tuple[str, str]:
     Бросает исключение, если страница не открылась — вызывающий код решает,
     показывать ли пользователю ошибку или откатиться на обычный HTTP.
     """
-    async with _tabs:
+    async with _use():
         return await _render(url)
 
 
@@ -482,7 +534,7 @@ async def search(query: str, limit: int = 10) -> list[dict]:
     и не индексирует сайты на JavaScript. Браузер видят как живого человека,
     поэтому выдача приходит полная.
     """
-    async with _tabs:
+    async with _use():
         return await _search(query, limit)
 
 
@@ -546,7 +598,7 @@ async def links(url: str, contains: str = "", limit: int = 200) -> list[dict]:
     Нужен, чтобы не угадывать адреса: у многих сайтов в ссылке зашиты
     том, идентификатор или slug, которые по номеру главы не вычислить.
     """
-    async with _tabs:
+    async with _use():
         return await _links(url, contains, limit)
 
 
@@ -577,6 +629,13 @@ async def _links(url: str, contains: str, limit: int) -> list[dict]:
 
 async def shutdown() -> None:
     """Закрывает браузер при остановке бота."""
+    if _reaper is not None:
+        _reaper.cancel()
+    await _close_all()
+
+
+async def _close_all() -> None:
+    """Закрывает браузер, драйвер Playwright, прокси и службу браузера — всё, что держит память."""
     global _browser, _playwright, _proxy, _server_unit, _server_endpoint
     if _browser is not None:
         await _browser.close()
