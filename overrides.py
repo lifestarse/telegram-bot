@@ -7,6 +7,7 @@
 Модуль без зависимостей: его импортируют config, tools, mcp_hub и gemini_client.
 """
 import os
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -32,11 +33,36 @@ def path(default: Path) -> Path:
     return o if o.exists() else Path(default)
 
 
+def write_atomic(target: Path, text: str) -> None:
+    """Пишет файл через временный рядом с ним. Имя временного уникальное: два сохранения одновременно
+    (две вкладки админки, бот и админка, три процесса бота при старте) не должны делить один .tmp —
+    иначе один os.replace падает с FileNotFoundError, а чужой текст может оказаться под нашим именем."""
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=target.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        # mkstemp создаёт файл 0600; правку из админки читают процессы бота — права как у обычной записи
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, target)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
 def write(default: Path, text: str) -> Path:
-    """Сохраняет правку через временный файл: бот перечитывает промпт по mtime и не должен застать его наполовину записанным."""
+    """Сохраняет правку атомарно: бот перечитывает промпт по mtime и не должен застать его наполовину записанным."""
     o = override_path(default)
-    o.parent.mkdir(parents=True, exist_ok=True)
-    tmp = o.with_name(o.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, o)
+    write_atomic(o, text)
     return o
+
+
+def active() -> list[str]:
+    """Какие правки из админки сейчас действуют (пути внутри state/) — бот пишет их в журнал при старте:
+    правка заслоняет файл из git, и обновления этого файла до бота не доходят, пока её не убрать."""
+    if not STATE_DIR.is_dir():
+        return []
+    return sorted(str(f.relative_to(STATE_DIR)) for f in STATE_DIR.rglob("*")
+                  if f.is_file() and not f.name.endswith((".tmp", ".bak-admin"))
+                  and f.relative_to(STATE_DIR).parts[0] != "tool_docs_auto")

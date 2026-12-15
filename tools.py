@@ -3703,8 +3703,9 @@ def write_tool_docs() -> None:
                 continue
             text = _doc_text(decl)
             if not f.exists() or f.read_text(encoding="utf-8") != text:
-                TOOL_DOCS_AUTO.mkdir(parents=True, exist_ok=True)
-                f.write_text(text, encoding="utf-8")
+                # Атомарно: при старте это делают сразу три процесса (бот и юзерботы) — недописанный файл
+                # одного не должен попасть другому или в админку.
+                overrides.write_atomic(f, text)
     except OSError as exc:
         log.warning("Инструкции инструментов не записаны: %s", exc)
 

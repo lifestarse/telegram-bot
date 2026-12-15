@@ -28,6 +28,7 @@ import gemini_client
 import incoming
 import inline
 import msgctx
+import overrides
 import storage
 import tools
 from config import (
@@ -888,6 +889,9 @@ async def main() -> None:
     secretary.setup(history, trim_history)
     me = await bot.get_me()
     log.info("Запущен как @%s", me.username)
+    # Правки из админки заслоняют файлы из git: пока они есть, обновления этих файлов до бота не доходят
+    if edits := overrides.active():
+        log.info("Действуют правки из админки (state/): %s", ", ".join(edits))
     # Напоминания живут отдельной задачей: они срабатывают сами по времени,
     # а не в ответ на сообщение.
     reminders = asyncio.create_task(reminder_loop())

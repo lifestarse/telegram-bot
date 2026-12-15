@@ -14,6 +14,9 @@ BOT_DIR="${BOT_DIR:-/opt/telegram-bot}"
 PYTHON="${PYTHON:-$BOT_DIR/.venv/bin/python}"
 WAIT="${DEPLOY_WAIT:-45}"          # столько сервис должен проработать после старта
 SERVICES=(telegram-bot userbot userbot-bezz)
+# Админка (botadmin) живёт в процессе сайта ecoflow-web и импортирует admin/ отсюда. Пока её не перезапустить,
+# она работает на старом коде: например, пишет правки LONA прямо в файлы из git и снова блокирует выкатку.
+ADMIN_SERVICE="${ADMIN_SERVICE:-ecoflow-web}"
 
 CHECK=0
 DEPS_DONE=0
@@ -40,8 +43,11 @@ if [ -n "$dirty" ]; then
   # очередь моделей, MCP-серверы или tool_docs (старая админка или руками) — подсказываем, как перенести.
   if grep -qE ' (prompt\.md|secretary_prompt\.md|lona_providers\.json|mcp_servers\.json|tool_docs/)' <<<"$dirty"; then
     echo "Правки промптов и настроек LONA должны лежать в state/ (файлы в git — умолчания). Перенести:" >&2
-    echo "  for f in \$(git diff --name-only -- prompt.md secretary_prompt.md lona_providers.json mcp_servers.json tool_docs); do" >&2
+    echo "  for f in \$(git diff --name-only -- prompt.md secretary_prompt.md lona_providers.json tool_docs); do" >&2
     echo "    mkdir -p \"state/\$(dirname \"\$f\")\" && cp -p \"\$f\" \"state/\$f\" && git checkout -- \"\$f\"; done" >&2
+    # mcp_servers.json не копируем целиком: админка хранит только вкл/выкл (state/mcp_servers_on.json),
+    # а полная копия заслонила бы новые серверы и адреса из git
+    echo "  git diff -- mcp_servers.json; git checkout -- mcp_servers.json   # затем повтори вкл/выкл в админке" >&2
   fi
   die "на сервере есть правки в отслеживаемых файлах. Сначала перенеси их в GitHub."
 fi
@@ -117,9 +123,25 @@ restart_and_check() {
   return "$bad"
 }
 
+# Перезапуск админки — только если менялась она сама; её падение не повод откатывать бота, но сообщаем громко.
+restart_admin() {
+  [ -n "$(git diff --name-only "$OLD" "$NEW" -- admin)" ] || return 0
+  if ! systemctl is-active --quiet "$ADMIN_SERVICE"; then
+    echo "ВНИМАНИЕ: админка ($ADMIN_SERVICE) не запущена — код admin/ изменился, запусти её вручную." >&2
+    return 0
+  fi
+  if systemctl restart "$ADMIN_SERVICE" && sleep 3 && systemctl is-active --quiet "$ADMIN_SERVICE"; then
+    echo "  $ADMIN_SERVICE (админка): перезапущена"
+  else
+    echo "ВНИМАНИЕ: админка ($ADMIN_SERVICE) не поднялась после перезапуска:" >&2
+    journalctl -u "$ADMIN_SERVICE" -n 12 --no-pager -o cat >&2 || true
+  fi
+}
+
 git merge -q --ff-only "$NEW" || die "не удалось обновить код, сервисы не трогал"
 echo "Код обновлён, перезапускаю: ${ACTIVE[*]}"
 if restart_and_check; then
+  restart_admin
   echo "Готово: на сервере $(git rev-parse --short HEAD)."
   exit 0
 fi
@@ -127,6 +149,7 @@ fi
 echo "Новая версия не поднялась, откатываю на $(git rev-parse --short "$OLD")…" >&2
 git reset -q --keep "$OLD"
 if restart_and_check; then
+  restart_admin
   echo "Откат выполнен: сервер снова на $(git rev-parse --short HEAD), сервисы работают." >&2
   exit 1
 fi

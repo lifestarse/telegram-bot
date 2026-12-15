@@ -37,7 +37,21 @@ DEFAULT_SERVERS = [
 ]
 
 
-def servers() -> list[dict]:
+# Админка меняет только вкл/выкл: в state/ хранится разница {имя: on} поверх списка из git, а не копия
+# всего списка. Иначе после первого же щелчка новые серверы и исправленные адреса из git до бота не доходили бы.
+ON_FILE = overrides.STATE_DIR / "mcp_servers_on.json"
+
+
+def _on_map() -> dict:
+    try:
+        data = json.loads(ON_FILE.read_text(encoding="utf-8"))
+        return {str(k): bool(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def _base() -> list[dict]:
+    """Список без правок вкл/выкл: из git (или полная копия в state/mcp_servers.json, перенесённая вручную)."""
     try:
         data = json.loads(overrides.path(SERVERS_FILE).read_text(encoding="utf-8"))
         if isinstance(data, list) and data:
@@ -47,8 +61,19 @@ def servers() -> list[dict]:
     return [dict(s) for s in DEFAULT_SERVERS]
 
 
+def servers() -> list[dict]:
+    on = _on_map()
+    return [{**s, "on": on[s["name"]]} if s["name"] in on else s for s in _base()]
+
+
 def save_servers(items: list[dict]) -> None:
-    overrides.write(SERVERS_FILE, json.dumps(items, ensure_ascii=False, indent=1))   # файл в git не трогаем
+    """Запоминает только вкл/выкл (файл в git не трогаем); совпадает с умолчанием — правку убираем."""
+    want = {s.get("name"): bool(s.get("on")) for s in items if isinstance(s, dict)}
+    delta = {s["name"]: want[s["name"]] for s in _base() if s["name"] in want and want[s["name"]] != bool(s.get("on"))}
+    if delta:
+        overrides.write_atomic(ON_FILE, json.dumps(delta, ensure_ascii=False, indent=1))
+    else:
+        ON_FILE.unlink(missing_ok=True)
     CACHE_FILE.unlink(missing_ok=True)   # состав изменился — список инструментов соберём заново
 
 

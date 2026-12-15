@@ -5,6 +5,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -57,6 +58,39 @@ class OverridesTest(TmpBot):
             f = pathlib.Path(other) / "custom_prompt.md"
             self.assertEqual(overrides.override_path(f), self.state / "custom_prompt.md")
 
+    def test_concurrent_writes_do_not_share_tmp(self):
+        """Две записи одного файла сразу: раньше общий <файл>.tmp давал FileNotFoundError у одной из них."""
+        f = self.put("mcp_servers.json", "[]")
+        errors, texts = [], set()
+
+        def worker(n):
+            try:
+                for i in range(40):
+                    t = f"{n}-{i};" * 200
+                    texts.add(t)
+                    overrides.write(f, t)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(n,)) for n in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        o = self.state / "mcp_servers.json"
+        self.assertIn(o.read_text(encoding="utf-8"), texts, "в файле текст одного писателя целиком")
+        self.assertFalse(list(self.state.glob("*.tmp")))
+        self.assertEqual(o.stat().st_mode & 0o777, 0o644, "процессы бота должны прочитать правку")
+
+    def test_active_lists_edits_only(self):
+        self.assertEqual(overrides.active(), [])
+        overrides.write(self.put("prompt.md", "x"), "y")
+        overrides.write(self.put("tool_docs/a.md", "x"), "y")
+        overrides.write_atomic(self.state / "tool_docs_auto" / "b.md", "авто")
+        (self.state / "prompt.md.bak-admin").write_text("старое", encoding="utf-8")
+        self.assertEqual(overrides.active(), ["prompt.md", os.path.join("tool_docs", "a.md")])
+
 
 class PromptTest(TmpBot):
     def setUp(self):
@@ -97,14 +131,33 @@ class PromptTest(TmpBot):
 
 
 class ChainTest(TmpBot):
+    """Очередь по моделям (541cc74) читается через overrides: правка в state/ важнее файла из git."""
+
+    def setUp(self):
+        super().setUp()
+        patch = {"MODELS": ["strong-1"], "WEAK_MODELS": ["lite-1"],
+                 "FALLBACK_PROVIDERS": [{"name": "nvidia", "models": ["n-1"]}],
+                 "MODELS_FILE": self.root / "lona_models.json",
+                 "_chain_state": {"mtime": -1.0, "ids": None}}
+        for k, v in patch.items():
+            p = mock.patch.object(g, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+
     def test_chain_reads_override(self):
         default = self.put("lona_providers.json", json.dumps({"chain": [{"id": "gemini:lite", "on": True}]}))
-        with mock.patch.object(g, "CHAIN_FILE", default), \
-                mock.patch.object(g, "_chain_state", {"mtime": -1.0, "ids": None}):
-            self.assertEqual(g.chain_ids(), ["gemini:lite"])
-            overrides.write(default, json.dumps({"chain": [{"id": "gemini:strong", "on": True}]}))
-            self.assertEqual(g.chain_ids(), ["gemini:strong"])
+        with mock.patch.object(g, "CHAIN_FILE", default):
+            # из git: облегчённые; сильная не упомянута — новая модель Gemini встаёт в конец
+            self.assertEqual(g.chain_ids(), ["gemini:lite-1", "gemini:strong-1"])
+            o = overrides.write(default, json.dumps({"chain": [
+                {"id": "fallback:nvidia/n-1", "on": True}, {"id": "gemini:strong", "on": True},
+                {"id": "gemini:lite-1", "on": False}]}))
+            st = default.stat()
+            os.utime(o, ns=(st.st_atime_ns, st.st_mtime_ns))   # тот же mtime, но другой файл
+            self.assertEqual(g.chain_ids(), ["fallback:nvidia/n-1", "gemini:strong-1"])
             self.assertIn("gemini:lite", default.read_text(encoding="utf-8"), "файл из git не тронут")
+            o.unlink()
+            self.assertEqual(g.chain_ids(), ["gemini:lite-1", "gemini:strong-1"], "правку убрали — снова из git")
 
 
 class ToolDocsTest(TmpBot):
@@ -142,14 +195,32 @@ class ToolDocsTest(TmpBot):
 
 
 class McpServersTest(TmpBot):
+    def setUp(self):
+        super().setUp()
+        self.default = self.put("mcp_servers.json", json.dumps([{"name": "a", "url": "https://a", "on": True}]))
+        self.on_file = self.state / "mcp_servers_on.json"
+        for k, v in (("SERVERS_FILE", self.default), ("CACHE_FILE", self.root / "mcp_tools_cache.json"),
+                     ("ON_FILE", self.on_file)):
+            p = mock.patch.object(mcp_hub, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+
     def test_save_goes_to_state(self):
-        default = self.put("mcp_servers.json", json.dumps([{"name": "a", "url": "https://a", "on": True}]))
-        cache = self.root / "mcp_tools_cache.json"
-        with mock.patch.object(mcp_hub, "SERVERS_FILE", default), mock.patch.object(mcp_hub, "CACHE_FILE", cache):
-            self.assertTrue(mcp_hub.servers()[0]["on"])
-            mcp_hub.save_servers([{"name": "a", "url": "https://a", "on": False}])
-            self.assertFalse(mcp_hub.servers()[0]["on"])
-            self.assertTrue(json.loads(default.read_text(encoding="utf-8"))[0]["on"], "файл из git не тронут")
+        self.assertTrue(mcp_hub.servers()[0]["on"])
+        mcp_hub.save_servers([{"name": "a", "url": "https://a", "on": False}])
+        self.assertFalse(mcp_hub.servers()[0]["on"])
+        self.assertTrue(json.loads(self.default.read_text(encoding="utf-8"))[0]["on"], "файл из git не тронут")
+        self.assertEqual(json.loads(self.on_file.read_text(encoding="utf-8")), {"a": False}, "хранится только вкл/выкл")
+        mcp_hub.save_servers([{"name": "a", "url": "https://a", "on": True}])
+        self.assertFalse(self.on_file.exists(), "как в git — правку не держим")
+
+    def test_git_updates_reach_bot_after_toggle(self):
+        """Выключили сервер в админке, потом в git добавили новый и поправили адрес — бот видит оба изменения."""
+        mcp_hub.save_servers([{"name": "a", "url": "https://a", "on": False}])
+        self.default.write_text(json.dumps([{"name": "a", "url": "https://a2", "on": True},
+                                            {"name": "b", "url": "https://b", "on": True}]), encoding="utf-8")
+        self.assertEqual([(s["name"], s["url"], s["on"]) for s in mcp_hub.servers()],
+                         [("a", "https://a2", False), ("b", "https://b", True)])
 
 
 @unittest.skipUnless(importlib.util.find_spec("flask"), "админка (flask) в этом окружении не установлена")
@@ -167,11 +238,14 @@ class AdminTest(unittest.TestCase):
         (bot / "tool_docs").mkdir()
         (bot / "prompt.md").write_text("П" * 60 + "\n", encoding="utf-8")
         (bot / "tool_docs" / "web_search.md").write_text("инструкция из git", encoding="utf-8")
-        (bot / "lona_providers.json").write_text(json.dumps({"chain": []}), encoding="utf-8")
+        (bot / "lona_providers.json").write_text(json.dumps({"chain": [{"id": "gemini:strong", "on": True},
+                                                                      {"id": "gemini:lite", "on": True}]}), encoding="utf-8")
+        (bot / "lona_models.json").write_text(json.dumps({"strong": ["s1"], "lite": ["l1"], "fallback": {}}), encoding="utf-8")
         (bot / "mcp_servers.json").write_text(json.dumps([{"name": "a", "title": "A", "on": True}]), encoding="utf-8")
         patch = {"BOT_DIR": bot, "STATE": self.state, "CHAIN": bot / "lona_providers.json",
                  "TOOL_DOCS": bot / "tool_docs", "TOOL_DOCS_AUTO": self.state / "tool_docs_auto",
                  "MCP_SERVERS": bot / "mcp_servers.json", "MCP_CACHE": bot / "mcp_tools_cache.json",
+                 "MCP_ON": self.state / "mcp_servers_on.json", "MODELS_SNAPSHOT": bot / "lona_models.json",
                  "_env_read": lambda name: {"GEMINI_API_KEY": "k"}}
         for k, v in patch.items():
             p = mock.patch.object(lona, k, v)
@@ -222,14 +296,45 @@ class AdminTest(unittest.TestCase):
         self.assertTrue((self.state / "tool_docs" / "new_tool.md").exists())
 
     def test_providers_and_mcp_saved_to_state(self):
-        d = self.c.post("/api/lona/providers", json={"chain": [{"id": "gemini:lite", "on": True}]}).get_json()
+        o = self.state / "lona_providers.json"
+        self.assertFalse(self.c.get("/api/lona/providers").get_json()["edited"])
+        d = self.c.post("/api/lona/providers", json={"chain": [{"id": "gemini:l1", "on": True},
+                                                               {"id": "gemini:s1", "on": False}]}).get_json()
         self.assertTrue(d["ok"], d)
-        self.assertEqual(json.loads((self.state / "lona_providers.json").read_text(encoding="utf-8"))["chain"],
-                         [{"id": "gemini:lite", "on": True}])
-        self.assertTrue(self.c.get("/api/lona/providers").get_json()["custom"])
+        self.assertEqual(json.loads(o.read_text(encoding="utf-8"))["chain"],
+                         [{"id": "gemini:l1", "on": True}, {"id": "gemini:s1", "on": False}])
+        d = self.c.get("/api/lona/providers").get_json()
+        self.assertTrue(d["edited"])
+        self.assertEqual([(x["id"], x["on"]) for x in d["chain"] if x["id"].startswith("gemini:")],
+                         [("gemini:l1", True), ("gemini:s1", False)])
+        # вернули порядок как в git — правка исчезает
+        self.c.post("/api/lona/providers", json={"chain": [{"id": "gemini:s1", "on": True}, {"id": "gemini:l1", "on": True}]})
+        self.assertFalse(o.exists())
+        self.assertFalse(self.c.get("/api/lona/providers").get_json()["edited"])
+        # MCP: хранится только вкл/выкл, а не копия списка
         self.assertTrue(self.c.post("/api/lona/mcp", json={"name": "a", "on": False}).get_json()["ok"])
-        self.assertFalse(json.loads((self.state / "mcp_servers.json").read_text(encoding="utf-8"))[0]["on"])
-        self.assertFalse(self.c.get("/api/lona/mcp").get_json()["servers"][0]["on"])
+        self.assertEqual(json.loads((self.state / "mcp_servers_on.json").read_text(encoding="utf-8")), {"a": False})
+        self.assertFalse((self.state / "mcp_servers.json").exists())
+        d = self.c.get("/api/lona/mcp").get_json()
+        self.assertFalse(d["servers"][0]["on"])
+        self.assertTrue(d["edited"])
+        self.c.post("/api/lona/mcp", json={"name": "a", "on": True})
+        self.assertFalse((self.state / "mcp_servers_on.json").exists(), "как в git — правку не держим")
+        self.tracked_untouched()
+
+    def test_reset_returns_to_git(self):
+        self.c.post("/api/lona/providers", json={"chain": [{"id": "gemini:l1", "on": True}]})
+        self.c.post("/api/lona/mcp", json={"name": "a", "on": False})
+        self.c.post("/api/lona/prompt?name=main", json={"text": "Свой промпт " * 10})
+        for path in ("providers", "mcp", "prompt?name=main"):
+            self.assertTrue(self.c.post("/api/lona/" + path, json={"reset": True}).get_json()["ok"])
+        self.assertFalse((self.state / "lona_providers.json").exists())
+        self.assertFalse((self.state / "mcp_servers_on.json").exists())
+        self.assertFalse((self.state / "prompt.md").exists())
+        self.assertIn("Свой промпт", (self.state / "prompt.md.bak-admin").read_text(encoding="utf-8"), "откатить можно")
+        d = self.c.get("/api/lona/prompt?name=main").get_json()
+        self.assertFalse(d["custom"])
+        self.assertEqual(d["text"].strip(), "П" * 60)
         self.tracked_untouched()
 
 
