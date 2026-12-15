@@ -2,6 +2,9 @@
 
 Запуск:  python bot.py
 """
+# Первым делом, до тяжёлых импортов и потоков: настройка malloc против
+# фрагментации кучи большими буферами (картинки, base64). См. memtune.py.
+import memtune  # noqa: F401
 import asyncio
 import contextlib
 import io
