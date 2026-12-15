@@ -221,7 +221,9 @@ def _server_argv(unit: str, port: int, secret: Path) -> list[str]:
     # --unsafe — чтобы сервер принял наши ключи запуска Chromium (args); подключиться может лишь тот,
     # кто знает случайный путь (его нет ни в командной строке, ни в окружении — см. _SERVER_JS),
     # а запущенное всё равно остаётся внутри этой же службы.
-    return argv + ["/opt/pwdriver/node", "-e", _SERVER_JS, "/opt/pwdriver/package/cli.js", "run-server",
+    # Через /usr/bin/env: systemd проверяет путь к программе ещё до монтирования, а /opt/pwdriver появляется
+    # только внутри службы — прямой путь к node он отвергал («Failed to find executable»).
+    return argv + ["/usr/bin/env", "/opt/pwdriver/node", "-e", _SERVER_JS, "/opt/pwdriver/package/cli.js", "run-server",
                    "--host", "127.0.0.1", "--port", str(port), "--unsafe"]
 
 
