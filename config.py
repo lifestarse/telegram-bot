@@ -450,6 +450,11 @@ BROWSER_TIMEOUT_SECONDS = int(os.getenv("BROWSER_TIMEOUT", "30"))
 # Сколько вкладок браузера открыто одновременно: каждая — сотни мегабайт памяти, и пачка
 # запросов со ссылками могла уронить сервер. Лишние запросы ждут очереди.
 BROWSER_MAX_TABS = max(1, int(os.getenv("BROWSER_MAX_TABS", "3")))
+# Браузер открывает чужие ссылки, поэтому на сервере он живёт отдельной временной службой от пользователя
+# SANDBOX_USER (без доступа к файлам ботов, с потолком памяти), а бот подключается к нему (см. browser.py).
+# 0 — запускать как раньше, прямо из процесса бота.
+BROWSER_ISOLATED = os.getenv("BROWSER_ISOLATED", "1") not in ("0", "false", "no")
+BROWSER_MEMORY_MAX = os.getenv("BROWSER_MEMORY_MAX", "1536M")
 # Сколько ждём дорисовки контента после загрузки документа.
 BROWSER_WAIT_MS = int(os.getenv("BROWSER_WAIT_MS", "3000"))
 # Сколько ждём прохождения проверки браузера (Cloudflare и подобные).
