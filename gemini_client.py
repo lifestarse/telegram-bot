@@ -14,10 +14,13 @@ import json
 import logging
 import os
 import re
+import ssl
 from pathlib import Path
 import time
 from contextvars import ContextVar
 
+import certifi
+import httpx
 from google import genai
 from google.genai import types
 
@@ -39,8 +42,41 @@ from tools import DECLARATIONS, HANDLERS
 
 log = logging.getLogger(__name__)
 
+def _shared_http_options() -> types.HttpOptions:
+    """Общие на все ключи SSL-контекст и синхронный httpx-клиент.
+
+    По умолчанию каждый genai.Client сам строит 4 SSL-контекста с загрузкой
+    certifi (sync httpx, async httpx, aiohttp, websocket) и свой httpx.Client:
+    при 10 ключах это ~21 МБ RSS на процесс (бот и каждый юзербот). Ключ
+    передаётся заголовком x-goog-api-key в запросе, а не через клиента, так
+    что делить транспорт между ключами безопасно. С общим контекстом 10
+    клиентов стоят ~2 МБ.
+
+    httpx_async_client намеренно НЕ передаём: тогда genai оставляет свой
+    aiohttp-путь (_use_aiohttp() == True), как и раньше. 'verify' нужен httpx,
+    'ssl' — aiohttp и websocket; лишние ключи genai сам отфильтровывает.
+    Таймаут не задаём: HttpOptions.timeout применяется к каждому запросу и в
+    коде не используется, поведение прежнее. Закрыть чужой httpx_client genai
+    не пытается (close() пропускает пользовательский клиент).
+    """
+    # Те же переменные окружения, что genai учитывает для своего контекста.
+    ctx = ssl.create_default_context(
+        cafile=os.environ.get("SSL_CERT_FILE", certifi.where()),
+        capath=os.environ.get("SSL_CERT_DIR"),
+    )
+    # follow_redirects=True — как у SyncHttpxClient внутри genai.
+    sync_client = httpx.Client(verify=ctx, follow_redirects=True)
+    return types.HttpOptions(
+        httpx_client=sync_client,
+        client_args={"verify": ctx},
+        async_client_args={"verify": ctx, "ssl": ctx},
+    )
+
+
 # Один клиент на ключ — HTTP-сессия переиспользуется между запросами.
-_clients = [genai.Client(api_key=key) for key in GEMINI_KEYS]
+# Транспорт (SSL-контекст, sync httpx) общий на все ключи, см. выше.
+_http_options = _shared_http_options()
+_clients = [genai.Client(api_key=key, http_options=_http_options) for key in GEMINI_KEYS]
 
 
 def _build_config(prompt: str) -> types.GenerateContentConfig:

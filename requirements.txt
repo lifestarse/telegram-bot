@@ -13,3 +13,8 @@ py-tgcalls
 Telethon==1.45.0
 pillow==13.0.0
 numpy==2.5.4
+# Не ниже 2.11: до неё pydantic не переиспользует core-схемы между моделями,
+# и ~300 моделей aiogram (Message -> reply_to_message: Message -> ...) раздувают
+# валидаторы до ~500 МБ на процесс бота, google.genai ещё +120 МБ (и в юзерботах).
+# Верхняя граница — от aiogram 3.34 (pydantic<2.15).
+pydantic>=2.11,<2.15
