@@ -36,6 +36,13 @@ flock -n 9 || die "выкатка уже идёт"
 dirty=$(git status --porcelain --untracked-files=no)
 if [ -n "$dirty" ]; then
   echo "$dirty" >&2
+  # Админка LONA пишет правки в state/, а не в файлы из git. Если здесь всё же правлены промпты,
+  # очередь моделей, MCP-серверы или tool_docs (старая админка или руками) — подсказываем, как перенести.
+  if grep -qE ' (prompt\.md|secretary_prompt\.md|lona_providers\.json|mcp_servers\.json|tool_docs/)' <<<"$dirty"; then
+    echo "Правки промптов и настроек LONA должны лежать в state/ (файлы в git — умолчания). Перенести:" >&2
+    echo "  for f in \$(git diff --name-only -- prompt.md secretary_prompt.md lona_providers.json mcp_servers.json tool_docs); do" >&2
+    echo "    mkdir -p \"state/\$(dirname \"\$f\")\" && cp -p \"\$f\" \"state/\$f\" && git checkout -- \"\$f\"; done" >&2
+  fi
   die "на сервере есть правки в отслеживаемых файлах. Сначала перенеси их в GitHub."
 fi
 

@@ -13,10 +13,12 @@ from pathlib import Path
 
 import httpx
 
+import overrides
+
 log = logging.getLogger(__name__)
 
 ROOT = Path(__file__).parent
-SERVERS_FILE = ROOT / "mcp_servers.json"      # [{"name", "title", "url", "on", "headers"?}]
+SERVERS_FILE = ROOT / "mcp_servers.json"      # [{"name", "title", "url", "on", "headers"?}]; правка админки — state/mcp_servers.json
 CACHE_FILE = ROOT / "mcp_tools_cache.json"    # {"ts", "tools": [{"server", "name", "description", "schema"}]}
 CACHE_TTL = 24 * 3600
 RESULT_CHARS = 12000
@@ -37,7 +39,7 @@ DEFAULT_SERVERS = [
 
 def servers() -> list[dict]:
     try:
-        data = json.loads(SERVERS_FILE.read_text(encoding="utf-8"))
+        data = json.loads(overrides.path(SERVERS_FILE).read_text(encoding="utf-8"))
         if isinstance(data, list) and data:
             return [s for s in data if isinstance(s, dict) and s.get("name") and s.get("url")]
     except (OSError, ValueError):
@@ -46,7 +48,7 @@ def servers() -> list[dict]:
 
 
 def save_servers(items: list[dict]) -> None:
-    SERVERS_FILE.write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
+    overrides.write(SERVERS_FILE, json.dumps(items, ensure_ascii=False, indent=1))   # файл в git не трогаем
     CACHE_FILE.unlink(missing_ok=True)   # состав изменился — список инструментов соберём заново
 
 

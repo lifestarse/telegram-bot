@@ -30,6 +30,7 @@ import aiohttp
 from ddgs import DDGS
 
 import netguard
+import overrides
 
 from config import (
     BROWSER_ENABLED,
@@ -3638,7 +3639,11 @@ DECLARATIONS = [
 # Полные описания всех инструментов занимали больше места, чем сам системный промпт, и уходили в каждый запрос.
 # Теперь у длинных в запросе стоит короткая версия («когда звать»), а полная инструкция лежит файлом и
 # подгружается по требованию инструментом tool_help. Файлы можно править (в админке LONA): правка действует сразу.
+# tool_docs/ в git — умолчания. Правки админки лежат в state/tool_docs/, а инструкции, которых в git нет
+# (новый инструмент без файла), бот раскладывает в state/tool_docs_auto/: писать в tool_docs/ нельзя —
+# неотслеживаемый файл там сорвёт выкатку, когда такой же файл придёт из git.
 TOOL_DOCS_DIR = Path(__file__).parent / "tool_docs"
+TOOL_DOCS_AUTO = overrides.STATE_DIR / "tool_docs_auto"
 TOOL_DOCS_LAZY = os.getenv("TOOL_DOCS_LAZY", "1") not in ("0", "false", "no")
 SHORT_DESCRIPTIONS = {
     "run_python": "Выполняет Python-код в песочнице (без интернета) и отправляет пользователю созданные им файлы. "
@@ -3674,22 +3679,32 @@ def _doc_text(decl: dict) -> str:
 
 
 def tool_doc(name: str) -> str:
-    """Полная инструкция инструмента: из файла tool_docs/<имя>.md, а если его нет — из объявления."""
-    try:
-        return (TOOL_DOCS_DIR / f"{name}.md").read_text(encoding="utf-8").strip()
-    except OSError:
-        decl = next((d for d in DECLARATIONS if d["name"] == name), None)
-        return _doc_text(decl).strip() if decl else ""
+    """Полная инструкция инструмента: правка из админки (state/tool_docs), файл из git (tool_docs),
+    разложенная ботом (state/tool_docs_auto), а если нет ни одного — из объявления."""
+    default = TOOL_DOCS_DIR / f"{name}.md"
+    for f in (overrides.override_path(default), default, TOOL_DOCS_AUTO / f"{name}.md"):
+        try:
+            return f.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+    decl = next((d for d in DECLARATIONS if d["name"] == name), None)
+    return _doc_text(decl).strip() if decl else ""
 
 
 def write_tool_docs() -> None:
-    """Раскладывает инструкции по файлам (один раз: уже существующие файлы не трогает — их могли поправить)."""
+    """Раскладывает в state/tool_docs_auto инструкции инструментов, у которых нет файла в git, —
+    чтобы их было видно и можно было поправить в админке. Сами правки туда не попадают
+    (они в state/tool_docs), поэтому файл каждый раз пересобирается из объявления."""
     try:
-        TOOL_DOCS_DIR.mkdir(exist_ok=True)
         for decl in DECLARATIONS:
-            f = TOOL_DOCS_DIR / f"{decl['name']}.md"
-            if not f.exists():
-                f.write_text(_doc_text(decl), encoding="utf-8")
+            f = TOOL_DOCS_AUTO / f"{decl['name']}.md"
+            if (TOOL_DOCS_DIR / f.name).exists():
+                f.unlink(missing_ok=True)   # инструкция пришла из git — своя копия больше не нужна
+                continue
+            text = _doc_text(decl)
+            if not f.exists() or f.read_text(encoding="utf-8") != text:
+                TOOL_DOCS_AUTO.mkdir(parents=True, exist_ok=True)
+                f.write_text(text, encoding="utf-8")
     except OSError as exc:
         log.warning("Инструкции инструментов не записаны: %s", exc)
 
@@ -3777,7 +3792,7 @@ def catalog_text() -> str:
     if ext:
         try:
             titles = {s["name"]: s.get("title", s["name"]) for s in json.loads(
-                (Path(__file__).parent / "mcp_servers.json").read_text(encoding="utf-8"))}
+                overrides.path(Path(__file__).parent / "mcp_servers.json").read_text(encoding="utf-8"))}
         except (OSError, ValueError):
             titles = {}
         server = None

@@ -4,6 +4,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+import overrides
+
 # BOT_ENV_FILE — свой файл настроек для отдельного экземпляра юзербота (чужой аккаунт со своими ключами).
 load_dotenv(os.getenv("BOT_ENV_FILE") or None)
 
@@ -226,8 +228,9 @@ SECRETARY_PROMPT_FILE = Path(__file__).parent / os.getenv(
 
 
 def load_secretary_prompt() -> str:
-    """Читается на каждый ответ — правки файла действуют без перезапуска."""
-    return SECRETARY_PROMPT_FILE.read_text(encoding="utf-8")
+    """Читается на каждый ответ — правки файла действуют без перезапуска.
+    Правка из админки лежит в state/ и важнее умолчания из git (см. overrides.py)."""
+    return overrides.path(SECRETARY_PROMPT_FILE).read_text(encoding="utf-8")
 
 
 # Через сколько секунд без нарушений счётчик банов обнуляется (сутки).
@@ -302,16 +305,23 @@ DOWNLOAD_TIMEOUT_SECONDS = int(os.getenv("DOWNLOAD_TIMEOUT", "120"))
 
 # Системный промпт живёт в prompt.md — правится без залезания в код.
 # Путь от файла, а не от cwd: бот должен находить промпт при запуске из любой папки.
+# PROMPT_FILE — умолчание из git; правка из админки лежит в state/ и действует вместо него.
 PROMPT_FILE = Path(__file__).parent / os.getenv("PROMPT_FILE", "prompt.md")
+
+
+def prompt_path() -> Path:
+    """Файл промпта, который действует сейчас: state/prompt.md, если его правили в админке, иначе prompt.md."""
+    return overrides.path(PROMPT_FILE)
 
 
 def load_prompt() -> str:
     """Читает промпт с диска. Вызывается при старте и по команде /reload."""
-    if not PROMPT_FILE.exists():
-        raise RuntimeError(f"Нет файла с системным промптом: {PROMPT_FILE}")
-    text = PROMPT_FILE.read_text(encoding="utf-8").strip()
+    f = prompt_path()
+    if not f.exists():
+        raise RuntimeError(f"Нет файла с системным промптом: {f}")
+    text = f.read_text(encoding="utf-8").strip()
     if not text:
-        raise RuntimeError(f"Файл промпта пуст: {PROMPT_FILE}")
+        raise RuntimeError(f"Файл промпта пуст: {f}")
     return text
 
 

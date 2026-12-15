@@ -25,3 +25,7 @@ models_auto.json
 lona_names.json
 mcp_tools_cache.json
 lona_models.json
+
+# правки из админки LONA (промпты, очередь моделей, MCP-серверы, инструкции инструментов):
+# файлы в git — умолчания, а действующие копии лежат здесь, чтобы не мешать выкатке
+state/
