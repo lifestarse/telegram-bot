@@ -579,7 +579,14 @@ async def _fetch(session: aiohttp.ClientSession, url: str, params: dict | None =
     for _hop in range(8):
         if not await netguard.aurl_public(url):
             raise PrivateAddress(f"адрес не публичный: {urlparse(url).hostname}")
-        response = await session.get(url, params=params, allow_redirects=False)
+        try:
+            response = await session.get(url, params=params, allow_redirects=False)
+        except aiohttp.ClientConnectorError as exc:
+            # Проверка выше смотрит имя, а соединение разрешает его заново: подставной DNS (rebinding) успел бы
+            # ответить уже внутренним адресом. Это ловит резолвер коннектора — показываем как обычный отказ.
+            if isinstance(exc.os_error, netguard.NotPublicError):
+                raise PrivateAddress(f"адрес не публичный: {urlparse(url).hostname}") from exc
+            raise
         target = response.headers.get("Location")
         if response.status in (301, 302, 303, 307, 308) and target:
             response.release()
@@ -591,7 +598,9 @@ async def _fetch(session: aiohttp.ClientSession, url: str, params: dict | None =
 
 async def _get(url: str, params: dict | None = None) -> aiohttp.ClientResponse:
     timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
-    session = aiohttp.ClientSession(timeout=timeout, headers=_HEADERS)
+    # Коннектор netguard соединяется только с проверенным публичным адресом — без него проверка в _fetch
+    # обходится DNS rebinding.
+    session = aiohttp.ClientSession(timeout=timeout, headers=_HEADERS, connector=netguard.connector())
     try:
         return session, await _fetch(session, url, params)
     except BaseException:
@@ -2285,7 +2294,8 @@ async def download_file(url: str, filename: str = "") -> str:
 
     try:
         timeout = aiohttp.ClientTimeout(total=DOWNLOAD_TIMEOUT_SECONDS)
-        async with aiohttp.ClientSession(timeout=timeout, headers=_HEADERS) as session:
+        async with aiohttp.ClientSession(timeout=timeout, headers=_HEADERS,
+                                         connector=netguard.connector()) as session:
             async with await _fetch(session, url) as response:
                 response.raise_for_status()
 
