@@ -297,6 +297,14 @@ UPLOAD_MAX_BYTES = int(os.getenv("UPLOAD_MAX_BYTES", str(49 * 1024 * 1024)))
 # У фото лимит строже, чем у документов: sendPhoto принимает только 10 МБ,
 # всё что тяжелее — уходит документом (качество при этом не теряется).
 PHOTO_MAX_BYTES = int(os.getenv("PHOTO_MAX_BYTES", str(9 * 1024 * 1024)))
+# Сколько всего байт файлов одного запуска run_python уходит в чат (по умолчанию 4 тома по 49 МБ).
+# Остальное удаляется: иначе разреженный файл на терабайт превращался в десятки томов в чате.
+RESULT_MAX_BYTES = int(os.getenv("RESULT_MAX_BYTES", str(4 * UPLOAD_MAX_BYTES)))
+# Предел размера одного файла внутри контейнера (ulimit fsize, байты). Запись сверх него падает
+# с ошибкой у самого кода, а не заполняет диск сервера.
+SANDBOX_FILE_MAX = int(os.getenv("SANDBOX_FILE_MAX", str(1024 * 1024 * 1024)))
+# Сколько контейнеров песочницы работают одновременно; остальные ждут очереди.
+SANDBOX_MAX_CONTAINERS = max(1, int(os.getenv("SANDBOX_MAX_CONTAINERS", "4")))
 # Сколько ждём загрузку файла из интернета.
 DOWNLOAD_TIMEOUT_SECONDS = int(os.getenv("DOWNLOAD_TIMEOUT", "120"))
 
@@ -421,6 +429,9 @@ DNS_OVER_HTTPS = os.getenv(
     "DNS_OVER_HTTPS", "https://dns.adguard-dns.com/dns-query"
 )
 BROWSER_TIMEOUT_SECONDS = int(os.getenv("BROWSER_TIMEOUT", "30"))
+# Сколько вкладок браузера открыто одновременно: каждая — сотни мегабайт памяти, и пачка
+# запросов со ссылками могла уронить сервер. Лишние запросы ждут очереди.
+BROWSER_MAX_TABS = max(1, int(os.getenv("BROWSER_MAX_TABS", "3")))
 # Сколько ждём дорисовки контента после загрузки документа.
 BROWSER_WAIT_MS = int(os.getenv("BROWSER_WAIT_MS", "3000"))
 # Сколько ждём прохождения проверки браузера (Cloudflare и подобные).

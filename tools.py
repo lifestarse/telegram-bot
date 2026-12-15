@@ -48,6 +48,7 @@ from config import (
     HTTP_TIMEOUT_SECONDS,
     MIN_PAGE_CHARS,
     PAGE_MAX_CHARS,
+    RESULT_MAX_BYTES,
     VOLUME_PROBE_LIMIT,
     RUN_PYTHON_ENABLED,
     RUN_PYTHON_TIMEOUT,
@@ -451,6 +452,64 @@ def _guard_big(op, left, right) -> None:
             raise ValueError("слишком большое число")
 
 
+def _est_bits_ok(bits: int) -> None:
+    if bits > _BIG_BITS:
+        raise ValueError("слишком большое число: уменьши аргументы")
+
+
+def _plain_int(x) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool) and x >= 0
+
+
+# factorial/comb/perm/lcm и round(целое, -n) считаются в C и держат GIL всё время счёта: таймаут
+# в asyncio.wait_for при этом не срабатывает, и factorial(2000000) замораживал весь бот на 22 с.
+# Поэтому размер результата оцениваем ДО вызова и слишком большие аргументы отвергаем сразу.
+def _safe_factorial(n):
+    if _plain_int(n):
+        _est_bits_ok(n * n.bit_length())   # log2(n!) < n·log2(n)
+    return math.factorial(n)
+
+
+def _safe_comb(n, k):
+    if _plain_int(n) and _plain_int(k) and k <= n:
+        # C(n, k) = C(n, n-k), а время и размер растут с меньшим из них: k·log2(n) бит сверху.
+        _est_bits_ok(min(k, n - k) * n.bit_length())
+    return math.comb(n, k)
+
+
+def _safe_perm(n, k=None):
+    if _plain_int(n):
+        if k is None:
+            _est_bits_ok(n * n.bit_length())
+        elif _plain_int(k) and k <= n:
+            _est_bits_ok(k * n.bit_length())
+    return math.perm(n, k)
+
+
+def _safe_lcm(*args):
+    # НОК не больше произведения аргументов: оцениваем по сумме их длин.
+    _est_bits_ok(sum(abs(a).bit_length() for a in args if isinstance(a, int)) // 2)
+    return math.lcm(*args)
+
+
+def _safe_round(x, ndigits=None):
+    # round(5, -10**8) строит 10**(10**8) — минуты счёта под GIL. Столько знаков никому не нужно.
+    if isinstance(ndigits, int) and abs(ndigits) > 10_000:
+        raise ValueError("слишком много знаков округления")
+    return round(x) if ndigits is None else round(x, ndigits)
+
+
+_NAMES.update(
+    {
+        "factorial": _safe_factorial,
+        "comb": _safe_comb,
+        "perm": _safe_perm,
+        "lcm": _safe_lcm,
+        "round": _safe_round,
+    }
+)
+
+
 def _eval_node(node: ast.AST) -> float:
     if isinstance(node, ast.Expression):
         return _eval_node(node.body)
@@ -770,6 +829,104 @@ async def convert_currency(amount: float, from_currency: str, to_currency: str) 
 
 _TAG_RE = re.compile(r"(?is)<(script|style|noscript|svg|header|footer|nav)[^>]*>.*?</\1>")
 
+# Больше этого с сайта не читаем: страница на сотни мегабайт съела бы память, а разбор — время.
+# Главы и статьи — это сотни килобайт, запас большой.
+PAGE_MAX_BYTES = 5 * 1024 * 1024
+
+# Регулярки выше и «<[^>]+>» на странице из сплошных «<» без закрывающих «>» (или из «<script»
+# без «</script>») квадратичны: каждое «<» просматривает хвост до конца. 40 КБ таких символов
+# разбирались 0.8 с, мегабайт — минуты, и всё это в C под GIL, то есть с замершим ботом.
+# Ниже — те же замены, но за один проход: незакрытое место запоминаем и больше не ищем.
+_BLOCK_OPEN_RE = re.compile(r"(?i)<(script|style|noscript|svg|header|footer|nav)")
+# Закрывающие теги ищем регуляркой без учёта регистра, а не find() по raw.lower(): lower() меняет
+# длину некоторых символов («İ» → два символа), и позиции в копии разъехались бы с оригиналом.
+_CLOSE_RE = {name: re.compile(f"</{name}>", re.IGNORECASE)
+             for name in ("script", "style", "noscript", "svg", "header", "footer", "nav", "title")}
+
+
+def _strip_blocks(raw: str) -> str:
+    """То же, что _TAG_RE.sub(" ", raw), но за линейное время."""
+    out, pos, start = [], 0, 0
+    unclosed: set[str] = set()   # у этих тегов закрывающего дальше нет — не ищем его снова
+    while True:
+        m = _BLOCK_OPEN_RE.search(raw, pos)
+        if not m:
+            break
+        name = m.group(1).lower()
+        gt = raw.find(">", m.end())
+        if gt < 0:
+            break   # дальше ни одного «>» — ни один блок уже не сойдётся
+        close = None if name in unclosed else _CLOSE_RE[name].search(raw, gt + 1)
+        if close is None:
+            unclosed.add(name)
+            pos = m.start() + 1
+            continue
+        out.append(raw[start:m.start()])
+        out.append(" ")
+        start = pos = close.end()
+    out.append(raw[start:])
+    return "".join(out)
+
+
+def _strip_tags(text: str) -> str:
+    """То же, что re.sub(r"(?is)<[^>]+>", " ", text), но без квадратичного хвоста.
+
+    Регулярка медленна только на «<» после последнего «>»: там совпадений быть не может,
+    поэтому хвост оставляем как есть, а регулярку применяем к остальному."""
+    last = text.rfind(">")
+    if last < 0:
+        return text
+    return re.sub(r"(?is)<[^>]+>", " ", text[: last + 1]) + text[last + 1:]
+
+
+def _html_title(raw: str) -> str:
+    """Содержимое <title> — как re.search(r"(?is)<title[^>]*>(.*?)</title>"), но линейно."""
+    at = re.search(r"(?i)<title", raw)
+    if not at:
+        return ""
+    gt = raw.find(">", at.end())
+    close = _CLOSE_RE["title"].search(raw, gt + 1) if gt >= 0 else None
+    if close is None:
+        return ""   # у последующих «<title» закрывающего тега тем более нет
+    return html_mod.unescape(raw[gt + 1:close.start()]).strip()
+
+
+def _parse_page(raw: str) -> tuple[str, str]:
+    """Заголовок и текст страницы для open_url. Вызывается в потоке: разбор пары мегабайт не должен
+    держать цикл событий."""
+    body = _strip_tags(_strip_blocks(raw))
+    body = html_mod.unescape(body)
+    body = re.sub(r"[ \t\r\f\v]+", " ", body)
+    body = re.sub(r"\n\s*\n+", "\n", body).strip()
+    return _html_title(raw), body
+
+
+def _parse_page_for_file(raw: str) -> tuple[str, str]:
+    """То же для save_page_text: абзацы сохраняем, они нужны в файле."""
+    text = _strip_blocks(raw)
+    text = re.sub(r"(?is)<br\s*/?>|</p>|</div>|</h[1-6]>", "\n", text)
+    text = html_mod.unescape(_strip_tags(text))
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n\s*\n+", "\n\n", text).strip()
+    return _html_title(raw), text
+
+
+async def _read_text_capped(response: aiohttp.ClientResponse, limit: int = PAGE_MAX_BYTES) -> str:
+    """Тело ответа как текст, но не больше limit байт: остальное не скачиваем вовсе."""
+    chunks, size = [], 0
+    async for chunk in response.content.iter_chunked(65536):
+        chunks.append(chunk)
+        size += len(chunk)
+        if size >= limit:
+            log.info("Страница больше %s байт, читаю только начало", limit)
+            break
+    data = b"".join(chunks)[:limit]
+    encoding = response.charset or "utf-8"
+    try:
+        return data.decode(encoding, errors="replace")
+    except LookupError:   # сайт назвал несуществующую кодировку
+        return data.decode("utf-8", errors="replace")
+
 
 # Прямые заявления страницы о том, что без JS её не прочитать.
 _JS_MARKERS = (
@@ -839,7 +996,7 @@ async def open_url(url: str, use_browser: bool = False) -> str:
             ctype = response.headers.get("Content-Type", "")
             if "html" not in ctype and "text" not in ctype and "json" not in ctype:
                 return f"Не текстовая страница (Content-Type: {ctype})."
-            raw = await response.text(errors="replace")
+            raw = await _read_text_capped(response)
     except PrivateAddress:
         return "Этот адрес открыть нельзя: он не публичный."
     except Exception as exc:  # noqa: BLE001
@@ -857,14 +1014,8 @@ async def open_url(url: str, use_browser: bool = False) -> str:
             "Возьми другой источник из поиска."
         )
 
-    title_match = re.search(r"(?is)<title[^>]*>(.*?)</title>", raw)
-    title = html_mod.unescape(title_match.group(1)).strip() if title_match else ""
-
-    body = _TAG_RE.sub(" ", raw)
-    body = re.sub(r"(?is)<[^>]+>", " ", body)
-    body = html_mod.unescape(body)
-    body = re.sub(r"[ \t\r\f\v]+", " ", body)
-    body = re.sub(r"\n\s*\n+", "\n", body).strip()
+    # Разбор в потоке: даже линейный, на мегабайтах он заметен, а цикл событий общий на все чаты.
+    title, body = await asyncio.to_thread(_parse_page, raw)
 
     # Решаем, нужен ли браузер. Одной короткой длины мало: example.com короткий,
     # но полноценный. Признак SPA — мало текста ПРИ наличии пустого контейнера
@@ -1792,7 +1943,8 @@ async def grep_file(filename: str, pattern: str, context: int = 0) -> str:
 
     Args:
         filename: Имя файла.
-        pattern: Что искать — слово, фраза или регулярное выражение.
+        pattern: Что искать — слово или фраза (обычный текст, не регулярное
+            выражение); несколько вариантов — через «|».
         context: Сколько соседних строк показывать вокруг совпадения.
 
     Returns:
@@ -1805,11 +1957,12 @@ async def grep_file(filename: str, pattern: str, context: int = 0) -> str:
         return _not_found(filename)
     lines = redact_secrets(data.decode("utf-8", errors="replace")).splitlines()
 
-    try:
-        regex = re.compile(pattern, re.IGNORECASE)
-    except re.error:
-        # Кривое регулярное выражение — ищем как обычный текст.
-        regex = re.compile(re.escape(pattern), re.IGNORECASE)
+    # Ищем как обычный текст, а не как регулярное выражение: шаблон приходит от модели, то есть от
+    # пользователя, и «(a+)+$» на длинной строке перебирал бы варианты часами — в C, под GIL, с замершим
+    # ботом. Единственное, что оставляем от регулярок, — «|» для нескольких вариантов сразу: альтернатива
+    # из экранированных слов не даёт катастрофического перебора.
+    variants = [v for v in str(pattern or "").split("|") if v] or [str(pattern or "")]
+    regex = re.compile("|".join(re.escape(v) for v in variants), re.IGNORECASE)
 
     context = max(0, min(int(context or 0), 5))
     hits, shown = [], set()
@@ -2009,7 +2162,7 @@ async def save_page_text(url: str, filename: str = "", use_browser: bool = False
                 if ctype and not any(x in ctype for x in ("html", "text", "json", "xml")):
                     return (f"По ссылке не страница, а файл ({ctype.split(';')[0]}). "
                             "Скачай его через download_file.")
-                raw = await response.text(errors="replace")
+                raw = await _read_text_capped(response)
         except PrivateAddress:
             return "Этот адрес открыть нельзя: он не публичный."
         except Exception as exc:  # noqa: BLE001
@@ -2035,13 +2188,7 @@ async def save_page_text(url: str, filename: str = "", use_browser: bool = False
         # Если текст уже добыт браузером в обработчике ошибки — не трогаем его:
         # raw в этом случае пустой и разбор только затёр бы результат.
         if raw:
-            match = re.search(r"(?is)<title[^>]*>(.*?)</title>", raw)
-            title = html_mod.unescape(match.group(1)).strip() if match else ""
-            text = _TAG_RE.sub(" ", raw)
-            text = re.sub(r"(?is)<br\s*/?>|</p>|</div>|</h[1-6]>", "\n", text)
-            text = html_mod.unescape(re.sub(r"(?is)<[^>]+>", " ", text))
-            text = re.sub(r"[ \t]+", " ", text)
-            text = re.sub(r"\n\s*\n+", "\n\n", text).strip()
+            title, text = await asyncio.to_thread(_parse_page_for_file, raw)
 
     # Дальше — лестница попыток. Порог намеренно высокий: SPA-болванка
     # RanobeLib отдаёт ~490 символов служебного текста, и при пороге 200
@@ -2507,12 +2654,24 @@ async def run_python(code: str) -> str:
         notes.append("Не отправлены символические ссылки (это не файлы): " + ", ".join(links[:10]) + ".")
 
     # Забираем всё, что скрипт создал, кроме самого себя.
+    total = 0
     for path in sorted(workdir.iterdir()):
         if path.name == "_script.py" or not is_generated(path):
             continue
         size = path.stat().st_size
         if size == 0:
             continue
+        # Общий предел на все файлы запуска: разреженный файл на терабайт создаётся мгновенно, и без
+        # предела бот минутами жал бы его и слал в чат десятки томов по 49 МБ.
+        if total + size > RESULT_MAX_BYTES:
+            log.warning("run_python: %s (%s байт) не отправлен — превышен общий предел", path.name, size)
+            path.unlink(missing_ok=True)
+            notes.append(
+                f"Файл {path.name} ({_human_size(size)}) не отправлен: все файлы одного запуска "
+                f"вместе не должны превышать {_human_size(RESULT_MAX_BYTES)}."
+            )
+            continue
+        total += size
         if size <= UPLOAD_MAX_BYTES:
             # Отбрасываем только скачанную разметку. Если пользователь просил
             # свёрстанную страницу, модель пишет HTML сама, без сетевых вызовов —
@@ -2532,8 +2691,9 @@ async def run_python(code: str) -> str:
                 _redact_file(path)
             created.append({"path": path, "name": path.name, "size": path.stat().st_size})
             continue
-        # Больше лимита Telegram — жмём, а если не помогло, режем на тома.
-        parts, note = _pack_oversized(path)
+        # Больше лимита Telegram — жмём, а если не помогло, режем на тома. В потоке: сжатие сотни
+        # мегабайт — это секунды, и всё это время остальные чаты стояли бы.
+        parts, note = await asyncio.to_thread(_pack_oversized, path)
         created.extend(parts)
         notes.append(note)
 
@@ -2997,7 +3157,9 @@ def _looks_like_html(path: Path) -> bool:
     if path.suffix.lower() not in (".txt", ".md", ".text", ""):
         return False
     try:
-        head = path.read_text(encoding="utf-8", errors="ignore")[:1500].lstrip().lower()
+        # Читаем только начало: файл бывает в десятки мегабайт, а нужны первые 1500 символов.
+        with path.open("rb") as fh:
+            head = fh.read(6000).decode("utf-8", errors="ignore")[:1500].lstrip().lower()
     except OSError:
         return False
     return head.startswith(("<!doctype html", "<html", "<?xml")) or (
@@ -3203,7 +3365,7 @@ DECLARATIONS = [
             "type": "OBJECT",
             "properties": {
                 "filename": {"type": "STRING", "description": "Имя файла."},
-                "pattern": {"type": "STRING", "description": "Слово, фраза или регулярное выражение."},
+                "pattern": {"type": "STRING", "description": "Слово или фраза — обычный текст, не регулярное выражение. Несколько вариантов — через |."},
                 "context": {"type": "INTEGER", "description": "Сколько соседних строк показать, 0-5."},
             },
             "required": ["filename", "pattern"],
