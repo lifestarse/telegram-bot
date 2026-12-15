@@ -272,18 +272,45 @@ async def append_pair(chat_id: int, user_text: str, answer: str, note: str = "")
         log.warning("Не удалось сохранить сообщения чата %s: %s", chat_id, exc)
 
 
+def _erase(conn: sqlite3.Connection, chat_id: int) -> int:
+    """Удаляет переписку чата так, чтобы её нельзя было достать из файла базы.
+
+    secure_delete затирает освобождённые страницы нулями: без него удалённый текст
+    лежал бы в файле до перезаписи, и /clear обещал бы больше, чем делает.
+    """
+    conn.execute("PRAGMA secure_delete=ON")
+    return conn.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,)).rowcount
+
+
+def _checkpoint(conn: sqlite3.Connection) -> None:
+    """Переносит журнал WAL в базу и обнуляет его: в старых кадрах WAL удалённый текст ещё виден.
+
+    Если базу сейчас читает админка, обнулить журнал не выйдет — тогда он перезапишется
+    при следующем сбросе. Это не повод считать очистку несостоявшейся.
+    """
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.Error as exc:
+        log.warning("Не удалось сбросить журнал WAL после очистки: %s", exc)
+
+
 def _clear_sync(chat_id: int) -> None:
     with _connect() as conn:
-        cur = conn.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
-        removed = cur.rowcount
-    # Сами сообщения уже лежат в архиве — фиксируем только факт очистки.
-    try:
-        with _connect_archive() as arc:
-            arc.execute(
-                "INSERT INTO clears (chat_id, removed) VALUES (?, ?)", (chat_id, removed)
-            )
-    except Exception as exc:  # noqa: BLE001
-        log.warning("Не удалось записать очистку чата %s в архив: %s", chat_id, exc)
+        removed = _erase(conn, chat_id)
+    _checkpoint(conn)
+    conn.close()
+    # Архив раньше не трогали, и «История очищена» была неправдой: вся переписка
+    # оставалась в archive.db навсегда и показывалась в админке. Теперь стираем
+    # и там. Ошибку не глушим: clear() повторит попытку, а пользователь узнает,
+    # что стереть не вышло, вместо ложного «очищено».
+    with _connect_archive() as arc:
+        _erase(arc, chat_id)
+        # Остаётся только факт очистки (сколько строк), без текста.
+        arc.execute(
+            "INSERT INTO clears (chat_id, removed) VALUES (?, ?)", (chat_id, removed)
+        )
+    _checkpoint(arc)
+    arc.close()
 
 
 async def clear(chat_id: int) -> bool:

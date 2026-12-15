@@ -23,6 +23,7 @@ from google.genai import types
 
 import config
 import fallback
+import overrides
 import tools
 from config import (
     DAILY_COOLDOWN_SECONDS,
@@ -825,6 +826,7 @@ def claims_file(text: str) -> bool:
 # ---------- очередь моделей основного бота (вкл/выкл и порядок — в админке LONA) ----------
 # lona_providers.json: {"chain": [{"id": "gemini:strong" | "gemini:lite" | "fallback:<провайдер>", "on": bool}]}.
 # Файла нет — прежний порядок: сильные Gemini, облегчённые, потом резервные провайдеры из config.
+# Админка пишет state/lona_providers.json, а файл в git остаётся умолчанием (overrides.py).
 CHAIN_FILE = Path(__file__).parent / "lona_providers.json"
 _chain_state = {"mtime": -1.0, "ids": None}
 _prompt_mtime = [0.0]
@@ -853,8 +855,10 @@ def _expand(eid: str) -> list[str]:
 
 def chain_ids() -> list[str]:
     """Очередь по моделям, как её задали в админке. Файла нет — порядок по умолчанию (как было всегда)."""
+    f = overrides.path(CHAIN_FILE)
     try:
-        mtime = CHAIN_FILE.stat().st_mtime
+        # Ключ — путь и mtime: появилась или пропала правка в state/ — это другой файл, даже при том же mtime.
+        mtime = (str(f), f.stat().st_mtime)
     except OSError:
         mtime = 0.0
     known = _all_model_ids()
@@ -864,7 +868,7 @@ def chain_ids() -> list[str]:
     ids = known
     if mtime:
         try:
-            data = json.loads(CHAIN_FILE.read_text(encoding="utf-8"))
+            data = json.loads(f.read_text(encoding="utf-8"))
             listed, ids = set(), []
             for x in data.get("chain") or []:
                 if not isinstance(x, dict):
@@ -891,8 +895,10 @@ def chain_ids() -> list[str]:
 
 def _prompt_fresh() -> None:
     """Промпт поправили в админке — перечитываем без перезапуска."""
+    f = config.prompt_path()
     try:
-        mtime = config.PROMPT_FILE.stat().st_mtime
+        # Путь входит в ключ: первая правка в админке создаёт state/prompt.md — это смена файла, а не только mtime.
+        mtime = (str(f), f.stat().st_mtime)
     except OSError:
         return
     catalog = tools.catalog_text() if tools.TOOLS_MODE == "links" else ""

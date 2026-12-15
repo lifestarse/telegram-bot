@@ -4,11 +4,11 @@ from flask import abort
 from flask import jsonify
 from pathlib import Path
 import hmac
+import importlib.util
 import json
 import os
 import re
 import subprocess
-import threading
 
 
 HERE = Path(os.environ.get("ECOFLOW_DIR", "/opt/ecoflow"))   # папка панели: токены и ссылки на страницы
@@ -24,6 +24,24 @@ PAGE = HERE / "ext_admin.html"
 
 
 bp = Blueprint("ext_admin", __name__)
+
+
+def _load_safefile():
+    """safefile.py лежит в корне репозитория рядом с юзерботом: одна и та же блокировка нужна обоим, поэтому
+    код общий. Пакет админки подключается из /opt/ecoflow через ссылку, а корень бота в sys.path класть нельзя —
+    его config.py, browser.py и прочие заслонили бы модули панели. Поэтому грузим файл по пути."""
+    import sys
+    if "safefile" in sys.modules:   # уже загружен (юзербот, тесты)
+        return sys.modules["safefile"]
+    path = Path(__file__).resolve().parents[2] / "safefile.py"
+    spec = importlib.util.spec_from_file_location("safefile", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    sys.modules["safefile"] = mod
+    return mod
+
+
+safefile = _load_safefile()
 
 
 _last_code: dict[str, float] = {}
@@ -63,39 +81,57 @@ def _env_file(name: str) -> Path:
     return BOT / ".env" if name == MAIN else _dir(name) / "env"
 
 
-def _env_read(name: str) -> dict:
+class _EnvRead(dict):
+    """Прочитанные настройки, которые помнят, какими были при чтении (base): _env_write запишет только то,
+    что вызывающий поменял, а правки, сделанные тем временем другим процессом, не затрёт."""
+    base: dict
+
+
+def _env_parse(text: str) -> dict:
     out = {}
-    for line in _env_file(name).read_text().splitlines():
+    for line in text.splitlines():
         if "=" in line and not line.startswith("#"):
             k, v = line.split("=", 1)
             out[k.strip()] = v.strip()
     return out
 
 
+def _env_read(name: str) -> dict:
+    out = _EnvRead(_env_parse(_env_file(name).read_text()))
+    out.base = dict(out)
+    return out
+
+
 def _env_write(name: str, env: dict) -> None:
     """Правит файл построчно: комментарии, пустые строки и порядок остаются, меняются только значения.
-    В общем .env основного бота лежат и чужие настройки с пояснениями — переписывать его целиком нельзя."""
+    В общем .env основного бота лежат и чужие настройки с пояснениями — переписывать его целиком нельзя.
+    Файл перечитывается под межпроцессной блокировкой (её же берёт страница ключей владельца): если env пришёл
+    из _env_read, применяются только изменения вызывающего — ключ, добавленный другим запросом между чтением
+    и записью, не пропадёт. Запись атомарная, права 0600."""
     f = _env_file(name)
-    left = dict(env)
-    lines = []
-    for line in f.read_text().splitlines():
-        if "=" in line and not line.startswith("#"):
-            k = line.split("=", 1)[0].strip()
-            if k not in left:
-                continue          # ключ убрали
-            lines.append(f"{k}={left.pop(k)}")
+    with safefile.locked(f):
+        text = f.read_text()
+        base = getattr(env, "base", None)
+        if base is None:
+            want = dict(env)
         else:
-            lines.append(line)
-    lines += [f"{k}={v}" for k, v in left.items()]
-    # Имя временного файла своё на каждую запись: два сохранения разом (и запись ключей со страницы
-    # владельца) раньше писали в один и тот же «.env.tmp» и могли подменить друг другу содержимое.
-    tmp = f.with_name(f"{f.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        tmp.write_text("\n".join(lines) + "\n")
-        os.chmod(tmp, 0o600)
-        tmp.replace(f)
-    finally:
-        tmp.unlink(missing_ok=True)
+            want = _env_parse(text)
+            want.update({k: v for k, v in env.items() if base.get(k) != v})
+            for k in base:
+                if k not in env:
+                    want.pop(k, None)
+        left = dict(want)
+        lines = []
+        for line in text.splitlines():
+            if "=" in line and not line.startswith("#"):
+                k = line.split("=", 1)[0].strip()
+                if k not in left:
+                    continue          # ключ убрали
+                lines.append(f"{k}={left.pop(k)}")
+            else:
+                lines.append(line)
+        lines += [f"{k}={v}" for k, v in left.items()]
+        safefile.write_text(f, "\n".join(lines) + "\n", mode=0o600)
 
 
 def _dip_rescale(name: str, old, new) -> None:
@@ -138,7 +174,8 @@ def _ordered_keys(env: dict) -> list[str]:
 
 
 def _owner_id(name: str, env: dict) -> str:
-    """Владелец экземпляра. У основного бота OWNER_IDS может не быть в .env: тогда действует значение из config.py."""
+    """Владелец экземпляра. У основного бота OWNER_IDS может не быть в .env: тогда действует значение из config.py
+    (теперь там пусто — владельца без явного OWNER_IDS нет)."""
     raw = env.get("OWNER_IDS", "")
     if not raw and name == MAIN:
         try:
@@ -163,6 +200,20 @@ def _json_file(path: Path, default):
         return json.loads(path.read_text())
     except (OSError, ValueError):
         return default
+
+
+def _json_update(path: Path, fn, default, **dumps) -> bool:
+    """Прочитать-изменить-записать JSON под блокировкой (её же берёт юзербот). False — файл есть, но не
+    прочитался: ничего не записано, иначе пустое значение по умолчанию стёрло бы все остальные настройки."""
+    try:
+        safefile.update_json(path, fn, default, **dumps)
+        return True
+    except safefile.ReadError as exc:
+        print("настройки не сохранены:", exc)
+        return False
+
+
+_UNREADABLE = "Файл настроек чата не прочитался — ничего не сохранено, чтобы не стереть остальное. Проверьте его на сервере"
 
 
 def _err(msg: str, code: int = 400):

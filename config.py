@@ -4,6 +4,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+import overrides
+
 # BOT_ENV_FILE — свой файл настроек для отдельного экземпляра юзербота (чужой аккаунт со своими ключами).
 load_dotenv(os.getenv("BOT_ENV_FILE") or None)
 
@@ -200,14 +202,22 @@ PROTECTED_DIRS = {".venv", ".git", ".ssh", "__pycache__", "instances", "userbot_
 
 # База с историей диалогов: контекст переживает перезапуск бота.
 DB_PATH = str(Path(__file__).parent / os.getenv("DB_FILE", "history.db"))
-# Вечный архив переписки: отдельный файл, из которого ничего не удаляется —
-# ни /clear, ни обрезка по HISTORY_DB_LIMIT его не трогают.
+# Архив переписки: отдельный файл, который не обрезается по HISTORY_DB_LIMIT.
+# /clear стирает из него переписку чата — иначе «История очищена» была бы неправдой.
 ARCHIVE_DB_PATH = str(Path(__file__).parent / os.getenv("ARCHIVE_DB_FILE", "archive.db"))
 
-# Антиспам (antispam.py). Владельцы — без лимитов.
+# Владельцы: без лимитов антиспама, им же служебные команды (/model, /reload, общая /stats).
+# Зашитого по умолчанию id больше нет: экземпляр с чужим .env без OWNER_IDS считал бы
+# владельцем чужой аккаунт и слал бы ему служебное (например, QR входа). Пусто — значит
+# владельческие функции выключены, о чём громко пишем в журнал.
 OWNER_IDS = {
-    int(x) for x in os.getenv("OWNER_IDS", "806821821").replace(" ", "").split(",") if x
+    int(x) for x in os.getenv("OWNER_IDS", "").replace(" ", "").split(",") if x
 }
+if not OWNER_IDS:
+    import sys
+    print("ВНИМАНИЕ: OWNER_IDS не задан в .env — владельческие функции (служебные команды, "
+          "QR входа, помощник владельца) выключены. Добавьте OWNER_IDS=<ваш id> в .env.",
+          file=sys.stderr)
 # Не больше ANTISPAM_BURST сообщений за ANTISPAM_BURST_WINDOW секунд, иначе бан.
 ANTISPAM_BURST = int(os.getenv("ANTISPAM_BURST", "5"))
 ANTISPAM_BURST_WINDOW = int(os.getenv("ANTISPAM_BURST_WINDOW", "30"))
@@ -226,8 +236,9 @@ SECRETARY_PROMPT_FILE = Path(__file__).parent / os.getenv(
 
 
 def load_secretary_prompt() -> str:
-    """Читается на каждый ответ — правки файла действуют без перезапуска."""
-    return SECRETARY_PROMPT_FILE.read_text(encoding="utf-8")
+    """Читается на каждый ответ — правки файла действуют без перезапуска.
+    Правка из админки лежит в state/ и важнее умолчания из git (см. overrides.py)."""
+    return overrides.path(SECRETARY_PROMPT_FILE).read_text(encoding="utf-8")
 
 
 # Через сколько секунд без нарушений счётчик банов обнуляется (сутки).
@@ -297,21 +308,36 @@ UPLOAD_MAX_BYTES = int(os.getenv("UPLOAD_MAX_BYTES", str(49 * 1024 * 1024)))
 # У фото лимит строже, чем у документов: sendPhoto принимает только 10 МБ,
 # всё что тяжелее — уходит документом (качество при этом не теряется).
 PHOTO_MAX_BYTES = int(os.getenv("PHOTO_MAX_BYTES", str(9 * 1024 * 1024)))
+# Сколько всего байт файлов одного запуска run_python уходит в чат (по умолчанию 4 тома по 49 МБ).
+# Остальное удаляется: иначе разреженный файл на терабайт превращался в десятки томов в чате.
+RESULT_MAX_BYTES = int(os.getenv("RESULT_MAX_BYTES", str(4 * UPLOAD_MAX_BYTES)))
+# Предел размера одного файла внутри контейнера (ulimit fsize, байты). Запись сверх него падает
+# с ошибкой у самого кода, а не заполняет диск сервера.
+SANDBOX_FILE_MAX = int(os.getenv("SANDBOX_FILE_MAX", str(1024 * 1024 * 1024)))
+# Сколько контейнеров песочницы работают одновременно; остальные ждут очереди.
+SANDBOX_MAX_CONTAINERS = max(1, int(os.getenv("SANDBOX_MAX_CONTAINERS", "4")))
 # Сколько ждём загрузку файла из интернета.
 DOWNLOAD_TIMEOUT_SECONDS = int(os.getenv("DOWNLOAD_TIMEOUT", "120"))
 
 # Системный промпт живёт в prompt.md — правится без залезания в код.
 # Путь от файла, а не от cwd: бот должен находить промпт при запуске из любой папки.
+# PROMPT_FILE — умолчание из git; правка из админки лежит в state/ и действует вместо него.
 PROMPT_FILE = Path(__file__).parent / os.getenv("PROMPT_FILE", "prompt.md")
+
+
+def prompt_path() -> Path:
+    """Файл промпта, который действует сейчас: state/prompt.md, если его правили в админке, иначе prompt.md."""
+    return overrides.path(PROMPT_FILE)
 
 
 def load_prompt() -> str:
     """Читает промпт с диска. Вызывается при старте и по команде /reload."""
-    if not PROMPT_FILE.exists():
-        raise RuntimeError(f"Нет файла с системным промптом: {PROMPT_FILE}")
-    text = PROMPT_FILE.read_text(encoding="utf-8").strip()
+    f = prompt_path()
+    if not f.exists():
+        raise RuntimeError(f"Нет файла с системным промптом: {f}")
+    text = f.read_text(encoding="utf-8").strip()
     if not text:
-        raise RuntimeError(f"Файл промпта пуст: {PROMPT_FILE}")
+        raise RuntimeError(f"Файл промпта пуст: {f}")
     return text
 
 
@@ -421,6 +447,14 @@ DNS_OVER_HTTPS = os.getenv(
     "DNS_OVER_HTTPS", "https://dns.adguard-dns.com/dns-query"
 )
 BROWSER_TIMEOUT_SECONDS = int(os.getenv("BROWSER_TIMEOUT", "30"))
+# Сколько вкладок браузера открыто одновременно: каждая — сотни мегабайт памяти, и пачка
+# запросов со ссылками могла уронить сервер. Лишние запросы ждут очереди.
+BROWSER_MAX_TABS = max(1, int(os.getenv("BROWSER_MAX_TABS", "3")))
+# Браузер открывает чужие ссылки, поэтому на сервере он живёт отдельной временной службой от пользователя
+# SANDBOX_USER (без доступа к файлам ботов, с потолком памяти), а бот подключается к нему (см. browser.py).
+# 0 — запускать как раньше, прямо из процесса бота.
+BROWSER_ISOLATED = os.getenv("BROWSER_ISOLATED", "1") not in ("0", "false", "no")
+BROWSER_MEMORY_MAX = os.getenv("BROWSER_MEMORY_MAX", "1536M")
 # Сколько ждём дорисовки контента после загрузки документа.
 BROWSER_WAIT_MS = int(os.getenv("BROWSER_WAIT_MS", "3000"))
 # Сколько ждём прохождения проверки браузера (Cloudflare и подобные).

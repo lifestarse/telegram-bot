@@ -16,8 +16,13 @@ from telethon.errors import SessionPasswordNeededError  # noqa: E402
 OUT = userbot.DATA / "qr.png"
 STATUS = userbot.DATA / "qr_status"
 TOKEN = os.environ.get("TELEGRAM", "")
-TG = bool(TOKEN) and os.environ.get("QR_TG") == "1"
-OWNER = 806821821
+# Кому слать QR — первый id из OWNER_IDS (.env). Раньше id был зашит в код, и экземпляр
+# с чужим .env отправлял бы QR входа в чужой аккаунт. Владельца нет — в Telegram не шлём.
+OWNER = next((int(x) for x in os.environ.get("OWNER_IDS", "").replace(" ", "").split(",") if x.isdigit()), None)
+TG = bool(TOKEN) and os.environ.get("QR_TG") == "1" and OWNER is not None
+if os.environ.get("QR_TG") == "1" and OWNER is None:
+    print("ВНИМАНИЕ: OWNER_IDS не задан — QR в Telegram не отправляю, он есть только на странице админки.",
+          file=sys.stderr)
 API = f"https://api.telegram.org/bot{TOKEN}/"
 CAP = ("QR для входа юзербота. Отсканируй со ВТОРОГО аккаунта: "
        "Настройки → Устройства → Подключить устройство. Обновляется сам.")

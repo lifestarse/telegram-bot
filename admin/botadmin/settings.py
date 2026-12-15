@@ -4,7 +4,8 @@ from flask import request
 import json
 import re
 import time
-from .core import _data, _dir, _dip_rescale, _env_read, _env_write, _err, _instance, _json_file, _restart_if_running, bp
+from .core import (_UNREADABLE, _data, _dir, _dip_rescale, _env_read, _env_write, _err, _instance, _json_file, _json_update,
+                   _restart_if_running, bp, safefile)
 from .people import _chat_key, _chat_list, _chosen_chats, _people
 from .settings_schema import (ATTITUDE_NAMES, CHAT_FLAGS, MOD_COMMANDS, MOD_RULES_DEFAULT, ROLE_PRESETS, SETTINGS, _SET,
                               _show, _store, mod_apply, mod_state)
@@ -122,17 +123,21 @@ def settings_save(token):
     _env_write(name, env)
     d = _data(name)
     allowed = {_chat_key(c) for c in _chosen_chats(name, env)}
+    failed = []
     for key, flags in (body.get("chats") or {}).items():
         if key not in allowed or not isinstance(flags, dict):
             continue
-        f = d / f"style_{key}.json"
-        style = _json_file(f, {})
-        for flag, _t, _d in CHAT_FLAGS:
-            if flag in flags:
-                style[flag] = bool(flags[flag])
-        mod_apply(style, flags)
-        f.write_text(json.dumps(style, ensure_ascii=False))
+
+        def change(style, flags=flags):
+            for flag, _t, _d in CHAT_FLAGS:
+                if flag in flags:
+                    style[flag] = bool(flags[flag])
+            mod_apply(style, flags)
+        if not _json_update(d / f"style_{key}.json", change, {}):
+            failed.append(key)
     _restart_if_running(name)
+    if failed:
+        return _err(_UNREADABLE + f" (style_{failed[0]}.json)", 500)
     return jsonify({"ok": True})
 
 
@@ -145,20 +150,28 @@ def rule_edit(token):
     if key not in {_chat_key(c) for c in _chosen_chats(name, env)}:
         return _err("Нет такого чата среди выбранных")
     f = _data(name) / f"rules_{key}.json"
-    rules = _json_file(f, [])
-    if "delete" in body:
-        try:
-            rules.pop(int(body["delete"]))
-        except (ValueError, IndexError):
-            return _err("Нет такого правила")
-    else:
-        text = re.sub(r"\s+", " ", str(body.get("text", ""))).strip()[:400]
-        if len(text) < 5:
-            return _err("Правило слишком короткое")
-        if len(rules) >= 30:
-            return _err("Не больше 30 правил на чат")
-        rules.append({"text": text, "by": "админка", "ts": int(time.time())})
-    f.write_text(json.dumps(rules, ensure_ascii=False, indent=1), encoding="utf-8")
+    text = re.sub(r"\s+", " ", str(body.get("text", ""))).strip()[:400]
+    if "delete" not in body and len(text) < 5:
+        return _err("Правило слишком короткое")
+    problem = []
+
+    def change(rules):
+        if "delete" in body:
+            try:
+                rules.pop(int(body["delete"]))
+            except (ValueError, IndexError):
+                problem.append("Нет такого правила")
+                return safefile.SKIP
+        else:
+            if len(rules) >= 30:
+                problem.append("Не больше 30 правил на чат")
+                return safefile.SKIP
+            rules.append({"text": text, "by": "админка", "ts": int(time.time())})
+    # Правила дописывает и сам бот (по просьбе в чате) — чтение и запись под общей блокировкой.
+    if not _json_update(f, change, [], indent=1):
+        return _err(_UNREADABLE, 500)
+    if problem:
+        return _err(problem[0])
     return jsonify({"ok": True})
 
 
@@ -173,17 +186,22 @@ def listen_edit(token):
         return _err("Нет такого чата среди выбранных")
     if not pid.isdigit():
         return _err("Выберите человека")
-    f = _data(name) / f"style_{key}.json"
-    style = _json_file(f, {})
-    ids = [str(x) for x in style.get("listen", [])]
-    if body.get("remove"):
-        ids = [x for x in ids if x != pid]
-    elif pid not in ids:
-        if len(ids) >= 30:
-            return _err("Не больше 30 человек на чат")
-        ids.append(pid)
-    style["listen"] = [int(x) for x in ids]
-    f.write_text(json.dumps(style, ensure_ascii=False))
+    problem = []
+
+    def change(style):
+        ids = [str(x) for x in style.get("listen", [])]
+        if body.get("remove"):
+            ids = [x for x in ids if x != pid]
+        elif pid not in ids:
+            if len(ids) >= 30:
+                problem.append("Не больше 30 человек на чат")
+                return safefile.SKIP
+            ids.append(pid)
+        style["listen"] = [int(x) for x in ids]
+    if not _json_update(_data(name) / f"style_{key}.json", change, {}):
+        return _err(_UNREADABLE, 500)
+    if problem:
+        return _err(problem[0])
     _restart_if_running(name)
     return jsonify({"ok": True})
 
@@ -253,12 +271,13 @@ def chat_bot(token):
         return _err("Нет такого чата среди выбранных")
     if not bid.isdigit():
         return _err("Неизвестный бот")
-    f = _data(name) / f"style_{key}.json"
-    style = _json_file(f, {})
-    ids = [str(x) for x in style.get("bots_ok", [])]
-    ids = [x for x in ids if x != bid] + ([bid] if body.get("on") else [])
-    style["bots_ok"] = [int(x) for x in ids]
-    f.write_text(json.dumps(style, ensure_ascii=False))
+
+    def change(style):
+        ids = [str(x) for x in style.get("bots_ok", [])]
+        ids = [x for x in ids if x != bid] + ([bid] if body.get("on") else [])
+        style["bots_ok"] = [int(x) for x in ids]
+    if not _json_update(_data(name) / f"style_{key}.json", change, {}):
+        return _err(_UNREADABLE, 500)
     _restart_if_running(name)
     return jsonify({"ok": True})
 
@@ -271,9 +290,20 @@ def role_edit(token):
     if not re.fullmatch(r"\d{4,15}", pid):
         return _err("Выберите человека из списка")
     d = _data(name)
-    roles = _json_file(d / "roles.json", {})
-    remember = _json_file(d / "remember.json", {})
-    attitudes = _json_file(d / "attitudes.json", {})
+    # Три файла правятся вместе: держим замок roles.json на всё чтение-изменение-запись, чтобы два сохранения
+    # из админки разом не потеряли одно другое. Битый файл не перезаписываем пустым — иначе пропали бы все роли.
+    with safefile.locked(d / "roles.json"):
+        try:
+            roles = safefile.read_json(d / "roles.json", {})
+            remember = safefile.read_json(d / "remember.json", {})
+            attitudes = safefile.read_json(d / "attitudes.json", {})
+        except safefile.ReadError as exc:
+            print("роли не сохранены:", exc)
+            return _err("Файл ролей не прочитался — ничего не сохранено, чтобы не стереть остальное", 500)
+        return _role_change(name, pid, body, d, roles, remember, attitudes)
+
+
+def _role_change(name, pid, body, d, roles, remember, attitudes):
     if body.get("delete"):
         roles.pop(pid, None)
         remember.pop(pid, None)
@@ -310,7 +340,7 @@ def role_edit(token):
             remember[pid] = n
         else:
             remember.pop(pid, None)
-    (d / "roles.json").write_text(json.dumps(roles, ensure_ascii=False, indent=1), encoding="utf-8")
-    (d / "remember.json").write_text(json.dumps(remember), encoding="utf-8")
-    (d / "attitudes.json").write_text(json.dumps(attitudes), encoding="utf-8")
+    safefile.write_json(d / "roles.json", roles, indent=1)
+    safefile.write_json(d / "remember.json", remember, ensure_ascii=True)
+    safefile.write_json(d / "attitudes.json", attitudes, ensure_ascii=True)
     return jsonify({"ok": True})

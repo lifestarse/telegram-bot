@@ -1,0 +1,38 @@
+# Юнит-тесты на каждый push и pull request. Сети и ключей тестам не нужно:
+# tests/__init__.py подставляет фиктивные TELEGRAM и GEMINI_API_KEY и уводит данные во временную папку.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-lock.txt
+
+      # ffmpeg нужен тестам с роликами; без него они пропускаются, а не падают.
+      - name: ffmpeg
+        run: sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
+
+      # Ставим ровно те версии, что на сервере (requirements-lock.txt), а не свежие из requirements.txt.
+      - name: Зависимости
+        run: |
+          python -m pip install -q --upgrade pip
+          python -m pip install -q -r requirements-lock.txt
+
+      - name: Тесты
+        env:
+          RUN_LIVE_TESTS: "0"
+        run: python -m unittest discover -s tests -t . -v

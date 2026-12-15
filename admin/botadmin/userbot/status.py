@@ -57,6 +57,32 @@ except Exception as _exc:  # noqa: BLE001
     print("настройки юзербота не подключены:", _exc)
 
 
+def _settings_owner_ok(tokens, role, cookie_role) -> bool:
+    """Пускать ли к настройкам юзербота. tokens — действующие токены входа, role — роль запроса (g.role),
+    cookie_role — функция, достающая роль из куки.
+
+    Раньше при пустом списке токенов проверка пропускалась целиком, и настройки открывались кому угодно:
+    достаточно было сбоя чтения конфигурации токенов. Теперь без токенов — отказ; исключение только
+    для локальной разработки, явно включённой BOTADMIN_ALLOW_NO_AUTH=1."""
+    if not tokens:
+        return os.environ.get("BOTADMIN_ALLOW_NO_AUTH") == "1"
+    return role == "admin" or cookie_role(tokens) == "admin"
+
+
+def _ub_admin_only():
+    """admin_only для /api/userbot/*, но закрытый при пустом списке токенов.
+
+    Общий сторож хоста без токенов считает каждый запрос владельческим (g.role='admin'), и тогда
+    статус, QR входа и ввод пароля 2FA были бы открыты всем — достаточно убрать гостевой токен
+    или сломать чтение конфигурации. Здесь, как и в настройках, без токенов — отказ,
+    кроме явно включённой локальной разработки (BOTADMIN_ALLOW_NO_AUTH=1)."""
+    if not valid_tokens() and os.environ.get("BOTADMIN_ALLOW_NO_AUTH") != "1":
+        print("юзербот: токены входа не заданы — доступ закрыт "
+              "(для локальной разработки: BOTADMIN_ALLOW_NO_AUTH=1)")
+        return jsonify({"ok": False, "error": "только для владельца", "auth": True}), 401
+    return admin_only()
+
+
 @bp.get("/userbot/settings")
 def userbot_settings_redirect():
     from flask import redirect
@@ -72,7 +98,10 @@ def userbot_settings_page():
 def userbot_settings_api(rest):
     # путь не начинается с /api/, поэтому общий сторож его не проверяет — проверяем здесь
     tokens = valid_tokens()
-    if tokens and getattr(g, "role", None) != "admin" and _role_from_cookie(tokens) != "admin":
+    if not _settings_owner_ok(tokens, getattr(g, "role", None), _role_from_cookie):
+        if not tokens:
+            print("настройки юзербота: токены входа не заданы — доступ закрыт "
+                  "(для локальной разработки: BOTADMIN_ALLOW_NO_AUTH=1)")
         return jsonify({"ok": False, "error": "только для владельца", "auth": True}), 401
     if rest not in _UB_SET_API:
         return jsonify({"ok": False, "error": "нет такого раздела"}), 404
@@ -146,7 +175,7 @@ def userbot_private_api(name, rest):
 
 @bp.get("/api/userbot/status")
 def api_userbot_status():
-    if (r := admin_only()) is not None:
+    if (r := _ub_admin_only()) is not None:
         return r
     st = UB_DATA / "qr_status"
     logf = UB_DATA / "userbot.log"
@@ -186,7 +215,7 @@ def api_userbot_status():
 
 @bp.get("/api/userbot/qr.png")
 def api_userbot_qr():
-    if (r := admin_only()) is not None:
+    if (r := _ub_admin_only()) is not None:
         return r
     f = UB_DATA / "qr.png"
     if not f.exists():
@@ -198,7 +227,7 @@ def api_userbot_qr():
 
 @bp.post("/api/userbot/qr_start")
 def api_userbot_qr_start():
-    if (r := admin_only()) is not None:
+    if (r := _ub_admin_only()) is not None:
         return r
     _sp.run(["pkill", "-f", "userbot_data/qr_login.py"])
     (UB_DATA / "qr.png").unlink(missing_ok=True)
@@ -212,12 +241,13 @@ def api_userbot_qr_start():
 
 @bp.post("/api/userbot/password")
 def api_userbot_password():
-    if (r := admin_only()) is not None:
+    if (r := _ub_admin_only()) is not None:
         return r
     pw = (request.get_json(silent=True) or {}).get("password", "")
     if not pw:
         return fail("пустой пароль")
-    p = _sp.run([UB_PY, "userbot.py", "password", pw], cwd=str(UB_DIR), env=_ub_env(),
+    # Пароль — через stdin, а не аргументом: аргументы любого процесса видны всем в ps.
+    p = _sp.run([UB_PY, "userbot.py", "password", "-"], cwd=str(UB_DIR), env=_ub_env(), input=str(pw) + "\n",
                 capture_output=True, text=True, timeout=60)
     out = (p.stdout + p.stderr).strip().splitlines()
     if p.returncode == 0 and out and out[-1].startswith("ok"):

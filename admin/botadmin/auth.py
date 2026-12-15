@@ -77,8 +77,9 @@ def code(token):
         return _err("Код — это 5 цифр из сообщения Telegram")
     if _running(name):
         return _err("Сначала остановите бота")
-    args = ["sign-in", value] + ([password] if password else [])
-    rc, out = _cli(name, *args)
+    # Пароль 2FA — через stdin («-» вместо него в аргументах): аргументы процесса видны всем в ps.
+    args = ["sign-in", value] + (["-"] if password else [])
+    rc, out = _cli(name, *args, stdin=password + "\n" if password else None)
     if rc != 0:
         if "2FA" in out or "пароль" in out.lower():
             return jsonify({"ok": False, "need_password": True,

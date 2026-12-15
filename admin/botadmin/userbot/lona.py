@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import tempfile
 import time
 import urllib.request
 
@@ -172,6 +173,39 @@ def lona_restart():
 # ---------- очередь моделей, промпты и настройки основного бота ----------
 from ..core import MAIN, _env_read, _env_write   # noqa: E402
 
+# Промпты, очередь моделей, MCP-серверы и инструкции инструментов в git — это умолчания. Правки отсюда
+# пишутся в STATE (state/ в .gitignore) с тем же относительным путём, а бот берёт копию, если она есть
+# (overrides.py в папке бота). Раньше админка переписывала сами файлы из git, рабочая копия становилась
+# «грязной», и deploy/deploy.sh отказывался выкатывать.
+STATE = BOT_DIR / "state"
+
+
+def _effective(default: Path) -> Path:
+    """Файл, который сейчас читает бот: правка из state/, если есть, иначе умолчание из git."""
+    o = STATE / default.relative_to(BOT_DIR)
+    return o if o.exists() else default
+
+
+def _write_atomic(target: Path, text: str) -> None:
+    """Через временный файл с уникальным именем: бот перечитывает промпт по mtime и не должен застать его
+    недописанным, а два сохранения сразу (две вкладки, бот и админка) не должны делить один .tmp."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=target.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp, 0o644)   # mkstemp даёт 0600, а читают правку процессы бота
+        os.replace(tmp, target)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _save(default: Path, text: str) -> None:
+    """Пишет правку файла из git в state/ (тот же относительный путь)."""
+    _write_atomic(STATE / default.relative_to(BOT_DIR), text)
+
+
 CHAIN = BOT_DIR / "lona_providers.json"
 CHAIN_TITLES = {
     "gemini:strong": ("Gemini: сильные", "около 20 ответов в сутки на ключ", "GEMINI_API_KEY"),
@@ -182,6 +216,7 @@ CHAIN_TITLES = {
 }
 CHAIN_DEFAULT = ["gemini:strong", "gemini:lite", "fallback:sambanova", "fallback:nvidia", "fallback:deepseek"]
 TOOL_DOCS = BOT_DIR / "tool_docs"         # полные инструкции инструментов: бот читает их через tool_help
+TOOL_DOCS_AUTO = STATE / "tool_docs_auto"  # инструкции, которых нет в git: их раскладывает сам бот (tools.write_tool_docs)
 PROMPTS = {"main": ("prompt.md", "Системный промпт бота"), "secretary": ("secretary_prompt.md", "Промпт секретаря")}
 # (ключ env, подпись, вид, по умолчанию, наименьшее, наибольшее | варианты)
 SETTINGS = [
@@ -248,21 +283,42 @@ def lona_providers():
         return r
     env = _env_read(MAIN)
     known = _chain_known(env)
+    o = STATE / CHAIN.relative_to(BOT_DIR)
     if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        if body.get("reset"):
+            # «Как в git»: правку убираем, и бот снова берёт очередь из файла в git (вместе с её обновлениями)
+            o.unlink(missing_ok=True)
+            return jsonify({"ok": True})
         chain, seen = [], set()
-        for x in (request.get_json(silent=True) or {}).get("chain") or []:
+        for x in body.get("chain") or []:
             eid = str((x or {}).get("id", ""))
             if eid in known and eid not in seen:
                 seen.add(eid)
                 chain.append({"id": eid, "on": bool(x.get("on"))})
         if not any(x["on"] and known[x["id"]][2] for x in chain):
             return jsonify({"ok": False, "error": "Нужна хотя бы одна включённая модель с ключом — иначе боту нечем отвечать"})
-        CHAIN.write_text(json.dumps({"chain": chain}, ensure_ascii=False, indent=1), encoding="utf-8")
+        if _chain_view(chain, known)[0] == _chain_view(_chain_saved(CHAIN), known)[0]:
+            # Очередь совпала с той, что в git, — правку не держим: тогда изменения очереди в git доходят до бота
+            o.unlink(missing_ok=True)
+        else:
+            _save(CHAIN, json.dumps({"chain": chain}, ensure_ascii=False, indent=1))
         return jsonify({"ok": True})
+    chain, custom = _chain_view(_chain_saved(_effective(CHAIN)), known)
+    return jsonify({"ok": True, "custom": custom, "edited": o.exists(), "chain": [
+        {"id": x["id"], "on": x["on"], "name": known[x["id"]][0], "title": known[x["id"]][1], "ready": known[x["id"]][2]}
+        for x in chain]})
+
+
+def _chain_saved(f: Path):
     try:
-        saved = json.loads(CHAIN.read_text(encoding="utf-8")).get("chain")
+        return json.loads(f.read_text(encoding="utf-8")).get("chain")
     except (OSError, ValueError, AttributeError):
-        saved = None
+        return None
+
+
+def _chain_view(saved, known: dict) -> tuple:
+    """Очередь по моделям, как её увидит бот: (список {id, on}, задана ли она файлом)."""
     custom = isinstance(saved, list)
     chain, have = [], set()
     for x in (saved if custom else [{"id": eid, "on": known[eid][2]} for eid in known]):
@@ -274,9 +330,7 @@ def lona_providers():
                 chain.append({"id": eid, "on": bool(x.get("on"))})
     # новая модель, которой в сохранённой очереди ещё нет: Gemini — в конец включённой (как у бота), прочие — выключенными
     chain += [{"id": eid, "on": eid.startswith("gemini:")} for eid in known if eid not in have]
-    return jsonify({"ok": True, "custom": custom, "chain": [
-        {"id": x["id"], "on": x["on"], "name": known[x["id"]][0], "title": known[x["id"]][1], "ready": known[x["id"]][2]}
-        for x in chain]})
+    return chain, custom
 
 
 @bp.route("/api/lona/prompt", methods=["GET", "POST"])
@@ -284,24 +338,45 @@ def lona_prompt():
     if (r := admin_only()) is not None:
         return r
     name = request.args.get("name", "main")
-    if name.startswith("tool:") and re.fullmatch(r"[a-z_]{2,40}", name[5:]) and (TOOL_DOCS / f"{name[5:]}.md").exists():
-        f, title = TOOL_DOCS / f"{name[5:]}.md", f"Инструкция инструмента {name[5:]}"   # полная инструкция (tool_help)
+    tool = name[5:] if name.startswith("tool:") and re.fullmatch(r"[a-z_]{2,40}", name[5:]) else ""
+    if tool and any((d / f"{tool}.md").exists() for d in (TOOL_DOCS, STATE / "tool_docs", TOOL_DOCS_AUTO)):
+        # Умолчание — файл из git, а для инструмента без него — копия, которую разложил бот
+        f = TOOL_DOCS / f"{tool}.md"
+        base = f if f.exists() else TOOL_DOCS_AUTO / f.name
+        title = f"Инструкция инструмента {tool}"   # полная инструкция (tool_help)
     elif name in PROMPTS:
-        f, title = BOT_DIR / PROMPTS[name][0], PROMPTS[name][1]
+        f = base = BOT_DIR / PROMPTS[name][0]
+        title = PROMPTS[name][1]
     else:
         return jsonify({"ok": False, "error": "нет такого текста"}), 404
+    cur = _effective(f)
+    if cur == f:
+        cur = base
+    o = STATE / f.relative_to(BOT_DIR)
     if request.method == "POST":
-        text = str((request.get_json(silent=True) or {}).get("text", "")).replace("\r\n", "\n").strip()
+        body = request.get_json(silent=True) or {}
+        if body.get("reset"):
+            # «Как в git»: прежний текст остаётся в .bak-admin, а бот снова читает умолчание
+            if o.exists():
+                _write_atomic(o.with_name(o.name + ".bak-admin"), o.read_text(encoding="utf-8"))
+                o.unlink()
+            return jsonify({"ok": True})
+        text = str(body.get("text", "")).replace("\r\n", "\n").strip()
         if len(text) < 50:
             return jsonify({"ok": False, "error": "Промпт слишком короткий — похоже на ошибку, не сохраняю"})
         if len(text) > 40000:
             return jsonify({"ok": False, "error": "Промпт длиннее 40 000 знаков"})
-        if f.exists():   # прежняя версия остаётся рядом: откатить можно вручную
-            f.with_name(f.name + ".bak-admin").write_text(f.read_text(encoding="utf-8"), encoding="utf-8")
-        f.write_text(text + "\n", encoding="utf-8")
+        if cur.exists():   # прежняя версия остаётся рядом с правкой: откатить можно вручную
+            _write_atomic(o.with_name(o.name + ".bak-admin"), cur.read_text(encoding="utf-8"))
+        if base.exists() and base.read_text(encoding="utf-8").strip() == text:
+            # Вернули текст как в умолчании — правку убираем: тогда новые версии из git снова доходят до бота
+            o.unlink(missing_ok=True)
+        else:
+            _save(f, text + "\n")
         return jsonify({"ok": True, "size": len(text)})
-    return jsonify({"ok": True, "title": title, "text": f.read_text(encoding="utf-8") if f.exists() else "",
-                    "tools": sorted(x.stem for x in TOOL_DOCS.glob("*.md"))})
+    tools = {x.stem for d in (TOOL_DOCS, STATE / "tool_docs", TOOL_DOCS_AUTO) for x in d.glob("*.md")}
+    return jsonify({"ok": True, "title": title, "text": cur.read_text(encoding="utf-8") if cur.exists() else "",
+                    "custom": cur != base, "tools": sorted(tools)})
 
 
 @bp.route("/api/lona/settings", methods=["GET", "POST"])
@@ -336,6 +411,9 @@ def lona_settings():
 # ---------- внешние инструменты (MCP-серверы): какие подключены ----------
 MCP_SERVERS = BOT_DIR / "mcp_servers.json"
 MCP_CACHE = BOT_DIR / "mcp_tools_cache.json"
+# Щелчок вкл/выкл запоминается разницей {имя: on} поверх списка из git (как читает mcp_hub.servers),
+# а не копией всего списка: новые серверы и исправленные адреса из git продолжают доходить до бота.
+MCP_ON = STATE / "mcp_servers_on.json"
 
 
 @bp.route("/api/lona/mcp", methods=["GET", "POST"])
@@ -343,16 +421,32 @@ def lona_mcp():
     if (r := admin_only()) is not None:
         return r
     try:
-        items = json.loads(MCP_SERVERS.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        items = json.loads(_effective(MCP_SERVERS).read_text(encoding="utf-8"))
+        items = [s for s in items if isinstance(s, dict)]
+    except (OSError, ValueError, TypeError):
         items = []
+    try:
+        on = json.loads(MCP_ON.read_text(encoding="utf-8"))
+        on = {str(k): bool(v) for k, v in on.items()} if isinstance(on, dict) else {}
+    except (OSError, ValueError, AttributeError):
+        on = {}
+    full = STATE / MCP_SERVERS.relative_to(BOT_DIR)   # полная копия, перенесённая вручную при переходе на state/
     if request.method == "POST":
         body = request.get_json(silent=True) or {}
+        if body.get("reset"):
+            MCP_ON.unlink(missing_ok=True)
+            full.unlink(missing_ok=True)
+            MCP_CACHE.unlink(missing_ok=True)
+            return jsonify({"ok": True})
         hit = next((s for s in items if s.get("name") == body.get("name")), None)
         if not hit:
             return jsonify({"ok": False, "error": "нет такого источника"}), 404
-        hit["on"] = bool(body.get("on"))
-        MCP_SERVERS.write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
+        on[hit["name"]] = bool(body.get("on"))
+        on = {k: v for k, v in on.items() if any(s.get("name") == k and bool(s.get("on")) != v for s in items)}
+        if on:
+            _write_atomic(MCP_ON, json.dumps(on, ensure_ascii=False, indent=1))
+        else:
+            MCP_ON.unlink(missing_ok=True)   # всё как в списке — правку не держим
         MCP_CACHE.unlink(missing_ok=True)   # бот соберёт список инструментов заново при первом обращении
         return jsonify({"ok": True})
     try:
@@ -362,6 +456,6 @@ def lona_mcp():
     names: dict = {}
     for t in cache.get("tools") or []:
         names.setdefault(t.get("server"), []).append(t.get("name"))
-    return jsonify({"ok": True, "checked": cache.get("ts", 0), "servers": [
-        {"name": s.get("name"), "title": s.get("title") or s.get("name"), "on": bool(s.get("on")),
+    return jsonify({"ok": True, "checked": cache.get("ts", 0), "edited": bool(on) or full.exists(), "servers": [
+        {"name": s.get("name"), "title": s.get("title") or s.get("name"), "on": on.get(s.get("name"), bool(s.get("on"))),
          "tools": names.get(s.get("name"), [])} for s in items]})

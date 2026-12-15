@@ -112,6 +112,7 @@ input[type=text]{background:var(--surface-2);color:var(--ink);border:1px solid v
     <p class="hint">Бот идёт по списку сверху вниз и берёт первую модель, которая ответила. Перетащите строку за «⠿», чтобы поменять порядок; снимите галочку, чтобы модель не использовалась. Сохраняется сразу, перезапуск не нужен.</p>
     <div id="prov-list"></div>
     <p id="prov-note" class="hint"></p>
+    <div id="prov-edited" class="actions" hidden></div>
   </section>
 
   <section class="card">
@@ -119,6 +120,7 @@ input[type=text]{background:var(--surface-2);color:var(--ink);border:1px solid v
     <p class="hint">Источники, из которых бот сам подбирает инструмент под задачу. В системный промпт они не загружаются: бот ищет нужный и получает его описание только тогда, когда он понадобился.</p>
     <div id="mcp-list"></div>
     <p id="mcp-note" class="hint"></p>
+    <div id="mcp-edited" class="actions" hidden></div>
   </section>
 
   <section class="card">
@@ -129,6 +131,7 @@ input[type=text]{background:var(--surface-2);color:var(--ink);border:1px solid v
     </div>
     <textarea id="p-text" spellcheck="false" aria-label="Текст промпта"></textarea>
     <div class="actions" style="margin-top:10px"><button id="b-prompt">Сохранить промпт</button><span id="p-msg" class="msg"></span></div>
+    <div id="p-edited" class="actions" style="margin-top:10px" hidden></div>
     <p class="hint">В системный промпт идут только короткие описания инструментов; полную инструкцию бот читает сам, когда она ему нужна. Бот подхватывает новый текст со следующего ответа, перезапуск не нужен. Прежняя версия остаётся на сервере рядом с файлом.</p>
   </section>
 
@@ -228,11 +231,23 @@ $('b-restart').onclick = async e => {
   say(d.ok ? 'Бот перезапущен' : (d.error || 'Не получилось'), !d.ok); setTimeout(load, 2500);
 };
 $('b-log').onclick = async e => { e.target.disabled = true; const d = await api('log'); e.target.disabled = false; $('log').textContent = d.ok ? d.lines.join('\n') : (d.error || 'Журнал не загрузился'); $('log').scrollTop = $('log').scrollHeight; };
+// Правка из админки заслоняет файл из git: его обновления до бота не доходят, пока правку не убрать. Показываем это.
+function edited(id, on, path, reload) {
+  const box = $(id); box.hidden = !on; if (!on) { box.replaceChildren(); return; }
+  const b = el('button', 'ghost', 'Вернуть как в git');
+  b.onclick = async () => {
+    if (!confirm('Убрать правку из админки и вернуться к версии из git?')) return;
+    b.disabled = true; const r = await api(path, { reset: true }); b.disabled = false;
+    say(r.ok ? 'Вернули версию из git' : (r.error || 'Не получилось'), !r.ok); reload();
+  };
+  box.replaceChildren(el('span', 'hint', 'Изменено в админке: обновления этого из git до бота не доходят.'), b);
+}
 // ---------- модели: порядок и вкл/выкл ----------
 let chain = [];
 async function saveChain() {
   const d = await api('providers', { chain: chain.map(x => ({ id: x.id, on: x.on })) });
-  if (d.ok) say('Порядок моделей сохранён'); else { say(d.error || 'Не сохранилось', true); loadChain(); }
+  if (d.ok) say('Порядок моделей сохранён'); else say(d.error || 'Не сохранилось', true);
+  loadChain();
 }
 function drawChain() {
   let n = 0;
@@ -262,12 +277,13 @@ function drawChain() {
   }));
   $('prov-note').textContent = n ? 'Сейчас по порядку используются модели с номерами 1–' + n + '.' : 'Не включена ни одна модель с ключом.';
 }
-async function loadChain() { const d = await api('providers'); if (d.ok) { chain = d.chain; drawChain(); } }
+async function loadChain() { const d = await api('providers'); if (d.ok) { chain = d.chain; drawChain(); edited('prov-edited', d.edited, 'providers', loadChain); } }
 // ---------- промпты ----------
 async function loadPrompt() {
   const d = await api('prompt?name=' + $('p-name').value);
   if (!d.ok) return;
   $('p-text').value = d.text; $('p-size').textContent = d.text.length + ' знаков'; $('p-msg').textContent = '';
+  edited('p-edited', d.custom, 'prompt?name=' + $('p-name').value, loadPrompt);
   if (d.tools && !$('p-name').querySelector('optgroup')) {
     const g = document.createElement('optgroup'); g.label = 'Инструкции инструментов';
     d.tools.forEach(t => { const o = el('option', '', t); o.value = 'tool:' + t; g.append(o); });
@@ -279,7 +295,7 @@ $('p-text').oninput = () => { $('p-size').textContent = $('p-text').value.length
 $('b-prompt').onclick = async e => {
   e.target.disabled = true; const d = await api('prompt?name=' + $('p-name').value, { text: $('p-text').value }); e.target.disabled = false;
   $('p-msg').textContent = d.ok ? 'Сохранено, ' + d.size + ' знаков' : (d.error || 'Не сохранилось'); $('p-msg').className = 'msg ' + (d.ok ? 'ok' : 'err');
-  if (d.ok) $('p-size').textContent = d.size + ' знаков';
+  if (d.ok) { $('p-size').textContent = d.size + ' знаков'; const t = await api('prompt?name=' + $('p-name').value); if (t.ok) edited('p-edited', t.custom, 'prompt?name=' + $('p-name').value, loadPrompt); }
 };
 // ---------- настройки ----------
 let fields = [];
@@ -313,6 +329,7 @@ async function loadMcp() {
     row.append(cb, t); return row;
   }));
   $('mcp-note').textContent = total ? 'Всего доступно внешних инструментов: ' + total + '.' : '';
+  edited('mcp-edited', d.edited, 'mcp', loadMcp);
 }
 load(); loadChain(); loadPrompt(); loadSettings(); loadMcp();
 </script>

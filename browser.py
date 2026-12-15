@@ -6,18 +6,36 @@ Chromium, ждём отрисовки и забираем итоговый те�
 
 Браузер запускается один раз на весь процесс и переиспользуется: холодный
 старт Chromium стоит пару секунд, и платить их на каждой странице незачем.
+
+Chromium открывает чужие ссылки, а его песочница от root не работает (--no-sandbox). Поэтому
+на сервере он живёт не в процессе бота, а в отдельной временной службе systemd от пользователя
+SANDBOX_USER: без доступа к .env, сессиям Telegram и базам, с потолком памяти. Там работает
+сервер Playwright (run-server), бот подключается к нему по WebSocket — страницы, поиск, ссылки
+и фильтр запросов (_route_guard) работают как прежде. Нет пользователя или systemd — запускаем
+как раньше, с предупреждением в логе.
 """
 import asyncio
+import json
 import logging
+import os
+import secrets
+import shutil
+import socket
+import subprocess
+from pathlib import Path
 
 from config import (
     BROWSER_ENGINE,
+    BROWSER_MAX_TABS,
+    BROWSER_ISOLATED,
+    BROWSER_MEMORY_MAX,
     BROWSER_TIMEOUT_SECONDS,
     BROWSER_WAIT_MS,
     CHALLENGE_WAIT_MS,
     DNS_OVER_HTTPS,
 )
 
+import lowpriv
 import netguard
 
 log = logging.getLogger(__name__)
@@ -35,6 +53,35 @@ async def _route_guard(route) -> None:
             await route.continue_()
     except Exception:  # noqa: BLE001 — страница уже закрыта
         pass
+
+
+async def _ws_guard(ws) -> None:
+    """WebSocket идёт мимо page.route — проверяем его отдельно. Основная защита всё равно в SOCKS-прокси
+    (он видит и WebSocket), а эта нужна, если прокси не поднялся."""
+    try:
+        if not _is_blocked(ws.url) and await netguard.aurl_public(ws.url):
+            ws.connect_to_server()
+        else:
+            await ws.close()
+    except Exception:  # noqa: BLE001 — страница уже закрыта
+        pass
+
+
+async def _new_context(browser):
+    """Отдельный контекст на страницу: свои куки и хранилище, ничего не течёт между сайтами.
+
+    User-Agent обычный и под движок — многие сайты отдают headless заглушку, а Chrome-овский UA на движке
+    Firefox сам по себе признак подделки. Service worker запрещены: их запросы page.route не видит,
+    а для чтения текста они не нужны.
+    """
+    context = await browser.new_context(
+        user_agent=_USER_AGENTS.get(BROWSER_ENGINE),
+        viewport={"width": 1366, "height": 900},
+        locale="ru-RU",
+        service_workers="block",
+    )
+    await context.route_web_socket(lambda _url: True, _ws_guard)
+    return context
 
 # Заголовки страниц-заглушек, которые показывают защиты вроде Cloudflare,
 # пока проверяют браузер. Настоящий контент появляется через несколько секунд.
@@ -87,7 +134,172 @@ _CHALLENGE_MARKERS = (
 
 _playwright = None
 _browser = None
+_proxy = None   # SOCKS-прокси netguard: через него браузер ходит в сеть
 _lock = asyncio.Lock()
+# Сколько страниц открыто одновременно. Каждая вкладка Chromium — сотни мегабайт, и без предела
+# пачка сообщений со ссылками открывала их десятками разом. Остальные запросы ждут своей очереди.
+_tabs = asyncio.Semaphore(BROWSER_MAX_TABS)
+
+
+async def _proxy_settings() -> dict | None:
+    """Поднимает прокси один раз на процесс. Не поднялся — браузер работает как раньше, без закрепления адреса."""
+    global _proxy
+    if _proxy is None:
+        try:
+            _proxy = await netguard.start_socks_proxy()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SOCKS-прокси netguard не поднялся (%s): браузер пойдёт напрямую, "
+                        "и защита от DNS rebinding держится только на проверке имени", exc)
+            return None
+    port = _proxy.sockets[0].getsockname()[1]
+    return {"server": f"socks5://127.0.0.1:{port}"}
+_server_unit: str | None = None       # служба с сервером Playwright, если браузер вынесен из процесса бота
+_server_endpoint: str | None = None
+SERVER_START_SECONDS = 25             # сколько ждём, пока служба поднимется и запустит браузер
+# Где лежит секретный путь сервера до запуска службы. Не /tmp: у службы бота он свой (PrivateTmp),
+# а systemd, который передаёт файл службе браузера (LoadCredential), видит только общий.
+SECRET_DIR = Path(os.getenv("BROWSER_SECRET_DIR", "/run"))
+# Запуск run-server так, чтобы секретный путь не попал в командную строку: /proc/<pid>/cmdline читает
+# любой процесс на сервере. Путь берём из учётных данных службы (их видит только её пользователь).
+# Без «$» и «%»: systemd подставил бы туда переменные.
+_SERVER_JS = ('const fs=require("fs");'
+              'const p=fs.readFileSync(process.env.CREDENTIALS_DIRECTORY+"/wspath","utf8").trim();'
+              'process.argv.push("--path",p);require(process.argv[1]);')
+
+
+def _own_unit() -> str | None:
+    """Служба, в которой работает сам бот (по /proc/self/cgroup): браузер привязываем к ней (BindsTo),
+    чтобы после падения или остановки бота он не остался висеть в памяти."""
+    try:
+        last = Path("/proc/self/cgroup").read_text().strip().splitlines()[-1].rsplit("/", 1)[-1]
+    except (OSError, IndexError):
+        return None
+    return last if last.endswith(".service") else None
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _secret_file(unit: str) -> Path:
+    return SECRET_DIR / f"{unit}.wspath"
+
+
+def _write_secret(unit: str, path: str) -> Path:
+    """Секретный путь — в файл root с правами 0600: его прочтёт systemd и отдаст службе (LoadCredential)."""
+    f = _secret_file(unit)
+    f.unlink(missing_ok=True)
+    fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "w") as out:
+        out.write(path)
+    return f
+
+
+def _server_argv(unit: str, port: int, secret: Path) -> list[str]:
+    """systemd-run для сервера Playwright — так же, как гостевой браузер админки (admin/botadmin/browser.py):
+    файлы ботов скрыты (/opt и домашние папки подменены пустыми), видны только драйвер Playwright
+    и сами браузеры, только для чтения."""
+    import playwright
+    driver = Path(playwright.__file__).parent / "driver"
+    browsers = os.getenv("PLAYWRIGHT_BROWSERS_PATH") or str(Path.home() / ".cache" / "ms-playwright")
+    argv = [
+        "systemd-run", f"--unit={unit}", "--collect", "-q",
+        "-p", f"User={lowpriv.SANDBOX_USER}", "-p", "PrivateTmp=yes", "-p", "ProtectSystem=strict",
+        "-p", "ProtectHome=tmpfs", "-p", "NoNewPrivileges=yes", "-p", "PrivateDevices=yes",
+        "-p", "ProtectKernelTunables=yes", "-p", "ProtectKernelModules=yes", "-p", "ProtectControlGroups=yes",
+        "-p", "RestrictSUIDSGID=yes", "-p", "TemporaryFileSystem=/opt:ro",
+        "-p", f"BindReadOnlyPaths={driver}:/opt/pwdriver", "-p", f"BindReadOnlyPaths={browsers}:/opt/pw",
+        "-p", f"MemoryMax={BROWSER_MEMORY_MAX}", "-p", "CPUQuota=150%", "-p", "TasksMax=512",
+        "-E", "PLAYWRIGHT_BROWSERS_PATH=/opt/pw", "-E", "HOME=/tmp",
+        "-p", f"LoadCredential=wspath:{secret}",
+    ]
+    own = _own_unit()
+    if own:
+        argv += ["-p", f"BindsTo={own}", "-p", f"After={own}"]
+    # --unsafe — чтобы сервер принял наши ключи запуска Chromium (args); подключиться может лишь тот,
+    # кто знает случайный путь (его нет ни в командной строке, ни в окружении — см. _SERVER_JS),
+    # а запущенное всё равно остаётся внутри этой же службы.
+    # Через /usr/bin/env: systemd проверяет путь к программе ещё до монтирования, а /opt/pwdriver появляется
+    # только внутри службы — прямой путь к node он отвергал («Failed to find executable»).
+    return argv + ["/usr/bin/env", "/opt/pwdriver/node", "-e", _SERVER_JS, "/opt/pwdriver/package/cli.js", "run-server",
+                   "--host", "127.0.0.1", "--port", str(port), "--unsafe"]
+
+
+def _unit_active(unit: str | None) -> bool:
+    if not unit:
+        return False
+    try:
+        return subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True,
+                              timeout=10).stdout.strip() == "active"
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _stop_unit(unit: str | None) -> None:
+    if unit:
+        try:
+            subprocess.run(["systemctl", "stop", unit], capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            _secret_file(unit).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _isolation_ready() -> bool:
+    """Можно ли вынести браузер в отдельную службу. Нет — работаем как раньше и говорим об этом в логе."""
+    if not BROWSER_ISOLATED:
+        return False
+    if lowpriv.account() is None:
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            log.warning("Браузер запускается от root: нет пользователя %s (см. SANDBOX_USER)", lowpriv.SANDBOX_USER)
+        return False
+    if not shutil.which("systemd-run"):
+        log.warning("Браузер запускается от root: нет systemd-run")
+        return False
+    return True
+
+
+async def _connect_isolated(engine, launch_options: dict):
+    """Подключается к браузеру в отдельной службе, при необходимости поднимая её. None — не вышло."""
+    global _server_unit, _server_endpoint
+    if not await asyncio.to_thread(_unit_active, _server_unit):
+        await asyncio.to_thread(_stop_unit, _server_unit)
+        unit = f"lona-browser-{os.getpid()}"
+        port, path = _free_port(), "/" + secrets.token_urlsafe(24)
+        await asyncio.to_thread(subprocess.run, ["systemctl", "reset-failed", unit], capture_output=True, timeout=10)
+        try:
+            secret = _write_secret(unit, path)
+            p = await asyncio.to_thread(subprocess.run, _server_argv(unit, port, secret), capture_output=True,
+                                        text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log.warning("Служба браузера не запустилась: %s", exc)
+            return None
+        if p.returncode != 0:
+            log.warning("Служба браузера не запустилась: %s", (p.stderr or "").strip()[-200:])
+            await asyncio.to_thread(_stop_unit, unit)   # и секретный файл заодно
+            return None
+        _server_unit, _server_endpoint = unit, f"ws://127.0.0.1:{port}{path}"
+        log.info("Браузер вынесен в службу %s (пользователь %s)", unit, lowpriv.SANDBOX_USER)
+    headers = {"x-playwright-launch-options": json.dumps(launch_options)}
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + SERVER_START_SECONDS
+    while True:
+        # Каждой попытке — только остаток общего срока: иначе зависшая попытка и повтор держали бы _lock
+        # (а с ним все страницы и поиски) вдвое дольше.
+        left = max(1.0, deadline - loop.time())
+        try:
+            return await engine.connect(_server_endpoint, headers=headers, timeout=left * 1000)
+        except Exception as exc:  # noqa: BLE001 — служба ещё поднимается
+            if loop.time() > deadline or not await asyncio.to_thread(_unit_active, _server_unit):
+                log.warning("Не подключился к браузеру в службе %s: %s", _server_unit, str(exc)[:150])
+                await asyncio.to_thread(_stop_unit, _server_unit)
+                _server_unit = _server_endpoint = None
+                return None
+            await asyncio.sleep(0.5)
 
 
 async def _get_browser():
@@ -125,7 +337,22 @@ async def _get_browser():
                 ]
                 log.info("DNS с фильтрацией: %s", DNS_OVER_HTTPS)
             kwargs["args"] = args
-        _browser = await engine.launch(**kwargs)
+        # Всё сетевое браузера — через прокси netguard: он сам разрешает имя, проверяет адрес и соединяется
+        # с ним же. Так закрыты и DNS rebinding, и WebSocket/service worker, которых page.route не видит.
+        proxy = await _proxy_settings()
+        if proxy:
+            kwargs["proxy"] = proxy
+            if BROWSER_ENGINE == "chromium":
+                # WebRTC шлёт UDP мимо прокси — пусть идёт только через него (по TCP) или не идёт вовсе.
+                kwargs["args"] = kwargs.get("args", []) + ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]
+        _browser = None
+        isolated = _isolation_ready()
+        if isolated:
+            _browser = await _connect_isolated(engine, {**kwargs, "headless": True})
+        if _browser is None:
+            if isolated:
+                log.warning("Браузер запускается прямо в процессе бота (от root) — служба не поднялась")
+            _browser = await engine.launch(**kwargs)
         return _browser
 
 
@@ -135,17 +362,18 @@ async def render(url: str) -> tuple[str, str]:
     Бросает исключение, если страница не открылась — вызывающий код решает,
     показывать ли пользователю ошибку или откатиться на обычный HTTP.
     """
+    async with _tabs:
+        return await _render(url)
+
+
+async def _render(url: str) -> tuple[str, str]:
     browser = await _get_browser()
 
     # Отдельный контекст на страницу: свои куки и хранилище, ничего не течёт
     # между сайтами. User-Agent обычный — многие сайты отдают headless заглушку.
     # User-Agent должен соответствовать движку: Chrome-овский UA на движке
     # Firefox — сам по себе признак подделки, сайты это проверяют.
-    context = await browser.new_context(
-        user_agent=_USER_AGENTS.get(BROWSER_ENGINE),
-        viewport={"width": 1366, "height": 900},
-        locale="ru-RU",
-    )
+    context = await _new_context(browser)
     try:
         page = await context.new_page()
 
@@ -254,17 +482,18 @@ async def search(query: str, limit: int = 10) -> list[dict]:
     и не индексирует сайты на JavaScript. Браузер видят как живого человека,
     поэтому выдача приходит полная.
     """
+    async with _tabs:
+        return await _search(query, limit)
+
+
+async def _search(query: str, limit: int) -> list[dict]:
     from urllib.parse import quote
 
     browser = await _get_browser()
     best: list[dict] = []  # лучшая скудная выдача на случай, если все слабы
 
     for name, template, selector in _SEARCH_ENGINES:
-        context = await browser.new_context(
-            user_agent=_USER_AGENTS.get(BROWSER_ENGINE),
-            viewport={"width": 1366, "height": 900},
-            locale="ru-RU",
-        )
+        context = await _new_context(browser)
         try:
             page = await context.new_page()
             await page.goto(
@@ -317,12 +546,13 @@ async def links(url: str, contains: str = "", limit: int = 200) -> list[dict]:
     Нужен, чтобы не угадывать адреса: у многих сайтов в ссылке зашиты
     том, идентификатор или slug, которые по номеру главы не вычислить.
     """
+    async with _tabs:
+        return await _links(url, contains, limit)
+
+
+async def _links(url: str, contains: str, limit: int) -> list[dict]:
     browser = await _get_browser()
-    context = await browser.new_context(
-        user_agent=_USER_AGENTS.get(BROWSER_ENGINE),
-        viewport={"width": 1366, "height": 900},
-        locale="ru-RU",
-    )
+    context = await _new_context(browser)
     try:
         page = await context.new_page()
         # Реклама и трекеры не нужны и здесь: без них оглавление
@@ -347,10 +577,16 @@ async def links(url: str, contains: str = "", limit: int = 200) -> list[dict]:
 
 async def shutdown() -> None:
     """Закрывает браузер при остановке бота."""
-    global _browser, _playwright
+    global _browser, _playwright, _proxy, _server_unit, _server_endpoint
     if _browser is not None:
         await _browser.close()
         _browser = None
     if _playwright is not None:
         await _playwright.stop()
         _playwright = None
+    if _proxy is not None:
+        _proxy.close()
+        _proxy = None
+    if _server_unit:
+        await asyncio.to_thread(_stop_unit, _server_unit)
+        _server_unit = _server_endpoint = None

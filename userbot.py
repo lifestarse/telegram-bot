@@ -16,7 +16,7 @@
 
 Команды:
     python userbot.py send-code              — прислать код входа в Telegram
-    python userbot.py sign-in КОД [ПАРОЛЬ2FA] — войти
+    python userbot.py sign-in КОД [-]        — войти; «-» — облачный пароль (2FA) из stdin
     python userbot.py history                — только скачать историю
     python userbot.py run                    — вступить, скачать историю и общаться
 """
@@ -56,10 +56,12 @@ load_dotenv(os.getenv("BOT_ENV_FILE") or BASE / ".env")  # BOT_ENV_FILE — на
 
 import gemini_client  # noqa: E402 — после load_dotenv: читает ключи из окружения
 import ocr_local  # noqa: E402
+import lowpriv  # noqa: E402 — ffmpeg/ffprobe на чужих файлах: без прав root и с лимитами
 import ubdb  # noqa: E402 — история, люди и кэши в SQLite
 import ubvec  # noqa: E402 — поиск по смыслу (векторы)
 import ublore  # noqa: E402 — справочник по книге для чата про неё
 import modstaff  # noqa: E402 — должностные лица чата по сообщениям Iris
+import safefile  # noqa: E402 — запись style_/rules_*.json под общей с админкой блокировкой
 import wipe  # noqa: E402 — очистка аккаунта по просьбе из админки
 from config import MODELS, OWNER_IDS, WEAK_MODELS  # noqa: E402
 
@@ -1018,9 +1020,16 @@ VIDEO_DECLARATION = {
 
 async def _probe_media(path: str) -> tuple[float, int, int]:
     """(длительность, ширина, высота) файла; нули, если не определилось."""
-    p = await asyncio.to_thread(subprocess.run, [
-        "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration",
-        "-of", "json", path], capture_output=True, timeout=30)
+    # Файл из run_python — по сути чужой: ffprobe без прав root (lowpriv), поэтому читает копию
+    # в своей рабочей папке — в папку файлов бота ему хода нет.
+    with lowpriv.workdir(prefix="probe_") as tmp:
+        try:
+            src = str(lowpriv.stage(path, tmp, "media"))
+        except OSError:
+            return 0.0, 0, 0
+        p = await asyncio.to_thread(subprocess.run, lowpriv.cmd([
+            "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration",
+            "-of", "json", src], wd=tmp, cpu=20), capture_output=True, timeout=30)
     try:
         d = json.loads(p.stdout.decode() or "{}")
         st = (d.get("streams") or [{}])[0]
@@ -1053,31 +1062,41 @@ async def video_with_sound(video: str, voice_text: str = "", audio: str = "", vo
     if not voice_path and not a:
         return "Нужен звук: передай voice_text (закадровый голос) и/или audio (WAV из run_python)."
     out = tools.FILES_DIR / f"{time.time_ns()}_{Path(v['name']).stem}.mp4"
+    # Анимация и звук из run_python — по сути чужие файлы: ffmpeg работает с ними без прав root (lowpriv),
+    # поэтому копируем их в его рабочую папку, а готовое видео забираем оттуда.
+    wd = lowpriv.workdir(prefix="mix_")
+    tmp = Path(wd.name)
+    ext = lambda f: re.sub(r"[^.A-Za-z0-9]", "", Path(f["name"]).suffix)[:8]  # noqa: E731 — по нему ffmpeg узнаёт формат
     try:
-        vdur, _w, _h = await _probe_media(str(v["path"]))
-        adur = max([(await _probe_media(x))[0] for x in filter(None, [voice_path, str(a["path"]) if a else None])] or [0])
+        vsrc = str(lowpriv.stage(v["path"], tmp, "video" + ext(v)))
+        voice_src = str(lowpriv.stage(voice_path, tmp, "voice.ogg")) if voice_path else None
+        asrc = str(lowpriv.stage(a["path"], tmp, "audio" + ext(a))) if a else None
+        res = tmp / "out.mp4"
+        vdur, _w, _h = await _probe_media(vsrc)
+        adur = max([(await _probe_media(x))[0] for x in filter(None, [voice_src, asrc])] or [0])
         total = min(max(vdur, adur + 0.5, 3), 180)
-        cmd = ["ffmpeg", "-v", "error", "-y", "-stream_loop", "-1", "-i", str(v["path"])]
+        cmd = ["ffmpeg", "-v", "error", "-y", "-stream_loop", "-1", "-i", vsrc]
         n = 1
         mix = []
         if voice_path:
-            cmd += ["-i", voice_path]
+            cmd += ["-i", voice_src]
             mix.append(f"[{n}:a]volume=1.0[a{n}]")
             n += 1
         if a:
-            cmd += ["-i", str(a["path"])]
+            cmd += ["-i", asrc]
             mix.append(f"[{n}:a]volume={'0.35' if voice_path else '1.0'}[a{n}]")
             n += 1
         labels = "".join(f"[a{i}]" for i in range(1, n))
         fc = ("[0:v]fps=25,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p[v];" + ";".join(mix) + ";"
               + (f"{labels}amix=inputs={n - 1}:duration=longest:normalize=0[a]" if n > 2 else f"{labels}anull[a]"))
         cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "[a]", "-t", f"{total:.2f}", "-c:v", "libx264", "-preset",
-                "veryfast", "-crf", "26", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)]
-        p = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, timeout=240)
-        if p.returncode != 0 or not out.exists() or out.stat().st_size < 1000:
+                "veryfast", "-crf", "26", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(res)]
+        p = await asyncio.to_thread(subprocess.run, lowpriv.cmd(cmd, wd=tmp, cpu=400), capture_output=True, timeout=240)
+        if p.returncode != 0 or not lowpriv.collect(res, out) or out.stat().st_size < 1000:
             out.unlink(missing_ok=True)
             return "Склеить видео не получилось: " + p.stderr.decode("utf-8", "replace")[-300:]
     finally:
+        wd.cleanup()
         if voice_path:
             Path(voice_path).unlink(missing_ok=True)
     # исходники (гифка, wav) в чат не шлём — только готовое видео
@@ -1670,10 +1689,13 @@ async def mod_video(msg) -> tuple[bytes, str, float, float] | None:
 MOD_VIDEO_FRAMES = int(os.getenv("USERBOT_MOD_VIDEO_FRAMES", "6"))  # кадров на проверку, если ролик отклонён целиком
 
 
-async def _run_quiet(*cmd: str, timeout: float = 20) -> bytes:
-    """Запуск ffmpeg/ffprobe: stdout или b"" при ошибке и таймауте (процесс при этом добиваем)."""
+async def _run_quiet(*cmd: str, wd, timeout: float = 20) -> bytes:
+    """Запуск ffmpeg/ffprobe над файлами в рабочей папке wd: stdout или b"" при ошибке и таймауте
+    (процесс при этом добиваем — вместе со всем, что он успел запустить, см. lowpriv.cmd)."""
     try:
-        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
+        # Ролик чужой — без прав root и с лимитами (lowpriv); его файлы — в lowpriv.workdir().
+        proc = await asyncio.create_subprocess_exec(*lowpriv.cmd(list(cmd), wd=wd, cpu=int(timeout) + 10),
+                                                    stdout=asyncio.subprocess.PIPE,
                                                     stderr=asyncio.subprocess.DEVNULL)
     except OSError:
         return b""
@@ -1688,23 +1710,23 @@ async def _run_quiet(*cmd: str, timeout: float = 20) -> bytes:
 
 async def mod_video_frames(video: bytes, duration: float = 0, n: int = 0) -> list[bytes]:
     """n кадров ролика в JPEG — из середин n равных отрезков от начала до конца. Пусто — не вышло."""
-    import tempfile
     n = n or MOD_VIDEO_FRAMES
-    with tempfile.TemporaryDirectory(dir=DATA) as tmp:
-        src = Path(tmp) / "clip"
-        src.write_bytes(video)
+    # Не в DATA: ffmpeg работает от SANDBOX_USER, и в папку бота ему не пройти.
+    with lowpriv.workdir(prefix="mod_") as tmp:
+        src = lowpriv.stage(video, tmp, "clip")
         try:
             duration = float((await _run_quiet("ffprobe", "-v", "error", "-show_entries", "format=duration",
-                                               "-of", "csv=p=0", str(src))).strip() or 0) or duration
+                                               "-of", "csv=p=0", str(src), wd=tmp)).strip() or 0) or duration
         except ValueError:
             pass
         frames = []
         for i in range(n if duration > 0 else 1):
             dst = Path(tmp) / f"f{i}.jpg"
             await _run_quiet("ffmpeg", "-loglevel", "error", "-y", "-ss", f"{duration * (i + 0.5) / n:.2f}",
-                             "-i", str(src), "-frames:v", "1", "-vf", "scale=640:-2", str(dst))
-            if dst.exists() and dst.stat().st_size:
-                frames.append(dst.read_bytes())
+                             "-i", str(src), "-frames:v", "1", "-vf", "scale=640:-2", str(dst), wd=tmp)
+            frame = lowpriv.read_out(dst)   # не по ссылке — см. read_out
+            if frame:
+                frames.append(frame)
         return frames
 
 
@@ -1776,16 +1798,31 @@ def rules_load(chat: str) -> list[dict]:
 
 
 def rules_save(chat: str, rules: list[dict]) -> None:
-    (DATA / f"rules_{chat}.json").write_text(json.dumps(rules[-RULES_MAX:], ensure_ascii=False, indent=1), encoding="utf-8")
+    # Атомарно и под общей с админкой блокировкой: правила там тоже правят.
+    f = DATA / f"rules_{chat}.json"
+    with safefile.locked(f):
+        safefile.write_json(f, rules[-RULES_MAX:], indent=1)
 
 
 def rules_add(chat: str, text: str, by: str) -> bool:
     text = re.sub(r"\s+", " ", text).strip()[:400]
-    rules = rules_load(chat)
-    if not text or any(r["text"].lower() == text.lower() for r in rules):
+    if not text:
         return False
-    rules.append({"text": text, "by": by, "ts": int(time.time())})
-    rules_save(chat, rules)
+
+    def add(rules):
+        if any(r["text"].lower() == text.lower() for r in rules):
+            return safefile.SKIP
+        rules.append({"text": text, "by": by, "ts": int(time.time())})
+        return rules[-RULES_MAX:]
+    # Чтение и запись под одной блокировкой: правило, добавленное в админке тем временем, не пропадёт.
+    # Битый файл не переписываем: rules_load отдал бы [], и сохранение стёрло бы все прежние правила.
+    try:
+        got = safefile.update_json(DATA / f"rules_{chat}.json", add, [], indent=1)
+    except safefile.ReadError as exc:
+        log.warning("правило чата %s не сохранено — файл правил не прочитался: %s", chat, exc)
+        return False
+    if got is safefile.SKIP:
+        return False
     log.info("правило чата %s сохранено (%s): %r", chat, by, text[:150])
     return True
 
@@ -1922,23 +1959,22 @@ MEDIA_QUESTIONS = {
 async def _frames(data: bytes) -> bytes | None:
     """Шесть кадров анимации (гифка, видеостикер) в одну полосу: по первому кадру не видно,
     что происходит дальше, — так однажды прошла пошлая гифка с невинным началом."""
-    src = DATA / f"chk_{time.time_ns()}.bin"
-    out = src.with_suffix(".jpg")
-    src.write_bytes(data)
-    try:
-        probe = await asyncio.to_thread(subprocess.run, ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                                                          "-of", "csv=p=0", str(src)], capture_output=True, timeout=20)
+    # Чужая анимация: ffmpeg без прав root и с лимитами, в своей рабочей папке (lowpriv), а не в DATA.
+    with lowpriv.workdir(prefix="chk_") as tmp:
+        src = lowpriv.stage(data, tmp, "chk.bin")
+        out = tmp / "chk.jpg"
+        probe = await asyncio.to_thread(subprocess.run, lowpriv.cmd(["ffprobe", "-v", "error", "-show_entries",
+                                                                     "format=duration", "-of", "csv=p=0", str(src)],
+                                                                    wd=tmp, cpu=20), capture_output=True, timeout=20)
         try:
             dur = max(0.5, min(float(probe.stdout.decode().strip() or 3), 60))
         except ValueError:
             dur = 3.0
-        p = await asyncio.to_thread(subprocess.run, [
+        p = await asyncio.to_thread(subprocess.run, lowpriv.cmd([
             "ffmpeg", "-v", "error", "-y", "-i", str(src), "-vf",
-            f"fps=6/{dur:.2f},scale=256:-2,tile=6x1", "-frames:v", "1", str(out)], capture_output=True, timeout=40)
-        return out.read_bytes() if p.returncode == 0 and out.exists() else None
-    finally:
-        src.unlink(missing_ok=True)
-        out.unlink(missing_ok=True)
+            f"fps=6/{dur:.2f},scale=256:-2,tile=6x1", "-frames:v", "1", str(out)], wd=tmp, cpu=50),
+            capture_output=True, timeout=40)
+        return lowpriv.read_out(out) if p.returncode == 0 else None
 
 
 # Какие проверки перед отправкой включены (экземпляр из админки может выключать по отдельности):
@@ -2382,28 +2418,32 @@ async def _tts_once(text: str, voice: str = "") -> tuple[str, int] | None:
             break
     if not audio:
         return None
-    src = DATA / f"tts_{time.time_ns()}.bin"
-    out = src.with_suffix(".ogg")
-    src.write_bytes(audio)
+    out = DATA / f"tts_{time.time_ns()}.ogg"
+    # Звук пришёл извне (Gemini, ElevenLabs): ffmpeg без прав root и с лимитами, в своей рабочей папке (lowpriv).
+    # Готовый ogg забираем в DATA: путь к нему уходит наружу и должен пережить рабочую папку.
+    wd = lowpriv.workdir(prefix="tts_")
+    src = lowpriv.stage(audio, Path(wd.name), "tts.bin")
+    res = Path(wd.name) / "tts.ogg"
     try:
         raw = "pcm" in mime or "l16" in mime  # часть моделей отдаёт WAV (или mp3 ElevenLabs), часть — голый PCM 16 бит
         rate = (re.search(r"rate=(\d+)", mime) or [None, "24000"])[1]
         cmd = ["ffmpeg", "-v", "error", "-y"] + (["-f", "s16le", "-ar", rate, "-ac", "1"] if raw else []) + [
-            "-i", str(src), "-c:a", "libopus", "-b:a", "32k", "-ac", "1", "-application", "voip", str(out)]
-        p = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, timeout=60)
-        if p.returncode != 0 or not out.exists():
+            "-i", str(src), "-c:a", "libopus", "-b:a", "32k", "-ac", "1", "-application", "voip", str(res)]
+        p = await asyncio.to_thread(subprocess.run, lowpriv.cmd(cmd, wd=wd.name, cpu=70), capture_output=True, timeout=60)
+        if p.returncode != 0 or not lowpriv.collect(res, out):
             log.warning("озвучка: ffmpeg не справился: %s", p.stderr.decode("utf-8", "replace")[:150])
             out.unlink(missing_ok=True)
             return None
-        dur = await asyncio.to_thread(subprocess.run, ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                                                       "-of", "csv=p=0", str(out)], capture_output=True, timeout=20)
+        dur = await asyncio.to_thread(subprocess.run, lowpriv.cmd(["ffprobe", "-v", "error", "-show_entries",
+                                                                   "format=duration", "-of", "csv=p=0", str(res)],
+                                                                  wd=wd.name, cpu=20), capture_output=True, timeout=20)
         try:
             seconds = max(1, round(float(dur.stdout.decode().strip())))
         except ValueError:
             seconds = max(1, len(audio) // 48000)
         return str(out), seconds
     finally:
-        src.unlink(missing_ok=True)
+        wd.cleanup()
 
 
 def split_mood(answer: str) -> tuple[str, float | None]:
@@ -3426,22 +3466,27 @@ async def _phash(msg) -> int | None:
 
 async def _mid_frame(path: str) -> bytes | None:
     """Один кадр из середины ролика, до 640 пикселей по ширине. None — не вышло."""
-    out = Path(str(path) + ".frame.jpg")
+    # Ролик чужой: ffmpeg без прав root и с лимитами, поэтому работает с копией в своей рабочей папке (lowpriv).
+    wd = lowpriv.workdir(prefix="frame_")
+    out = Path(wd.name) / "frame.jpg"
     try:
-        probe = await asyncio.to_thread(subprocess.run, ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                                                          "-of", "csv=p=0", str(path)], capture_output=True, timeout=20)
+        path = lowpriv.stage(path, Path(wd.name), "clip")
+        probe = await asyncio.to_thread(subprocess.run, lowpriv.cmd(["ffprobe", "-v", "error", "-show_entries",
+                                                                     "format=duration", "-of", "csv=p=0", str(path)],
+                                                                    wd=wd.name, cpu=20), capture_output=True, timeout=20)
         try:
             dur = max(0.0, min(float(probe.stdout.decode().strip() or 0), 600))
         except ValueError:
             dur = 0.0
-        p = await asyncio.to_thread(subprocess.run, [
+        p = await asyncio.to_thread(subprocess.run, lowpriv.cmd([
             "ffmpeg", "-v", "error", "-y", "-ss", f"{dur * 0.4:.2f}", "-i", str(path), "-frames:v", "1",
-            "-vf", "scale='min(640,iw)':-2", str(out)], capture_output=True, timeout=40)
-        return out.read_bytes() if p.returncode == 0 and out.exists() and out.stat().st_size > 500 else None
+            "-vf", "scale='min(640,iw)':-2", str(out)], wd=wd.name, cpu=50), capture_output=True, timeout=40)
+        frame = lowpriv.read_out(out) if p.returncode == 0 else None
+        return frame if frame and len(frame) > 500 else None
     except Exception:  # noqa: BLE001
         return None
     finally:
-        out.unlink(missing_ok=True)
+        wd.cleanup()
 
 
 async def _see(msg) -> str | None:
@@ -5327,12 +5372,39 @@ def _json_file_safe(path: Path) -> dict:
         return {}
 
 
+def _ctl_answer(req: Path, text: str) -> None:
+    """Кладёт ответ на служебный запрос админки рядом с ним и убирает сам запрос.
+
+    Никогда не бросает: раньше одна ошибка записи (диск полон, нет прав) роняла
+    весь ctl_loop, и админка до перезапуска бота считала его глухим. Запрос
+    удаляем и при сбое записи — иначе он разбирался бы заново каждую секунду.
+    """
+    res = req.with_name(req.name.replace(".req.json", ".res.json"))
+    tmp = res.with_suffix(".tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(res)
+    except OSError as exc:
+        log.warning("служебный запрос %s: ответ не записан: %s", req.name, exc)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    try:
+        req.unlink(missing_ok=True)
+    except OSError as exc:
+        log.warning("служебный запрос %s: не удалить файл запроса: %s", req.name, exc)
+
+
 async def run() -> None:
     c = client()
     await c.start(phone=PHONE)  # сессия уже есть — код не спросит
     me = await c.get_me()
     set_me(me)
     log.info("аккаунт: %s, @%s, id %s", ME["name"], ME["username"] or "-", ME["id"])
+    if not OWNER_IDS:
+        # Без OWNER_IDS у юзербота нет владельца: верность, «слушайся», помощник и т. п. не работают.
+        log.error("OWNER_IDS не задан в .env — функции владельца выключены. Добавьте OWNER_IDS=<ваш id> в .env.")
 
     # Сменил имя или ник с телефона — Telegram присылает об этом событие всем своим
     # сеансам: обновляемся сразу. Опрос раз в 5 минут — подстраховка, если событие не дошло.
@@ -5400,16 +5472,24 @@ async def run() -> None:
                 out = {"ok": False, "error": "Не получилось: " + (str(exc)[:100] or type(exc).__name__)}
             finally:
                 _BORROWED.reset(token)
-            res = req.with_name(req.name.replace(".req.json", ".res.json"))
-            tmp = res.with_suffix(".tmp")
-            tmp.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(res)
-            req.unlink(missing_ok=True)
+            try:
+                text = json.dumps(out, ensure_ascii=False)
+            except (TypeError, ValueError) as exc:   # ответ не сериализуется — всё равно отвечаем, иначе запрос повиснет
+                text = json.dumps({"ok": False, "error": type(exc).__name__}, ensure_ascii=False)
+            _ctl_answer(req, text)
             saying.discard(req)
 
         while True:
-            (box / "alive").touch()
-            for req in sorted(box.glob("*.req.json")):
+            try:
+                (box / "alive").touch()
+            except OSError as exc:
+                log.warning("служебные запросы: не обновить метку alive: %s", exc)
+            try:
+                reqs = sorted(box.glob("*.req.json"))
+            except OSError as exc:
+                log.warning("служебные запросы: папку не прочитать: %s", exc)
+                reqs = []
+            for req in reqs:
                 out = ""
                 try:
                     data = json.loads(req.read_text(encoding="utf-8"))
@@ -5435,11 +5515,7 @@ async def run() -> None:
                 except Exception as exc:  # noqa: BLE001
                     log.warning("служебный запрос не выполнен: %s", str(exc)[:150] or type(exc).__name__)
                     out = json.dumps({"ok": False, "error": type(exc).__name__, "errors": [type(exc).__name__]})
-                res = req.with_name(req.name.replace(".req.json", ".res.json"))
-                tmp = res.with_suffix(".tmp")
-                tmp.write_text(out, encoding="utf-8")
-                tmp.replace(res)
-                req.unlink(missing_ok=True)
+                _ctl_answer(req, out)
             await asyncio.sleep(1)
     spawn(ctl_loop())
     if PHOTO_BLINK:
@@ -6836,13 +6912,14 @@ async def serve_group(c: TelegramClient, me, group: str):
     modlog_file = DATA / f"modlog_{path.stem}.json"
 
     def mod_save() -> None:
+        # Под общей с админкой блокировкой и атомарно. Не прочитавшийся файл не трогаем: раньше вместо него брался {}
+        # и запись стирала obey, lore и остальные настройки чата.
         try:
-            st = json.loads(style_file.read_text()) if style_file.exists() else {}
-        except (OSError, ValueError):
-            st = {}
-        st.update({"moderate": mod["on"], "mod_rules": mod["rules"], "mod_cmd": mod["cmd"],
-                   "mod_phrases": mod["phrases"], "mod_actions": mod["actions"]})
-        style_file.write_text(json.dumps(st, ensure_ascii=False))
+            safefile.update_json(style_file, lambda st: st.update({
+                "moderate": mod["on"], "mod_rules": mod["rules"], "mod_cmd": mod["cmd"],
+                "mod_phrases": mod["phrases"], "mod_actions": mod["actions"]}), {})
+        except safefile.ReadError as exc:
+            log.warning("%s: модерация: настройки не сохранены — файл чата не прочитался: %s", title, exc)
 
     def mod_command_for(kind: str) -> str:
         """Чем ответить на нарушение этого вида: его команда, иначе общая команда модерации."""
@@ -7157,17 +7234,14 @@ async def serve_group(c: TelegramClient, me, group: str):
         mod["immune"][ours[1]] = ours[2]
         log.info("%s: модерация: %s отказался наказывать %s (%r) — больше его не трогаю", title, rec.get("name"),
                  ours[2], (rec.get("text") or "")[:80])
-        try:
-            st = json.loads(style_file.read_text()) if style_file.exists() else {}
-        except (OSError, ValueError):
-            st = {}
-        # Дописываем только его: убранного в админке (бот ещё не перезапустился) не возвращаем.
-        disk = st.get("mod_immune") if isinstance(st.get("mod_immune"), dict) else {}
-        disk[str(ours[1])] = ours[2]
-        st["mod_immune"] = disk
-        try:
-            style_file.write_text(json.dumps(st, ensure_ascii=False))
-        except OSError as exc:
+        def remember(st):
+            # Дописываем только его: убранного в админке (бот ещё не перезапустился) не возвращаем.
+            disk = st.get("mod_immune") if isinstance(st.get("mod_immune"), dict) else {}
+            disk[str(ours[1])] = ours[2]
+            st["mod_immune"] = disk
+        try:   # под общей с админкой блокировкой; битый файл не перезаписываем пустым
+            safefile.update_json(style_file, remember, {})
+        except (OSError, safefile.ReadError) as exc:
             log.warning("%s: модерация: не запомнил на диске: %s", title, exc)
 
     def staff_seen(rec: dict) -> None:
@@ -9569,6 +9643,16 @@ async def resolve_user(who: str) -> None:
         await c.disconnect()
 
 
+def _cli_password(arg: str | None) -> str | None:
+    """Облачный пароль для sign-in/password. «-» — прочитать первую строку stdin: так его передаёт админка,
+    потому что аргументы процесса видны всем в ps. Пароль прямо в аргументе ещё принимается (ручной запуск),
+    но лучше так не делать."""
+    if arg != "-":
+        return arg
+    line = sys.stdin.readline()
+    return line[:-1] if line.endswith("\n") else line or None
+
+
 def main() -> None:
     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
     if cmd == "resolve" and len(sys.argv) > 2:
@@ -9588,9 +9672,9 @@ def main() -> None:
     if cmd == "send-code":
         asyncio.run(send_code())
     elif cmd == "sign-in":
-        asyncio.run(sign_in(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None))
+        asyncio.run(sign_in(sys.argv[2], _cli_password(sys.argv[3] if len(sys.argv) > 3 else None)))
     elif cmd == "password":
-        asyncio.run(password_only(sys.argv[2]))
+        asyncio.run(password_only(_cli_password(sys.argv[2] if len(sys.argv) > 2 else "-") or ""))
     elif cmd == "history":
         asyncio.run(history_only())
     elif cmd == "run":

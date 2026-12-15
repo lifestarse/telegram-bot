@@ -1,4 +1,5 @@
 """Единая схема настроек: поля, единицы, границы и значения по умолчанию."""
+import math
 import re
 
 
@@ -172,13 +173,17 @@ def _show(key: str, raw: str | None):
     if raw is None or raw == "":
         return dflt
     try:
+        # «nan»/«inf», уже попавшие в базу раньше, показываем как значение по умолчанию:
+        # иначе в JSON уходит NaN и вкладка настроек не открывается.
+        if kind in ("pct", "min", "int", "hour", "bool") and not math.isfinite(float(raw)):
+            return dflt
         if kind == "pct":
             return round(float(raw) * 100, 1)
         if kind == "min":
             return round(float(raw) / 60, 1)
         if kind in ("int", "hour", "bool"):
             return int(float(raw))
-    except ValueError:
+    except (ValueError, OverflowError):
         return dflt
     return raw
 
@@ -190,6 +195,10 @@ def _store(key: str, value) -> str | None:
     try:
         v = float(value)
     except (TypeError, ValueError):
+        return None
+    # float() принимает «nan» и «inf»: nan проходит через min/max нетронутым и
+    # сохраняется как «nan», после чего вкладка ломается. Такие числа не принимаем.
+    if not math.isfinite(v):
         return None
     v = min(max(v, lo), hi)
     if kind == "pct":

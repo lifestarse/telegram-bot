@@ -28,6 +28,7 @@ import gemini_client
 import incoming
 import inline
 import msgctx
+import overrides
 import storage
 import tools
 from config import (
@@ -39,6 +40,7 @@ from config import (
     TYPING_REFRESH_SECONDS,
     TELEGRAM_TOKEN,
     TG_MESSAGE_LIMIT,
+    OWNER_IDS,
     estimate_tokens,
 )
 
@@ -380,9 +382,8 @@ async def on_help(message: Message) -> None:
         "сохраняется на диск и переживает перезапуск.\n"
         "Если сильная модель упирается в лимит — автоматически перехожу на следующую.\n"
         "/clear — стереть историю этого чата (то же самое /reset).\n"
-        "/model — какая модель сейчас в строю.\n"
-        "/stats — сколько всего помню.\n"
-        "/reload — перечитать prompt.md после правок."
+        "/stats — сколько помню в этом чате.\n"
+        "/model, /reload — служебные, только для владельца."
     )
 
 
@@ -409,30 +410,49 @@ async def on_clear(message: Message) -> None:
     await message.answer(
         f"История очищена: удалено {on_disk} сообщений "
         f"(в контексте было {in_memory}).\n"
-        "Напоминания и созданные файлы это не затрагивает."
+        "Напоминания это не затрагивает. Присланные и созданные файлы удаляются сами "
+        f"примерно через {max(1, GENERATED_MAX_AGE // 60)} мин после последнего изменения."
     )
+
+
+def _is_owner(message: Message) -> bool:
+    """Пишет ли владелец бота (OWNER_IDS). Пустой OWNER_IDS — владельца нет, служебное закрыто всем."""
+    user = message.from_user
+    return user is not None and user.id in OWNER_IDS
+
+
+_OWNER_ONLY = "Эта команда только для владельца бота."
 
 
 @dp.message(Command("model"))
 async def on_model(message: Message) -> None:
+    # Список моделей, паузы ключей и состояние песочницы — внутренности, посторонним их видеть незачем.
+    if not _is_owner(message):
+        await message.answer(_OWNER_ONLY)
+        return
     await message.answer("Состояние моделей:\n" + gemini_client.status())
 
 
 @dp.message(Command("stats"))
 async def on_stats(message: Message) -> None:
-    total, chats = storage.stats()
     chat_history = history.get(message.chat.id, [])
     tokens = sum(_tokens(c) for c in chat_history)
-    await message.answer(
-        f"В этом чате помню {len(chat_history)} сообщений, "
-        f"примерно {tokens} токенов из {HISTORY_MAX_TOKENS}.\n"
-        f"Всего на диске: {total} сообщений из {chats} чатов."
-    )
+    text = (f"В этом чате помню {len(chat_history)} сообщений, "
+            f"примерно {tokens} токенов из {HISTORY_MAX_TOKENS}.")
+    # Общие цифры по всем чатам выдают, сколько у бота собеседников и переписки, — это только владельцу.
+    if _is_owner(message):
+        total, chats = storage.stats()
+        text += f"\nВсего на диске: {total} сообщений из {chats} чатов."
+    await message.answer(text)
 
 
 @dp.message(Command("reload"))
 async def on_reload(message: Message) -> None:
     """Подхватывает правки prompt.md без перезапуска процесса."""
+    # Перечитывать промпт может только владелец: иначе любой дёргал бы диск и видел текст ошибок.
+    if not _is_owner(message):
+        await message.answer(_OWNER_ONLY)
+        return
     try:
         size = gemini_client.reload_prompt()
     except Exception as exc:  # noqa: BLE001
@@ -483,7 +503,9 @@ async def handle_text(message: Message, user_text: str, epoch: int | None = None
             log.info("chat %s: ответила %s", chat_id, used_model)
         except Exception as exc:  # noqa: BLE001
             log.exception("Не удалось получить ответ")
-            why = "модель не ответила вовремя" if isinstance(exc, asyncio.TimeoutError) else str(exc)
+            # Текст исключения пользователю не показываем: в нём бывают адреса провайдеров, куски ключей
+            # и внутренние пути. Подробности — в журнале (log.exception выше).
+            why = "модель не ответила вовремя" if isinstance(exc, asyncio.TimeoutError) else "внутренняя ошибка"
             again = ("Отправь эти сообщения ещё раз." if count > 1 else "Отправь сообщение ещё раз.")
             await _safe_answer(message, f"Не получилось ответить: {why}\n{again}")
             # Файлы, которые инструменты успели создать до сбоя, никому уже не уйдут — не копим их на диске.
@@ -772,6 +794,19 @@ async def on_media(message: Message) -> None:
 
 @dp.message()
 async def on_other(message: Message) -> None:
+    # Служебные сообщения (вошёл участник, закреп, сменили название) никто боту не писал:
+    # раньше на каждое из них в группе летело «не понимаю».
+    if msgctx.is_service(message):
+        return
+    # В группе неподдерживаемое (опрос, геометка, контакт…) обычно адресовано людям, а не боту —
+    # отвечаем, только если обратились к нему самому.
+    if message.chat.type != "private":
+        try:
+            username = (await bot.me()).username
+        except Exception:  # noqa: BLE001 — не узнали ник: обращение увидим хотя бы по ответу на сообщение бота
+            username = None
+        if not msgctx.addressed_to_bot(message, bot.id, username):
+            return
     await message.answer(
         "Такое я пока не понимаю. Умею работать с текстом, документами (PDF, DOCX, TXT, CSV, код), "
         "голосовыми, фото, видео, гифками и стикерами."
@@ -783,6 +818,9 @@ async def on_other(message: Message) -> None:
 # задача помощника — до 10. Раньше бот при старте стирал всё, и перезапуск бота
 # уничтожал результат, который юзербот вот-вот отправит.
 GENERATED_MAX_AGE = int(os.getenv("GENERATED_MAX_AGE", "3600"))
+# Как часто подчищать generated/ на ходу. Раньше чистили только при старте, и присланные
+# пользователями документы лежали на диске до следующего перезапуска — неделями.
+GENERATED_SWEEP_SECONDS = int(os.getenv("GENERATED_SWEEP_SECONDS", "600"))
 
 
 def _last_touch(item: Path) -> float:
@@ -795,10 +833,11 @@ def _last_touch(item: Path) -> float:
     return latest
 
 
-def cleanup_generated() -> None:
-    """Убирает файлы, оставшиеся от прошлых запусков (например, после падения).
+def cleanup_generated(keep=None) -> None:
+    """Убирает старые файлы: при старте — оставшиеся от прошлых запусков, на ходу — отработавшие.
 
     Только старые — свежие могут принадлежать задаче юзербота в работе.
+    keep(item) → True — не трогать, даже если старый (файл задачи, которая ещё идёт).
     """
     if not FILES_DIR.exists():
         return
@@ -806,7 +845,7 @@ def cleanup_generated() -> None:
     cutoff = time.time() - GENERATED_MAX_AGE
     for item in FILES_DIR.iterdir():
         try:
-            if _last_touch(item) > cutoff:
+            if _last_touch(item) > cutoff or (keep is not None and keep(item)):
                 kept += 1
                 continue
             # Ссылку удаляем как ссылку: rmtree по ней падает, а is_dir() идёт за ней.
@@ -814,8 +853,33 @@ def cleanup_generated() -> None:
             removed += 1
         except OSError as exc:
             log.warning("Не удалось убрать %s: %s", item.name, exc)
-    if removed or kept:
+    # Только когда что-то удалили: проход идёт каждые несколько минут, и строка
+    # «оставлено N» засоряла бы журнал.
+    if removed:
         log.info("Очищено временных файлов: %s, свежих оставлено: %s", removed, kept)
+
+
+def _in_long_task(item: Path) -> bool:
+    """Файл принадлежит чату, где ещё пишется большой текст (до LONGTEXT_MAX_SECONDS, часы).
+
+    Обычная задача укладывается в минуты и по возрасту файла не страдает, а книга по
+    присланному документу может идти дольше GENERATED_MAX_AGE — источник у неё не отнимаем.
+    """
+    import longtext
+
+    owner = tools._file_owner.get(str(item))
+    return owner is not None and longtext.is_running(owner)
+
+
+async def generated_sweep_loop() -> None:
+    """Периодически удаляет из generated/ файлы старше GENERATED_MAX_AGE, пока бот работает."""
+    while True:
+        await asyncio.sleep(GENERATED_SWEEP_SECONDS)
+        try:
+            # В потоке: обход папки с тысячами файлов не должен держать event loop.
+            await asyncio.to_thread(cleanup_generated, _in_long_task)
+        except Exception as exc:  # noqa: BLE001 — цикл не должен умирать
+            log.warning("Сбой при уборке generated/: %s", exc)
 
 
 def write_pidfile() -> None:
@@ -888,13 +952,23 @@ async def main() -> None:
     secretary.setup(history, trim_history)
     me = await bot.get_me()
     log.info("Запущен как @%s", me.username)
+    # Правки из админки заслоняют файлы из git: пока они есть, обновления этих файлов до бота не доходят
+    if edits := overrides.active():
+        log.info("Действуют правки из админки (state/): %s", ", ".join(edits))
+    if not OWNER_IDS:
+        # Предупреждение config.py уходит в stderr при импорте и легко теряется; здесь — в журнал
+        # бота уровнем ERROR, чтобы после выкладки без OWNER_IDS в .env это сразу бросилось в глаза.
+        log.error("OWNER_IDS не задан в .env — /model, /reload, общая /stats и прочие функции "
+                  "владельца выключены. Добавьте OWNER_IDS=<ваш id> в .env и перезапустите бота.")
     # Напоминания живут отдельной задачей: они срабатывают сами по времени,
     # а не в ответ на сообщение.
     reminders = asyncio.create_task(reminder_loop())
+    sweeper = asyncio.create_task(generated_sweep_loop())
     try:
         await dp.start_polling(bot)
     finally:
         reminders.cancel()
+        sweeper.cancel()
         # Chromium живёт отдельным процессом — без явного закрытия он останется
         # висеть в памяти после остановки бота.
         import browser
