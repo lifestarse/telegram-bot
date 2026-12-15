@@ -179,8 +179,11 @@ def _index(book: str):
         with ubdb._lock:
             rows = ubdb.db().execute("SELECT id, v FROM lore WHERE book = ? AND v IS NOT NULL", (book,)).fetchall()
         ids = np.array([r[0] for r in rows], dtype=np.int64)
-        mat = (np.frombuffer(b"".join(r[1] for r in rows), dtype=np.int8).reshape(-1, ubvec.DIM).astype(np.float32)
-               if rows else np.zeros((0, ubvec.DIM), dtype=np.float32))
+        # Держим векторы в int8, как они и лежат в базе (так же, как ubvec.Index): в float32 они
+        # занимали в 4 раза больше — ~24 МБ на две книги против ~6 МБ. Точность та же, данные и так
+        # int8. .copy() — чтобы не держать ссылку на склеенный bytes из базы.
+        mat = (np.frombuffer(b"".join(r[1] for r in rows), dtype=np.int8).reshape(-1, ubvec.DIM).copy()
+               if rows else np.zeros((0, ubvec.DIM), dtype=np.int8))
         _indexes[book] = (ids, mat)
     return _indexes[book]
 
@@ -199,7 +202,12 @@ async def search(book: str, query: str, en="", k: int = 4, floor: float = 0.55) 
         q = await ubvec.embed([query[:500]])
         if q:
             qv = np.frombuffer(q[0], dtype=np.int8).astype(np.float32)
-            sims = mat @ qv / (127.0 * 127.0)
+            # В дробные числа переводим кусками по 1024 строки (~1 МБ временно), а не всю матрицу:
+            # иначе при каждом поиске снова выделялись бы те же ~24 МБ float32.
+            sims = np.empty(len(ids), dtype=np.float32)
+            for a in range(0, len(ids), 1024):
+                sims[a:a + 1024] = mat[a:a + 1024].astype(np.float32) @ qv
+            sims /= 127.0 * 127.0
             for n, x in enumerate(np.argsort(-sims)[:8]):
                 if sims[x] < floor:
                     break
