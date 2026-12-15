@@ -12,6 +12,7 @@ import logging
 
 from config import (
     BROWSER_ENGINE,
+    BROWSER_MAX_TABS,
     BROWSER_TIMEOUT_SECONDS,
     BROWSER_WAIT_MS,
     CHALLENGE_WAIT_MS,
@@ -118,6 +119,9 @@ _playwright = None
 _browser = None
 _proxy = None   # SOCKS-прокси netguard: через него браузер ходит в сеть
 _lock = asyncio.Lock()
+# Сколько страниц открыто одновременно. Каждая вкладка Chromium — сотни мегабайт, и без предела
+# пачка сообщений со ссылками открывала их десятками разом. Остальные запросы ждут своей очереди.
+_tabs = asyncio.Semaphore(BROWSER_MAX_TABS)
 
 
 async def _proxy_settings() -> dict | None:
@@ -187,6 +191,11 @@ async def render(url: str) -> tuple[str, str]:
     Бросает исключение, если страница не открылась — вызывающий код решает,
     показывать ли пользователю ошибку или откатиться на обычный HTTP.
     """
+    async with _tabs:
+        return await _render(url)
+
+
+async def _render(url: str) -> tuple[str, str]:
     browser = await _get_browser()
 
     # Отдельный контекст на страницу: свои куки и хранилище, ничего не течёт
@@ -302,6 +311,11 @@ async def search(query: str, limit: int = 10) -> list[dict]:
     и не индексирует сайты на JavaScript. Браузер видят как живого человека,
     поэтому выдача приходит полная.
     """
+    async with _tabs:
+        return await _search(query, limit)
+
+
+async def _search(query: str, limit: int) -> list[dict]:
     from urllib.parse import quote
 
     browser = await _get_browser()
@@ -361,6 +375,11 @@ async def links(url: str, contains: str = "", limit: int = 200) -> list[dict]:
     Нужен, чтобы не угадывать адреса: у многих сайтов в ссылке зашиты
     том, идентификатор или slug, которые по номеру главы не вычислить.
     """
+    async with _tabs:
+        return await _links(url, contains, limit)
+
+
+async def _links(url: str, contains: str, limit: int) -> list[dict]:
     browser = await _get_browser()
     context = await _new_context(browser)
     try:

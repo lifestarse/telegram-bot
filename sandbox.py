@@ -19,7 +19,9 @@ import uuid
 from config import (
     SANDBOX_CPUS,
     SANDBOX_ENABLED,
+    SANDBOX_FILE_MAX,
     SANDBOX_IMAGE,
+    SANDBOX_MAX_CONTAINERS,
     SANDBOX_MEMORY,
     SANDBOX_NETWORK,
 )
@@ -35,6 +37,34 @@ _probe_lock: asyncio.Lock | None = None
 _RETRY_AFTER = 300
 # Больше этого из вывода кода не читаем: бесконечный print не должен съесть память бота.
 _OUTPUT_LIMIT = 2_000_000
+# Одновременно работающие контейнеры. Без предела пачка сообщений с кодом поднимала десятки
+# контейнеров по 512 МБ, и сервер уходил в своп вместе с ботом.
+# Предел — на процесс: бот и юзербот — разные службы, и у каждой свои SANDBOX_MAX_CONTAINERS мест.
+_slots = asyncio.Semaphore(SANDBOX_MAX_CONTAINERS)
+# Дольше этого очереди не ждём: лучше честно сказать «занято», чем висеть до таймаута запроса.
+_SLOT_WAIT = 120
+_releasers: set = set()   # задачи, отпускающие место после run_script; держим ссылки, чтобы их не съел GC
+
+
+def _limits() -> list[str]:
+    """Общие пределы контейнера (и для run, и для start)."""
+    return [
+        f"--network={SANDBOX_NETWORK}", f"--memory={SANDBOX_MEMORY}", f"--cpus={SANDBOX_CPUS}",
+        "--pids-limit=128",
+        # Предел размера одного файла (в байтах). Без него код создавал разреженный файл на
+        # терабайт мгновенно, а бот потом жал его и резал на тома прямо в цикле событий.
+        "--ulimit", f"fsize={SANDBOX_FILE_MAX}:{SANDBOX_FILE_MAX}",
+    ]
+
+
+async def _take_slot() -> bool:
+    """Ждёт свободное место под контейнер. False — очередь не подошла за _SLOT_WAIT секунд."""
+    try:
+        await asyncio.wait_for(_slots.acquire(), _SLOT_WAIT)
+        return True
+    except asyncio.TimeoutError:
+        log.warning("Песочница: все %s мест заняты дольше %s c", SANDBOX_MAX_CONTAINERS, _SLOT_WAIT)
+        return False
 
 
 async def _probe(cmd: tuple) -> bool:
@@ -165,7 +195,17 @@ async def run(workdir: str, script_name: str, timeout: int,
     cmd = await docker_command()
     if not cmd or not await ensure_image(cmd):
         return "", False
+    if not await _take_slot():
+        # True: контейнер есть, просто занят — откатываться на запуск без песочницы нельзя.
+        return "[песочница занята другими задачами, попробуй чуть позже]", True
+    try:
+        return await _run_in_slot(cmd, workdir, script_name, timeout, inputs)
+    finally:
+        _slots.release()
 
+
+async def _run_in_slot(cmd: tuple, workdir: str, script_name: str, timeout: int,
+                       inputs: str | None) -> tuple[str, bool]:
     # Контейнер работает от пользователя 1000, а папку создал бот (на сервере
     # это root). Без открытых прав код не сможет записать в неё результат —
     # график или таблицу. Папка временная и удаляется после отправки.
@@ -189,12 +229,9 @@ async def run(workdir: str, script_name: str, timeout: int,
         # а сканер созданных файлов (он смотрит в /work) не отправит их обратно.
         *(["-v", f"{_to_container_path(inputs, cmd)}:/in:ro"] if inputs else []),
         # Сеть отключена: код не сможет ни утащить данные наружу,
-        # ни скачать что-то постороннее.
-        f"--network={SANDBOX_NETWORK}",
-        # Пределы, чтобы бесконечный цикл или утечка памяти не положили машину.
-        f"--memory={SANDBOX_MEMORY}",
-        f"--cpus={SANDBOX_CPUS}",
-        "--pids-limit=128",
+        # ни скачать что-то постороннее. Пределы памяти, процессора, процессов
+        # и размера файлов — чтобы бесконечный цикл или утечка не положили машину.
+        *_limits(),
         # Обычный пользователь вместо root, без права повышать привилегии.
         "--user", "1000:1000",
         "--security-opt", "no-new-privileges",
@@ -232,6 +269,8 @@ async def start(workdir: str, script_name: str, timeout: int):
     cmd = await docker_command()
     if not cmd or not await ensure_image(cmd):
         return None
+    if not await _take_slot():
+        return None
     try:
         os.chmod(workdir, 0o777)
     except OSError as exc:
@@ -240,14 +279,29 @@ async def start(workdir: str, script_name: str, timeout: int):
     args = [
         *cmd, "run", "--rm", "-i", "--name", name,
         "-v", f"{_to_container_path(workdir, cmd)}:/work", "-w", "/work",
-        f"--network={SANDBOX_NETWORK}", f"--memory={SANDBOX_MEMORY}", f"--cpus={SANDBOX_CPUS}",
-        "--pids-limit=128", "--user", "1000:1000", "--security-opt", "no-new-privileges",
+        *_limits(), "--user", "1000:1000", "--security-opt", "no-new-privileges",
         SANDBOX_IMAGE, "timeout", "-s", "KILL", str(timeout + 5), "python", "-u", script_name,
     ]
-    proc = await asyncio.create_subprocess_exec(
-        *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT, limit=4 * 1024 * 1024)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT, limit=4 * 1024 * 1024)
+    except BaseException:
+        _slots.release()
+        raise
+    # Место отпускаем, когда клиент `docker run` завершится (сам или через stop()): вызывающий код
+    # здесь не обязан помнить про очередь.
+    task = asyncio.create_task(_release_after(proc))
+    _releasers.add(task)
+    task.add_done_callback(_releasers.discard)
     return proc, name, cmd
+
+
+async def _release_after(proc) -> None:
+    try:
+        await proc.wait()
+    finally:
+        _slots.release()
 
 
 async def stop(cmd: tuple, name: str, proc) -> None:
