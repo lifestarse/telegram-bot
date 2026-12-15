@@ -36,7 +36,7 @@ router = Router(name="secretary")
 KEY_OFFSET = 10**15
 
 # Общий с bot.py словарь истории и его обрезка — передаются в setup().
-_history: dict[int, list[types.Content]] = {}
+_history: dict[int, list] = {}  # storage.Msg; в модель — через storage.as_contents
 _trim: Callable[[list[types.Content]], None] = lambda h: None
 
 # business_connection_id -> подключение (кэш, чтобы не дёргать API на каждое сообщение)
@@ -152,9 +152,9 @@ def _describe_body(message: Message) -> str:
 
 
 async def _append(chat_id: int, role: str, text: str) -> None:
-    content = gemini_client.user_part(text) if role == "user" else gemini_client.model_part(text)
+    # Компактная реплика вместо types.Content — экономия памяти (см. storage.Msg).
     hist = _history.setdefault(key(chat_id), [])
-    hist.append(content)
+    hist.append(storage.Msg(role, text))
     _trim(hist)
     await storage.append(key(chat_id), role, text)
 
@@ -225,7 +225,9 @@ async def _reply(bot: Bot, chat_id: int, conn_id: str) -> None:
         pass
 
     try:
-        answer, model = await gemini_client.ask_secretary(list(_history.get(key(chat_id), [])))
+        answer, model = await gemini_client.ask_secretary(
+            storage.as_contents(_history.get(key(chat_id), []))
+        )
     except Exception as exc:  # noqa: BLE001 — молчим: ошибку собеседнику не показываем
         log.warning("secretary: chat %s — модель не ответила: %s", chat_id, exc)
         return

@@ -92,7 +92,8 @@ dp.include_router(inline.router)
 
 # chat_id -> список сообщений диалога. В памяти для скорости, на диске
 # (storage) — чтобы контекст пережил перезапуск. Наполняется в main().
-history: dict[int, list[types.Content]] = defaultdict(list)
+# Реплики — компактные storage.Msg (могут встречаться и types.Content); в модель — через storage.as_contents.
+history: dict[int, list] = defaultdict(list)
 
 # Сообщения одного чата обрабатываются по одному и по порядку: aiogram запускает
 # каждый апдейт отдельной задачей, и раньше параллельные ответы перемешивали
@@ -490,7 +491,8 @@ async def handle_text(message: Message, user_text: str, epoch: int | None = None
         # Картинки и ролики этого сообщения модель видит сама — только в этом запросе. В историю
         # идёт текст с их описанием: хранить медиа незачем, а смысл для следующих реплик остаётся.
         ask_part.parts.extend(parts[:6])
-    request = list(history[chat_id]) + [ask_part]
+    # История хранится компактными storage.Msg — в Content переводим только на запрос.
+    request = storage.as_contents(history[chat_id]) + [ask_part]
 
     # «Печатает» держим всё время работы: ответ может занять и минуту,
     # а без индикатора кажется, что бот умер.
@@ -591,9 +593,9 @@ async def handle_text(message: Message, user_text: str, epoch: int | None = None
             log.info("chat %s: пустой ответ — пару не сохраняю", chat_id)
         elif _epoch[chat_id] == epoch:
             chat_history = history[chat_id]
-            parts = [types.Part(text=user_text)] + ([types.Part(text=note)] if note else [])
-            chat_history.append(types.Content(role="user", parts=parts))
-            chat_history.append(gemini_client.model_part(answer))
+            # Компактные Msg вместо types.Content — экономия памяти (см. storage.Msg).
+            chat_history.append(storage.Msg("user", user_text, *([note] if note else [])))
+            chat_history.append(storage.Msg("model", answer))
             # Держим окно фиксированного объёма, иначе запросы дорожают с каждым сообщением.
             trim_history(chat_history)
             await storage.append_pair(chat_id, user_text, answer, note)
@@ -949,9 +951,9 @@ async def main() -> None:
     cleanup_generated()
     storage.init()
     inline.init()
-    for chat_id, chat_history in storage.load_all().items():
-        trim_history(chat_history)  # из базы приходит с запасом — режем по словам
-        history[chat_id] = chat_history
+    # Из базы приходит с запасом — режем по токенам прямо при загрузке.
+    # История хранится компактными storage.Msg, а не types.Content (см. storage.Msg).
+    history.update(storage.load_all(trim=trim_history))
     secretary.setup(history, trim_history)
     me = await bot.get_me()
     log.info("Запущен как @%s", me.username)

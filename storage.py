@@ -178,9 +178,70 @@ async def cancel_reminder(chat_id: int, reminder_id: int) -> bool:
     return bool(await asyncio.to_thread(_cancel_sync, chat_id, reminder_id))
 
 
-def load_all() -> dict[int, list[types.Content]]:
-    """Читает последние сообщения каждого чата (обрезку по словам делает бот)."""
-    history: dict[int, list[types.Content]] = defaultdict(list)
+class TextPart:
+    """Текстовая часть реплики: ровно то, что читают из истории (.text)."""
+
+    __slots__ = ("text",)
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
+class Msg:
+    """Компактная реплика истории вместо types.Content.
+
+    Зачем: в памяти бота живёт ~11 тыс. реплик, и каждая как types.Content +
+    types.Part — это два pydantic-объекта с __dict__ на ~20 полей (почти все
+    None) и __pydantic_fields_set__: ~1.5 КБ на реплику при ~130 байтах текста.
+    Итого ~17 МБ живых объектов и ещё столько же дыр в куче после старта.
+    Msg на __slots__ держит только роль и ссылки на строки — в разы меньше.
+
+    Интерфейс для чтения тот же, что у Content: .role и .parts[i].text — на нём
+    работают trim_history, _tokens, secretary._last_incoming. В модель Msg не
+    уходит: перед запросом история переводится в Content через as_contents().
+    """
+
+    __slots__ = ("role", "parts")
+
+    def __init__(self, role: str, *texts: str) -> None:
+        self.role = role
+        self.parts = [TextPart(t) for t in texts]
+
+    def to_content(self) -> types.Content:
+        return types.Content(
+            role=self.role, parts=[types.Part(text=p.text) for p in self.parts]
+        )
+
+
+def as_contents(history: list) -> list[types.Content]:
+    """История чата -> список types.Content для запроса к модели.
+
+    В списке могут быть и Msg, и готовые Content (их пропускаем как есть) —
+    поэтому неважно, кто и как дописал историю. Возвращается новый список:
+    живую историю запрос не меняет. Content создаются на каждый запрос заново,
+    но это только окно последних ~50 тыс. токенов одного чата — доли миллисекунды.
+    """
+    return [m.to_content() if isinstance(m, Msg) else m for m in history]
+
+
+def _malloc_trim() -> None:
+    """Возвращает ОС освободившиеся страницы кучи glibc (на не-glibc — ничего не делает)."""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
+def load_all(trim=None) -> dict[int, list[Msg]]:
+    """Читает последние сообщения каждого чата как компактные Msg.
+
+    trim — функция обрезки по токенам (bot.trim_history), применяется к каждому
+    чату здесь же. Из базы поднимается до HISTORY_DB_LIMIT сообщений на чат
+    (~20 тыс. всего), а после обрезки остаётся ~11 тыс.: так отброшенная часть
+    живёт только лёгкими Msg и сразу освобождается.
+    """
+    history: dict[int, list[Msg]] = defaultdict(list)
     with _connect() as conn:
         # Нумеруем сообщения внутри чата с конца и берём только свежие.
         rows = conn.execute(
@@ -202,16 +263,21 @@ def load_all() -> dict[int, list[types.Content]]:
             # пользователя, на которую отвечали. Без неё — пропускаем.
             chat = history[chat_id]
             if chat and chat[-1].role == "user":
-                chat[-1].parts.append(types.Part(text=text))
+                chat[-1].parts.append(TextPart(text))
             continue
-        history[chat_id].append(
-            types.Content(role=role, parts=[types.Part(text=text)])
-        )
+        history[chat_id].append(Msg(role, text))
+    del rows
+    if trim is not None:
+        for chat in history.values():
+            trim(chat)  # режет список на месте, читает только .role и .parts[].text
     if history:
         log.info(
             "Восстановлено %s сообщений в %s чатах",
             sum(len(v) for v in history.values()), len(history),
         )
+    # Разовый старт: строки отброшенных сообщений и список rows освобождены —
+    # отдаём страницы кучи ОС, иначе пик загрузки так и остаётся в RSS.
+    _malloc_trim()
     return history
 
 
