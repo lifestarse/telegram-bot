@@ -6,6 +6,7 @@ JSON-схему, которую видит модель. От формулиро
 """
 import ast
 import asyncio
+import concurrent.futures
 import fnmatch
 import html as html_mod
 import json
@@ -510,6 +511,32 @@ _NAMES.update(
 )
 
 
+# Каждый вызов выше ограничен, но поток с расчётом не остановить: после таймаута wait_for он
+# досчитывает сам. 100 произведений factorial(14285) — 3.4 КБ текста и 2 с счёта, 20 КБ — больше
+# 10 с работы уже после ответа «слишком долго». Поэтому число тяжёлых вызовов и размер дерева
+# режем заранее: в нормальных примерах их единицы.
+_HEAVY_FUNCS = frozenset({"factorial", "comb", "perm", "lcm"})
+_HEAVY_MAX = 20
+_NODES_MAX = 2000
+
+
+def _check_size(tree: ast.AST) -> None:
+    nodes = heavy = 0
+    for node in ast.walk(tree):
+        nodes += 1
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _HEAVY_FUNCS:
+            heavy += 1
+    if nodes > _NODES_MAX:
+        raise ValueError("слишком длинное выражение: разбей его на части")
+    if heavy > _HEAVY_MAX:
+        raise ValueError(f"слишком много factorial/comb/perm/lcm (больше {_HEAVY_MAX})")
+
+
+# Свой маленький пул: даже если расчёт досчитывает после таймаута, он занимает этот поток,
+# а не общий пул asyncio.to_thread, через который идут разбор страниц, упаковка файлов и прочее.
+_calc_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="calc")
+
+
 def _eval_node(node: ast.AST) -> float:
     if isinstance(node, ast.Expression):
         return _eval_node(node.body)
@@ -571,7 +598,9 @@ async def calculate(expression: str) -> str:
         tree = ast.parse(expression, mode="eval")
         # В потоке и с лимитом на размер чисел (_guard_big): «9**9**9» считалось минутами прямо в цикле
         # событий, и на это время вставали все чаты.
-        value = await asyncio.wait_for(asyncio.to_thread(_eval_node, tree), 10)
+        _check_size(tree)
+        loop = asyncio.get_running_loop()
+        value = await asyncio.wait_for(loop.run_in_executor(_calc_pool, _eval_node, tree), 10)
         if isinstance(value, int) and not isinstance(value, bool) and abs(value) >= 10 ** 300:
             digits = int(value.bit_length() * 0.30103) + 1
             return f"{expression} ≈ {str(value // 10 ** (digits - 16))[:15]}… × 10^{digits - 15} (число из {digits} цифр)"
@@ -848,15 +877,23 @@ def _strip_blocks(raw: str) -> str:
     """То же, что _TAG_RE.sub(" ", raw), но за линейное время."""
     out, pos, start = [], 0, 0
     unclosed: set[str] = set()   # у этих тегов закрывающего дальше нет — не ищем его снова
+    next_gt = -1                 # первый «>» после последнего проверенного тега
     while True:
         m = _BLOCK_OPEN_RE.search(raw, pos)
         if not m:
             break
         name = m.group(1).lower()
-        gt = raw.find(">", m.end())
-        if gt < 0:
-            break   # дальше ни одного «>» — ни один блок уже не сойдётся
-        close = None if name in unclosed else _CLOSE_RE[name].search(raw, gt + 1)
+        if name in unclosed:   # закрывающего дальше нет — и «>» искать незачем
+            pos = m.start() + 1
+            continue
+        # «>» ищем заново, только когда прошли прошлый найденный: иначе на «<script»×n с одним «>»
+        # в конце каждое совпадение просматривало хвост до конца (5 МБ — 34 с CPU на страницу).
+        # Между m.end() и next_gt «>» нет, значит next_gt и есть первый «>» после тега.
+        if next_gt < m.end():
+            next_gt = raw.find(">", m.end())
+            if next_gt < 0:
+                break   # дальше ни одного «>» — ни один блок уже не сойдётся
+        close = _CLOSE_RE[name].search(raw, next_gt + 1)
         if close is None:
             unclosed.add(name)
             pos = m.start() + 1

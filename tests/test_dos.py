@@ -43,6 +43,19 @@ class CalculatorTest(unittest.TestCase):
         self.assertEqual(self.fast("round(7.4)"), "round(7.4) = 7")
         self.assertIn("число из", self.fast("factorial(5000)"))
 
+    def test_many_capped_calls_are_refused(self):
+        # Каждый factorial в пределе, но сотня подряд досчитывала бы в потоке уже после таймаута.
+        expr = "*".join(["factorial(14285)"] * 100)
+        self.assertIn("слишком много", self.fast(expr))
+        self.assertIn("слишком длинное", self.fast("+".join(["1"] * 3000)))
+        # Обычное число вызовов по-прежнему считается.
+        self.assertEqual(self.fast("factorial(3)+comb(4,2)+perm(3,1)"), "factorial(3)+comb(4,2)+perm(3,1) = 15")
+
+    def test_calc_uses_own_pool(self):
+        # Расчёт не должен занимать общий пул asyncio.to_thread.
+        with mock.patch.object(asyncio, "to_thread", side_effect=AssertionError("общий пул")):
+            self.assertEqual(self.fast("2+2"), "2+2 = 4")
+
 
 class HtmlParsingTest(unittest.TestCase):
     TITLE_RE = r"(?is)<title[^>]*>(.*?)</title>"
@@ -55,6 +68,8 @@ class HtmlParsingTest(unittest.TestCase):
             "<title a='1'>t1</title><title>t2</title>", "<title>не закрыт", "<TITLE>Big</TITLE>",
             # lower() удлиняет «İ»: позиции не должны разъезжаться с оригиналом
             "İİİ<title>İstanbul</title><script>İ</script>после", "İİ<nav>x</nav>y<style>z</style>",
+            "<script<script>", "<script<nav x>a</nav>", "<script<script</script>>", "<nav <nav >x</nav>",
+            "<script" * 5 + ">", "<nav " * 5 + ">", "<style>a</style><script<nav>b</nav>>c</script>",
         ]
         rnd = random.Random(1)
         parts = ["<", ">", "/", "script", "style", "nav", "title", "</script>", "</title>", "<title>",
@@ -73,7 +88,10 @@ class HtmlParsingTest(unittest.TestCase):
     def test_pathological_pages_are_linear(self):
         # Старые регулярки на 40 КБ «<» тратили 0.8 с и росли квадратично; здесь в пять раз больше.
         for raw in ("<" * 200_000, "<script>" * 30_000, "<title>" * 30_000, "<title" * 30_000,
-                    "<nav " * 40_000, ">" + "<a" * 100_000):
+                    "<nav " * 40_000, ">" + "<a" * 100_000,
+                    # Один «>» в самом конце: раньше каждое «<script» искало его заново до конца.
+                    "<script" * 150_000 + ">", "<nav " * 200_000 + ">",
+                    "<script" * 70_000 + "<nav " * 100_000 + ">"):
             t = time.monotonic()
             tools._parse_page(raw)
             tools._parse_page_for_file(raw)
