@@ -85,9 +85,10 @@ def _ask_bot(name: str, cmd: str, arg: str, timeout: int) -> tuple[int, str]:
     return 1, "бот не ответил вовремя, попробуйте ещё раз"
 
 
-def _cli(name: str, *args: str, timeout: int = 90) -> tuple[int, str]:
+def _cli(name: str, *args: str, timeout: int = 90, stdin: str | None = None) -> tuple[int, str]:
     """Действие с аккаунтом экземпляра. Если бот работает и слушает служебные запросы — выполняет он сам,
-    своим соединением; иначе запускается отдельный процесс userbot.py (служба при этом должна быть остановлена)."""
+    своим соединением; иначе запускается отдельный процесс userbot.py (служба при этом должна быть остановлена).
+    stdin — секрет (облачный пароль), который нельзя класть в аргументы: их видно всем в ps."""
     if args and args[0] in _VIA_BOT and _bot_listens(name):
         return _ask_bot(name, args[0], args[1] if len(args) > 1 else "", timeout)
     _stop_collect(name)
@@ -96,6 +97,7 @@ def _cli(name: str, *args: str, timeout: int = 90) -> tuple[int, str]:
         env["GEMINI_API_KEY"] = "none"  # config.py требует хотя бы один ключ, для входа в аккаунт он не нужен
     try:
         p = subprocess.run([str(BOT / ".venv/bin/python"), "userbot.py", *args], cwd=str(BOT), env=env,
+                           input=stdin,
                            capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return 1, "Telegram не ответил вовремя, попробуйте ещё раз"

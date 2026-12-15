@@ -16,7 +16,7 @@
 
 Команды:
     python userbot.py send-code              — прислать код входа в Telegram
-    python userbot.py sign-in КОД [ПАРОЛЬ2FA] — войти
+    python userbot.py sign-in КОД [-]        — войти; «-» — облачный пароль (2FA) из stdin
     python userbot.py history                — только скачать историю
     python userbot.py run                    — вступить, скачать историю и общаться
 """
@@ -5373,6 +5373,9 @@ async def run() -> None:
     me = await c.get_me()
     set_me(me)
     log.info("аккаунт: %s, @%s, id %s", ME["name"], ME["username"] or "-", ME["id"])
+    if not OWNER_IDS:
+        # Без OWNER_IDS у юзербота нет владельца: верность, «слушайся», помощник и т. п. не работают.
+        log.error("OWNER_IDS не задан в .env — функции владельца выключены. Добавьте OWNER_IDS=<ваш id> в .env.")
 
     # Сменил имя или ник с телефона — Telegram присылает об этом событие всем своим
     # сеансам: обновляемся сразу. Опрос раз в 5 минут — подстраховка, если событие не дошло.
@@ -9611,6 +9614,16 @@ async def resolve_user(who: str) -> None:
         await c.disconnect()
 
 
+def _cli_password(arg: str | None) -> str | None:
+    """Облачный пароль для sign-in/password. «-» — прочитать первую строку stdin: так его передаёт админка,
+    потому что аргументы процесса видны всем в ps. Пароль прямо в аргументе ещё принимается (ручной запуск),
+    но лучше так не делать."""
+    if arg != "-":
+        return arg
+    line = sys.stdin.readline()
+    return line[:-1] if line.endswith("\n") else line or None
+
+
 def main() -> None:
     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
     if cmd == "resolve" and len(sys.argv) > 2:
@@ -9630,9 +9643,9 @@ def main() -> None:
     if cmd == "send-code":
         asyncio.run(send_code())
     elif cmd == "sign-in":
-        asyncio.run(sign_in(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None))
+        asyncio.run(sign_in(sys.argv[2], _cli_password(sys.argv[3] if len(sys.argv) > 3 else None)))
     elif cmd == "password":
-        asyncio.run(password_only(sys.argv[2]))
+        asyncio.run(password_only(_cli_password(sys.argv[2] if len(sys.argv) > 2 else "-") or ""))
     elif cmd == "history":
         asyncio.run(history_only())
     elif cmd == "run":

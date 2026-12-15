@@ -40,6 +40,7 @@ from config import (
     TYPING_REFRESH_SECONDS,
     TELEGRAM_TOKEN,
     TG_MESSAGE_LIMIT,
+    OWNER_IDS,
     estimate_tokens,
 )
 
@@ -381,9 +382,8 @@ async def on_help(message: Message) -> None:
         "сохраняется на диск и переживает перезапуск.\n"
         "Если сильная модель упирается в лимит — автоматически перехожу на следующую.\n"
         "/clear — стереть историю этого чата (то же самое /reset).\n"
-        "/model — какая модель сейчас в строю.\n"
-        "/stats — сколько всего помню.\n"
-        "/reload — перечитать prompt.md после правок."
+        "/stats — сколько помню в этом чате.\n"
+        "/model, /reload — служебные, только для владельца."
     )
 
 
@@ -415,26 +415,44 @@ async def on_clear(message: Message) -> None:
     )
 
 
+def _is_owner(message: Message) -> bool:
+    """Пишет ли владелец бота (OWNER_IDS). Пустой OWNER_IDS — владельца нет, служебное закрыто всем."""
+    user = message.from_user
+    return user is not None and user.id in OWNER_IDS
+
+
+_OWNER_ONLY = "Эта команда только для владельца бота."
+
+
 @dp.message(Command("model"))
 async def on_model(message: Message) -> None:
+    # Список моделей, паузы ключей и состояние песочницы — внутренности, посторонним их видеть незачем.
+    if not _is_owner(message):
+        await message.answer(_OWNER_ONLY)
+        return
     await message.answer("Состояние моделей:\n" + gemini_client.status())
 
 
 @dp.message(Command("stats"))
 async def on_stats(message: Message) -> None:
-    total, chats = storage.stats()
     chat_history = history.get(message.chat.id, [])
     tokens = sum(_tokens(c) for c in chat_history)
-    await message.answer(
-        f"В этом чате помню {len(chat_history)} сообщений, "
-        f"примерно {tokens} токенов из {HISTORY_MAX_TOKENS}.\n"
-        f"Всего на диске: {total} сообщений из {chats} чатов."
-    )
+    text = (f"В этом чате помню {len(chat_history)} сообщений, "
+            f"примерно {tokens} токенов из {HISTORY_MAX_TOKENS}.")
+    # Общие цифры по всем чатам выдают, сколько у бота собеседников и переписки, — это только владельцу.
+    if _is_owner(message):
+        total, chats = storage.stats()
+        text += f"\nВсего на диске: {total} сообщений из {chats} чатов."
+    await message.answer(text)
 
 
 @dp.message(Command("reload"))
 async def on_reload(message: Message) -> None:
     """Подхватывает правки prompt.md без перезапуска процесса."""
+    # Перечитывать промпт может только владелец: иначе любой дёргал бы диск и видел текст ошибок.
+    if not _is_owner(message):
+        await message.answer(_OWNER_ONLY)
+        return
     try:
         size = gemini_client.reload_prompt()
     except Exception as exc:  # noqa: BLE001
@@ -485,7 +503,9 @@ async def handle_text(message: Message, user_text: str, epoch: int | None = None
             log.info("chat %s: ответила %s", chat_id, used_model)
         except Exception as exc:  # noqa: BLE001
             log.exception("Не удалось получить ответ")
-            why = "модель не ответила вовремя" if isinstance(exc, asyncio.TimeoutError) else str(exc)
+            # Текст исключения пользователю не показываем: в нём бывают адреса провайдеров, куски ключей
+            # и внутренние пути. Подробности — в журнале (log.exception выше).
+            why = "модель не ответила вовремя" if isinstance(exc, asyncio.TimeoutError) else "внутренняя ошибка"
             again = ("Отправь эти сообщения ещё раз." if count > 1 else "Отправь сообщение ещё раз.")
             await _safe_answer(message, f"Не получилось ответить: {why}\n{again}")
             # Файлы, которые инструменты успели создать до сбоя, никому уже не уйдут — не копим их на диске.
@@ -774,6 +794,19 @@ async def on_media(message: Message) -> None:
 
 @dp.message()
 async def on_other(message: Message) -> None:
+    # Служебные сообщения (вошёл участник, закреп, сменили название) никто боту не писал:
+    # раньше на каждое из них в группе летело «не понимаю».
+    if msgctx.is_service(message):
+        return
+    # В группе неподдерживаемое (опрос, геометка, контакт…) обычно адресовано людям, а не боту —
+    # отвечаем, только если обратились к нему самому.
+    if message.chat.type != "private":
+        try:
+            username = (await bot.me()).username
+        except Exception:  # noqa: BLE001 — не узнали ник: обращение увидим хотя бы по ответу на сообщение бота
+            username = None
+        if not msgctx.addressed_to_bot(message, bot.id, username):
+            return
     await message.answer(
         "Такое я пока не понимаю. Умею работать с текстом, документами (PDF, DOCX, TXT, CSV, код), "
         "голосовыми, фото, видео, гифками и стикерами."
@@ -922,6 +955,11 @@ async def main() -> None:
     # Правки из админки заслоняют файлы из git: пока они есть, обновления этих файлов до бота не доходят
     if edits := overrides.active():
         log.info("Действуют правки из админки (state/): %s", ", ".join(edits))
+    if not OWNER_IDS:
+        # Предупреждение config.py уходит в stderr при импорте и легко теряется; здесь — в журнал
+        # бота уровнем ERROR, чтобы после выкладки без OWNER_IDS в .env это сразу бросилось в глаза.
+        log.error("OWNER_IDS не задан в .env — /model, /reload, общая /stats и прочие функции "
+                  "владельца выключены. Добавьте OWNER_IDS=<ваш id> в .env и перезапустите бота.")
     # Напоминания живут отдельной задачей: они срабатывают сами по времени,
     # а не в ответ на сообщение.
     reminders = asyncio.create_task(reminder_loop())

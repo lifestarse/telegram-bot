@@ -206,10 +206,18 @@ DB_PATH = str(Path(__file__).parent / os.getenv("DB_FILE", "history.db"))
 # /clear стирает из него переписку чата — иначе «История очищена» была бы неправдой.
 ARCHIVE_DB_PATH = str(Path(__file__).parent / os.getenv("ARCHIVE_DB_FILE", "archive.db"))
 
-# Антиспам (antispam.py). Владельцы — без лимитов.
+# Владельцы: без лимитов антиспама, им же служебные команды (/model, /reload, общая /stats).
+# Зашитого по умолчанию id больше нет: экземпляр с чужим .env без OWNER_IDS считал бы
+# владельцем чужой аккаунт и слал бы ему служебное (например, QR входа). Пусто — значит
+# владельческие функции выключены, о чём громко пишем в журнал.
 OWNER_IDS = {
-    int(x) for x in os.getenv("OWNER_IDS", "806821821").replace(" ", "").split(",") if x
+    int(x) for x in os.getenv("OWNER_IDS", "").replace(" ", "").split(",") if x
 }
+if not OWNER_IDS:
+    import sys
+    print("ВНИМАНИЕ: OWNER_IDS не задан в .env — владельческие функции (служебные команды, "
+          "QR входа, помощник владельца) выключены. Добавьте OWNER_IDS=<ваш id> в .env.",
+          file=sys.stderr)
 # Не больше ANTISPAM_BURST сообщений за ANTISPAM_BURST_WINDOW секунд, иначе бан.
 ANTISPAM_BURST = int(os.getenv("ANTISPAM_BURST", "5"))
 ANTISPAM_BURST_WINDOW = int(os.getenv("ANTISPAM_BURST_WINDOW", "30"))
