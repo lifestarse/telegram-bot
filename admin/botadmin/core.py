@@ -138,7 +138,8 @@ def _ordered_keys(env: dict) -> list[str]:
 
 
 def _owner_id(name: str, env: dict) -> str:
-    """Владелец экземпляра. У основного бота OWNER_IDS может не быть в .env: тогда действует значение из config.py."""
+    """Владелец экземпляра. У основного бота OWNER_IDS может не быть в .env: тогда действует значение из config.py
+    (теперь там пусто — владельца без явного OWNER_IDS нет)."""
     raw = env.get("OWNER_IDS", "")
     if not raw and name == MAIN:
         try:
