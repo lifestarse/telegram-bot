@@ -7,8 +7,14 @@ import json
 import logging
 import time
 from contextvars import ContextVar
+from typing import TYPE_CHECKING
 
-from openai import AsyncOpenAI
+# openai импортируем лениво, в _client(): сам импорт стоит ~16-18 МБ RSS
+# (его pydantic-модели), а юзерботы тянут этот модуль через gemini_client,
+# но резерв не вызывают никогда (DeepSeek/NVIDIA у них идут через httpx).
+# Боту это стоит ~0,7 с на первом обращении к резерву, и только один раз.
+if TYPE_CHECKING:
+    from openai import AsyncOpenAI
 
 import config
 from config import FALLBACK_CONTEXT_TOKENS, FALLBACK_PROVIDERS, FALLBACK_TIMEOUT_SECONDS
@@ -45,16 +51,18 @@ _TOOLS = [
 ]
 
 # Клиенты создаём лениво и переиспользуем: (провайдер, ключ) -> клиент.
-_clients: dict[tuple[str, int], AsyncOpenAI] = {}
+_clients: dict[tuple[str, int], "AsyncOpenAI"] = {}
 
 # "провайдер/модель" -> время, до которого не трогаем её после 429.
 _cooldown: dict[str, float] = {}
 RATE_LIMIT_COOLDOWN = 60.0
 
 
-def _client(provider: dict, index: int) -> AsyncOpenAI:
+def _client(provider: dict, index: int) -> "AsyncOpenAI":
     key = (provider["name"], index)
     if key not in _clients:
+        from openai import AsyncOpenAI  # лениво, см. комментарий у импортов
+
         _clients[key] = AsyncOpenAI(
             base_url=provider["base_url"],
             api_key=provider["keys"][index],
