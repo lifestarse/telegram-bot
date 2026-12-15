@@ -5,7 +5,8 @@ from pathlib import Path
 import json
 import os
 import re
-from .core import MAIN, _data, _dir, _dip_rescale, _env_read, _env_write, _err, _instance, _json_file, _owner_id, _restart_if_running, bp
+from .core import (MAIN, _data, _dir, _dip_rescale, _env_read, _env_write, _err, _instance, _json_file, _json_update, _owner_id,
+                   _restart_if_running, bp, safefile)
 from .people import _chat_key, _chosen_chats, _people
 from .settings_schema import CHAT_FLAGS, TEMPLATE_KEEP, _SET, mod_apply
 
@@ -105,20 +106,24 @@ def _tpl_apply(name: str, snap: dict) -> None:
         if partial and fname not in snap:
             continue
         value = snap.get(fname)
-        (d / f"{fname}.json").write_text(json.dumps(value if isinstance(value, dict) else {}, ensure_ascii=False), encoding="utf-8")
+        with safefile.locked(d / "roles.json"):   # тот же замок, что у правки ролей на вкладке настроек
+            safefile.write_json(d / f"{fname}.json", value if isinstance(value, dict) else {})
     allowed = {_chat_key(c) for c in _chosen_chats(name, env)}
     for key, chat in (snap.get("chats") or {}).items():
         if key not in allowed or not isinstance(chat, dict):
             continue   # чат с тех пор убрали — его правила не воскрешаем
-        f = d / f"style_{key}.json"
-        style = _json_file(f, {})
-        for flag, _t, _d in CHAT_FLAGS:
-            if flag in (chat.get("flags") or {}):
-                style[flag] = bool(chat["flags"][flag])
-        mod_apply(style, chat)   # в старых шаблонах модерации нет — тогда её правила не трогаем
-        f.write_text(json.dumps(style, ensure_ascii=False))
+
+        def change(style, chat=chat):
+            for flag, _t, _d in CHAT_FLAGS:
+                if flag in (chat.get("flags") or {}):
+                    style[flag] = bool(chat["flags"][flag])
+            mod_apply(style, chat)   # в старых шаблонах модерации нет — тогда её правила не трогаем
+        # Не прочитавшийся style-файл пропускаем (и пишем в лог): пустой словарь стёр бы obey, lore и прочее.
+        _json_update(d / f"style_{key}.json", change, {})
         if isinstance(chat.get("rules"), list):
-            (d / f"rules_{key}.json").write_text(json.dumps(chat["rules"], ensure_ascii=False), encoding="utf-8")
+            rf = d / f"rules_{key}.json"
+            with safefile.locked(rf):   # правила дописывает и бот — не вклиниваемся в его запись
+                safefile.write_json(rf, chat["rules"])
 
 
 def _tpl_brief(snap: dict) -> str:

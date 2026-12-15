@@ -60,6 +60,7 @@ import ubdb  # noqa: E402 — история, люди и кэши в SQLite
 import ubvec  # noqa: E402 — поиск по смыслу (векторы)
 import ublore  # noqa: E402 — справочник по книге для чата про неё
 import modstaff  # noqa: E402 — должностные лица чата по сообщениям Iris
+import safefile  # noqa: E402 — запись style_/rules_*.json под общей с админкой блокировкой
 import wipe  # noqa: E402 — очистка аккаунта по просьбе из админки
 from config import MODELS, OWNER_IDS, WEAK_MODELS  # noqa: E402
 
@@ -1776,16 +1777,31 @@ def rules_load(chat: str) -> list[dict]:
 
 
 def rules_save(chat: str, rules: list[dict]) -> None:
-    (DATA / f"rules_{chat}.json").write_text(json.dumps(rules[-RULES_MAX:], ensure_ascii=False, indent=1), encoding="utf-8")
+    # Атомарно и под общей с админкой блокировкой: правила там тоже правят.
+    f = DATA / f"rules_{chat}.json"
+    with safefile.locked(f):
+        safefile.write_json(f, rules[-RULES_MAX:], indent=1)
 
 
 def rules_add(chat: str, text: str, by: str) -> bool:
     text = re.sub(r"\s+", " ", text).strip()[:400]
-    rules = rules_load(chat)
-    if not text or any(r["text"].lower() == text.lower() for r in rules):
+    if not text:
         return False
-    rules.append({"text": text, "by": by, "ts": int(time.time())})
-    rules_save(chat, rules)
+
+    def add(rules):
+        if any(r["text"].lower() == text.lower() for r in rules):
+            return safefile.SKIP
+        rules.append({"text": text, "by": by, "ts": int(time.time())})
+        return rules[-RULES_MAX:]
+    # Чтение и запись под одной блокировкой: правило, добавленное в админке тем временем, не пропадёт.
+    # Битый файл не переписываем: rules_load отдал бы [], и сохранение стёрло бы все прежние правила.
+    try:
+        got = safefile.update_json(DATA / f"rules_{chat}.json", add, [], indent=1)
+    except safefile.ReadError as exc:
+        log.warning("правило чата %s не сохранено — файл правил не прочитался: %s", chat, exc)
+        return False
+    if got is safefile.SKIP:
+        return False
     log.info("правило чата %s сохранено (%s): %r", chat, by, text[:150])
     return True
 
@@ -6864,13 +6880,14 @@ async def serve_group(c: TelegramClient, me, group: str):
     modlog_file = DATA / f"modlog_{path.stem}.json"
 
     def mod_save() -> None:
+        # Под общей с админкой блокировкой и атомарно. Не прочитавшийся файл не трогаем: раньше вместо него брался {}
+        # и запись стирала obey, lore и остальные настройки чата.
         try:
-            st = json.loads(style_file.read_text()) if style_file.exists() else {}
-        except (OSError, ValueError):
-            st = {}
-        st.update({"moderate": mod["on"], "mod_rules": mod["rules"], "mod_cmd": mod["cmd"],
-                   "mod_phrases": mod["phrases"], "mod_actions": mod["actions"]})
-        style_file.write_text(json.dumps(st, ensure_ascii=False))
+            safefile.update_json(style_file, lambda st: st.update({
+                "moderate": mod["on"], "mod_rules": mod["rules"], "mod_cmd": mod["cmd"],
+                "mod_phrases": mod["phrases"], "mod_actions": mod["actions"]}), {})
+        except safefile.ReadError as exc:
+            log.warning("%s: модерация: настройки не сохранены — файл чата не прочитался: %s", title, exc)
 
     def mod_command_for(kind: str) -> str:
         """Чем ответить на нарушение этого вида: его команда, иначе общая команда модерации."""
@@ -7185,17 +7202,14 @@ async def serve_group(c: TelegramClient, me, group: str):
         mod["immune"][ours[1]] = ours[2]
         log.info("%s: модерация: %s отказался наказывать %s (%r) — больше его не трогаю", title, rec.get("name"),
                  ours[2], (rec.get("text") or "")[:80])
-        try:
-            st = json.loads(style_file.read_text()) if style_file.exists() else {}
-        except (OSError, ValueError):
-            st = {}
-        # Дописываем только его: убранного в админке (бот ещё не перезапустился) не возвращаем.
-        disk = st.get("mod_immune") if isinstance(st.get("mod_immune"), dict) else {}
-        disk[str(ours[1])] = ours[2]
-        st["mod_immune"] = disk
-        try:
-            style_file.write_text(json.dumps(st, ensure_ascii=False))
-        except OSError as exc:
+        def remember(st):
+            # Дописываем только его: убранного в админке (бот ещё не перезапустился) не возвращаем.
+            disk = st.get("mod_immune") if isinstance(st.get("mod_immune"), dict) else {}
+            disk[str(ours[1])] = ours[2]
+            st["mod_immune"] = disk
+        try:   # под общей с админкой блокировкой; битый файл не перезаписываем пустым
+            safefile.update_json(style_file, remember, {})
+        except (OSError, safefile.ReadError) as exc:
             log.warning("%s: модерация: не запомнил на диске: %s", title, exc)
 
     def staff_seen(rec: dict) -> None:
