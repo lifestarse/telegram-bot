@@ -36,6 +36,35 @@ async def _route_guard(route) -> None:
     except Exception:  # noqa: BLE001 — страница уже закрыта
         pass
 
+
+async def _ws_guard(ws) -> None:
+    """WebSocket идёт мимо page.route — проверяем его отдельно. Основная защита всё равно в SOCKS-прокси
+    (он видит и WebSocket), а эта нужна, если прокси не поднялся."""
+    try:
+        if not _is_blocked(ws.url) and await netguard.aurl_public(ws.url):
+            ws.connect_to_server()
+        else:
+            await ws.close()
+    except Exception:  # noqa: BLE001 — страница уже закрыта
+        pass
+
+
+async def _new_context(browser):
+    """Отдельный контекст на страницу: свои куки и хранилище, ничего не течёт между сайтами.
+
+    User-Agent обычный и под движок — многие сайты отдают headless заглушку, а Chrome-овский UA на движке
+    Firefox сам по себе признак подделки. Service worker запрещены: их запросы page.route не видит,
+    а для чтения текста они не нужны.
+    """
+    context = await browser.new_context(
+        user_agent=_USER_AGENTS.get(BROWSER_ENGINE),
+        viewport={"width": 1366, "height": 900},
+        locale="ru-RU",
+        service_workers="block",
+    )
+    await context.route_web_socket(lambda _url: True, _ws_guard)
+    return context
+
 # Заголовки страниц-заглушек, которые показывают защиты вроде Cloudflare,
 # пока проверяют браузер. Настоящий контент появляется через несколько секунд.
 # Свежие строки под каждый движок. None — оставить дефолтный UA Playwright
@@ -87,7 +116,22 @@ _CHALLENGE_MARKERS = (
 
 _playwright = None
 _browser = None
+_proxy = None   # SOCKS-прокси netguard: через него браузер ходит в сеть
 _lock = asyncio.Lock()
+
+
+async def _proxy_settings() -> dict | None:
+    """Поднимает прокси один раз на процесс. Не поднялся — браузер работает как раньше, без закрепления адреса."""
+    global _proxy
+    if _proxy is None:
+        try:
+            _proxy = await netguard.start_socks_proxy()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SOCKS-прокси netguard не поднялся (%s): браузер пойдёт напрямую, "
+                        "и защита от DNS rebinding держится только на проверке имени", exc)
+            return None
+    port = _proxy.sockets[0].getsockname()[1]
+    return {"server": f"socks5://127.0.0.1:{port}"}
 
 
 async def _get_browser():
@@ -125,6 +169,14 @@ async def _get_browser():
                 ]
                 log.info("DNS с фильтрацией: %s", DNS_OVER_HTTPS)
             kwargs["args"] = args
+        # Всё сетевое браузера — через прокси netguard: он сам разрешает имя, проверяет адрес и соединяется
+        # с ним же. Так закрыты и DNS rebinding, и WebSocket/service worker, которых page.route не видит.
+        proxy = await _proxy_settings()
+        if proxy:
+            kwargs["proxy"] = proxy
+            if BROWSER_ENGINE == "chromium":
+                # WebRTC шлёт UDP мимо прокси — пусть идёт только через него (по TCP) или не идёт вовсе.
+                kwargs["args"] = kwargs.get("args", []) + ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]
         _browser = await engine.launch(**kwargs)
         return _browser
 
@@ -141,11 +193,7 @@ async def render(url: str) -> tuple[str, str]:
     # между сайтами. User-Agent обычный — многие сайты отдают headless заглушку.
     # User-Agent должен соответствовать движку: Chrome-овский UA на движке
     # Firefox — сам по себе признак подделки, сайты это проверяют.
-    context = await browser.new_context(
-        user_agent=_USER_AGENTS.get(BROWSER_ENGINE),
-        viewport={"width": 1366, "height": 900},
-        locale="ru-RU",
-    )
+    context = await _new_context(browser)
     try:
         page = await context.new_page()
 
@@ -260,11 +308,7 @@ async def search(query: str, limit: int = 10) -> list[dict]:
     best: list[dict] = []  # лучшая скудная выдача на случай, если все слабы
 
     for name, template, selector in _SEARCH_ENGINES:
-        context = await browser.new_context(
-            user_agent=_USER_AGENTS.get(BROWSER_ENGINE),
-            viewport={"width": 1366, "height": 900},
-            locale="ru-RU",
-        )
+        context = await _new_context(browser)
         try:
             page = await context.new_page()
             await page.goto(
@@ -318,11 +362,7 @@ async def links(url: str, contains: str = "", limit: int = 200) -> list[dict]:
     том, идентификатор или slug, которые по номеру главы не вычислить.
     """
     browser = await _get_browser()
-    context = await browser.new_context(
-        user_agent=_USER_AGENTS.get(BROWSER_ENGINE),
-        viewport={"width": 1366, "height": 900},
-        locale="ru-RU",
-    )
+    context = await _new_context(browser)
     try:
         page = await context.new_page()
         # Реклама и трекеры не нужны и здесь: без них оглавление
@@ -347,10 +387,13 @@ async def links(url: str, contains: str = "", limit: int = 200) -> list[dict]:
 
 async def shutdown() -> None:
     """Закрывает браузер при остановке бота."""
-    global _browser, _playwright
+    global _browser, _playwright, _proxy
     if _browser is not None:
         await _browser.close()
         _browser = None
     if _playwright is not None:
         await _playwright.stop()
         _playwright = None
+    if _proxy is not None:
+        _proxy.close()
+        _proxy = None
