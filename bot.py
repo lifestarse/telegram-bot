@@ -409,7 +409,8 @@ async def on_clear(message: Message) -> None:
     await message.answer(
         f"История очищена: удалено {on_disk} сообщений "
         f"(в контексте было {in_memory}).\n"
-        "Напоминания и созданные файлы это не затрагивает."
+        "Напоминания это не затрагивает. Присланные и созданные файлы удаляются сами "
+        f"примерно через {max(1, GENERATED_MAX_AGE // 60)} мин после последнего изменения."
     )
 
 
@@ -783,6 +784,9 @@ async def on_other(message: Message) -> None:
 # задача помощника — до 10. Раньше бот при старте стирал всё, и перезапуск бота
 # уничтожал результат, который юзербот вот-вот отправит.
 GENERATED_MAX_AGE = int(os.getenv("GENERATED_MAX_AGE", "3600"))
+# Как часто подчищать generated/ на ходу. Раньше чистили только при старте, и присланные
+# пользователями документы лежали на диске до следующего перезапуска — неделями.
+GENERATED_SWEEP_SECONDS = int(os.getenv("GENERATED_SWEEP_SECONDS", "600"))
 
 
 def _last_touch(item: Path) -> float:
@@ -795,10 +799,11 @@ def _last_touch(item: Path) -> float:
     return latest
 
 
-def cleanup_generated() -> None:
-    """Убирает файлы, оставшиеся от прошлых запусков (например, после падения).
+def cleanup_generated(keep=None) -> None:
+    """Убирает старые файлы: при старте — оставшиеся от прошлых запусков, на ходу — отработавшие.
 
     Только старые — свежие могут принадлежать задаче юзербота в работе.
+    keep(item) → True — не трогать, даже если старый (файл задачи, которая ещё идёт).
     """
     if not FILES_DIR.exists():
         return
@@ -806,7 +811,7 @@ def cleanup_generated() -> None:
     cutoff = time.time() - GENERATED_MAX_AGE
     for item in FILES_DIR.iterdir():
         try:
-            if _last_touch(item) > cutoff:
+            if _last_touch(item) > cutoff or (keep is not None and keep(item)):
                 kept += 1
                 continue
             # Ссылку удаляем как ссылку: rmtree по ней падает, а is_dir() идёт за ней.
@@ -814,8 +819,33 @@ def cleanup_generated() -> None:
             removed += 1
         except OSError as exc:
             log.warning("Не удалось убрать %s: %s", item.name, exc)
-    if removed or kept:
+    # Только когда что-то удалили: проход идёт каждые несколько минут, и строка
+    # «оставлено N» засоряла бы журнал.
+    if removed:
         log.info("Очищено временных файлов: %s, свежих оставлено: %s", removed, kept)
+
+
+def _in_long_task(item: Path) -> bool:
+    """Файл принадлежит чату, где ещё пишется большой текст (до LONGTEXT_MAX_SECONDS, часы).
+
+    Обычная задача укладывается в минуты и по возрасту файла не страдает, а книга по
+    присланному документу может идти дольше GENERATED_MAX_AGE — источник у неё не отнимаем.
+    """
+    import longtext
+
+    owner = tools._file_owner.get(str(item))
+    return owner is not None and longtext.is_running(owner)
+
+
+async def generated_sweep_loop() -> None:
+    """Периодически удаляет из generated/ файлы старше GENERATED_MAX_AGE, пока бот работает."""
+    while True:
+        await asyncio.sleep(GENERATED_SWEEP_SECONDS)
+        try:
+            # В потоке: обход папки с тысячами файлов не должен держать event loop.
+            await asyncio.to_thread(cleanup_generated, _in_long_task)
+        except Exception as exc:  # noqa: BLE001 — цикл не должен умирать
+            log.warning("Сбой при уборке generated/: %s", exc)
 
 
 def write_pidfile() -> None:
@@ -891,10 +921,12 @@ async def main() -> None:
     # Напоминания живут отдельной задачей: они срабатывают сами по времени,
     # а не в ответ на сообщение.
     reminders = asyncio.create_task(reminder_loop())
+    sweeper = asyncio.create_task(generated_sweep_loop())
     try:
         await dp.start_polling(bot)
     finally:
         reminders.cancel()
+        sweeper.cancel()
         # Chromium живёт отдельным процессом — без явного закрытия он останется
         # висеть в памяти после остановки бота.
         import browser
