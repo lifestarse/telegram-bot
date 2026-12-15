@@ -202,8 +202,8 @@ PROTECTED_DIRS = {".venv", ".git", ".ssh", "__pycache__", "instances", "userbot_
 
 # База с историей диалогов: контекст переживает перезапуск бота.
 DB_PATH = str(Path(__file__).parent / os.getenv("DB_FILE", "history.db"))
-# Вечный архив переписки: отдельный файл, из которого ничего не удаляется —
-# ни /clear, ни обрезка по HISTORY_DB_LIMIT его не трогают.
+# Архив переписки: отдельный файл, который не обрезается по HISTORY_DB_LIMIT.
+# /clear стирает из него переписку чата — иначе «История очищена» была бы неправдой.
 ARCHIVE_DB_PATH = str(Path(__file__).parent / os.getenv("ARCHIVE_DB_FILE", "archive.db"))
 
 # Антиспам (antispam.py). Владельцы — без лимитов.
