@@ -3,12 +3,12 @@ from flask import jsonify
 from flask import request
 import ext_admin as _ext_admin
 import json
-import os
 import re as _re
 import subprocess as _sp
 import threading
 import urllib.error as _uerr
 import urllib.request as _ureq
+from ..core import safefile
 from .host import admin_only, bp, fail, ok
 from .status import UB_ENV
 
@@ -34,11 +34,9 @@ def _gem_keys():
 
 
 def _env_write(lines):
-    tmp = UB_ENV.with_name(f"{UB_ENV.name}.keys.{os.getpid()}.tmp")   # своё имя: «.env.tmp» занят записью настроек
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-    os.replace(tmp, UB_ENV)
+    # Вызывается под safefile.locked(UB_ENV): тот же .env правит и гостевая админка (core._env_write) — без общей
+    # блокировки одно сохранение затирало другое. Запись атомарная, права 0600.
+    safefile.write_text(UB_ENV, "\n".join(lines) + "\n", mode=0o600)
 
 
 def _mask(v):
@@ -122,16 +120,22 @@ def api_keys_add():
         code, msg = _gem_call(key, "models?pageSize=1")
         if code != 200:
             return fail(f"Google не принял ключ ({code}): {msg}")
-        used = {k for k, _ in cur}
-        n = 2
-        while f"{_KEY_PREFIX}_{n}" in used:
-            n += 1
-        name = f"{_KEY_PREFIX}_{n}"
-        lines = UB_ENV.read_text(encoding="utf-8").splitlines()
-        last = max((i for i, l in enumerate(lines) if l.startswith(_KEY_PREFIX)), default=len(lines) - 1)
-        before = _main_key_order()
-        lines.insert(last + 1, f"{name}={key}")
-        _env_write(lines)
+        # Проверка ключа в Google идёт без файловой блокировки (до 20 с), а номер и запись — под ней,
+        # по заново прочитанному файлу: его могла поменять гостевая админка, пока ждали ответа.
+        with safefile.locked(UB_ENV):
+            cur = _gem_keys()
+            if any(v == key for _, v in cur):
+                return fail("такой ключ уже добавлен")
+            used = {k for k, _ in cur}
+            n = 2
+            while f"{_KEY_PREFIX}_{n}" in used:
+                n += 1
+            name = f"{_KEY_PREFIX}_{n}"
+            lines = UB_ENV.read_text(encoding="utf-8").splitlines()
+            last = max((i for i, l in enumerate(lines) if l.startswith(_KEY_PREFIX)), default=len(lines) - 1)
+            before = _main_key_order()
+            lines.insert(last + 1, f"{name}={key}")
+            _env_write(lines)
         _rekey_main(before)
     _restart_bots()
     return ok(name=name, mask=_mask(key))
@@ -143,15 +147,16 @@ def api_keys_delete():
         return r
     name = str((request.get_json(silent=True) or {}).get("name", ""))
     with _env_lock:
-        cur = _gem_keys()
-        if name not in {k for k, _ in cur}:
-            return fail("нет такого ключа")
-        if len(cur) <= 1:
-            return fail("последний ключ удалять нельзя — боты не запустятся")
-        before = _main_key_order()
-        lines = [l for l in UB_ENV.read_text(encoding="utf-8").splitlines()
-                 if l.split("=", 1)[0].strip() != name]
-        _env_write(lines)
+        with safefile.locked(UB_ENV):
+            cur = _gem_keys()
+            if name not in {k for k, _ in cur}:
+                return fail("нет такого ключа")
+            if len(cur) <= 1:
+                return fail("последний ключ удалять нельзя — боты не запустятся")
+            before = _main_key_order()
+            lines = [l for l in UB_ENV.read_text(encoding="utf-8").splitlines()
+                     if l.split("=", 1)[0].strip() != name]
+            _env_write(lines)
         _rekey_main(before)
     _restart_bots()
     return ok()
