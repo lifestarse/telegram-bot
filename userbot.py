@@ -1028,7 +1028,7 @@ async def _probe_media(path: str) -> tuple[float, int, int]:
             return 0.0, 0, 0
         p = await asyncio.to_thread(subprocess.run, lowpriv.cmd([
             "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration",
-            "-of", "json", src], cpu=20), capture_output=True, timeout=30)
+            "-of", "json", src], wd=tmp, cpu=20), capture_output=True, timeout=30)
     try:
         d = json.loads(p.stdout.decode() or "{}")
         st = (d.get("streams") or [{}])[0]
@@ -1090,7 +1090,7 @@ async def video_with_sound(video: str, voice_text: str = "", audio: str = "", vo
               + (f"{labels}amix=inputs={n - 1}:duration=longest:normalize=0[a]" if n > 2 else f"{labels}anull[a]"))
         cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "[a]", "-t", f"{total:.2f}", "-c:v", "libx264", "-preset",
                 "veryfast", "-crf", "26", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(res)]
-        p = await asyncio.to_thread(subprocess.run, lowpriv.cmd(cmd, cpu=400), capture_output=True, timeout=240)
+        p = await asyncio.to_thread(subprocess.run, lowpriv.cmd(cmd, wd=tmp, cpu=400), capture_output=True, timeout=240)
         if p.returncode != 0 or not lowpriv.collect(res, out) or out.stat().st_size < 1000:
             out.unlink(missing_ok=True)
             return "Склеить видео не получилось: " + p.stderr.decode("utf-8", "replace")[-300:]
@@ -1647,11 +1647,12 @@ async def mod_video(msg) -> tuple[bytes, str, float, float] | None:
 MOD_VIDEO_FRAMES = int(os.getenv("USERBOT_MOD_VIDEO_FRAMES", "6"))  # кадров на проверку, если ролик отклонён целиком
 
 
-async def _run_quiet(*cmd: str, timeout: float = 20) -> bytes:
-    """Запуск ffmpeg/ffprobe: stdout или b"" при ошибке и таймауте (процесс при этом добиваем)."""
+async def _run_quiet(*cmd: str, wd, timeout: float = 20) -> bytes:
+    """Запуск ffmpeg/ffprobe над файлами в рабочей папке wd: stdout или b"" при ошибке и таймауте
+    (процесс при этом добиваем — вместе со всем, что он успел запустить, см. lowpriv.cmd)."""
     try:
         # Ролик чужой — без прав root и с лимитами (lowpriv); его файлы — в lowpriv.workdir().
-        proc = await asyncio.create_subprocess_exec(*lowpriv.cmd(list(cmd), cpu=int(timeout) + 10),
+        proc = await asyncio.create_subprocess_exec(*lowpriv.cmd(list(cmd), wd=wd, cpu=int(timeout) + 10),
                                                     stdout=asyncio.subprocess.PIPE,
                                                     stderr=asyncio.subprocess.DEVNULL)
     except OSError:
@@ -1673,14 +1674,14 @@ async def mod_video_frames(video: bytes, duration: float = 0, n: int = 0) -> lis
         src = lowpriv.stage(video, tmp, "clip")
         try:
             duration = float((await _run_quiet("ffprobe", "-v", "error", "-show_entries", "format=duration",
-                                               "-of", "csv=p=0", str(src))).strip() or 0) or duration
+                                               "-of", "csv=p=0", str(src), wd=tmp)).strip() or 0) or duration
         except ValueError:
             pass
         frames = []
         for i in range(n if duration > 0 else 1):
             dst = Path(tmp) / f"f{i}.jpg"
             await _run_quiet("ffmpeg", "-loglevel", "error", "-y", "-ss", f"{duration * (i + 0.5) / n:.2f}",
-                             "-i", str(src), "-frames:v", "1", "-vf", "scale=640:-2", str(dst))
+                             "-i", str(src), "-frames:v", "1", "-vf", "scale=640:-2", str(dst), wd=tmp)
             frame = lowpriv.read_out(dst)   # не по ссылке — см. read_out
             if frame:
                 frames.append(frame)
@@ -1906,14 +1907,14 @@ async def _frames(data: bytes) -> bytes | None:
         out = tmp / "chk.jpg"
         probe = await asyncio.to_thread(subprocess.run, lowpriv.cmd(["ffprobe", "-v", "error", "-show_entries",
                                                                      "format=duration", "-of", "csv=p=0", str(src)],
-                                                                    cpu=20), capture_output=True, timeout=20)
+                                                                    wd=tmp, cpu=20), capture_output=True, timeout=20)
         try:
             dur = max(0.5, min(float(probe.stdout.decode().strip() or 3), 60))
         except ValueError:
             dur = 3.0
         p = await asyncio.to_thread(subprocess.run, lowpriv.cmd([
             "ffmpeg", "-v", "error", "-y", "-i", str(src), "-vf",
-            f"fps=6/{dur:.2f},scale=256:-2,tile=6x1", "-frames:v", "1", str(out)], cpu=50),
+            f"fps=6/{dur:.2f},scale=256:-2,tile=6x1", "-frames:v", "1", str(out)], wd=tmp, cpu=50),
             capture_output=True, timeout=40)
         return lowpriv.read_out(out) if p.returncode == 0 else None
 
@@ -2294,14 +2295,14 @@ async def _tts_once(text: str, voice: str = "") -> tuple[str, int] | None:
         rate = (re.search(r"rate=(\d+)", mime) or [None, "24000"])[1]
         cmd = ["ffmpeg", "-v", "error", "-y"] + (["-f", "s16le", "-ar", rate, "-ac", "1"] if raw else []) + [
             "-i", str(src), "-c:a", "libopus", "-b:a", "32k", "-ac", "1", "-application", "voip", str(res)]
-        p = await asyncio.to_thread(subprocess.run, lowpriv.cmd(cmd, cpu=70), capture_output=True, timeout=60)
+        p = await asyncio.to_thread(subprocess.run, lowpriv.cmd(cmd, wd=wd.name, cpu=70), capture_output=True, timeout=60)
         if p.returncode != 0 or not lowpriv.collect(res, out):
             log.warning("озвучка: ffmpeg не справился: %s", p.stderr.decode("utf-8", "replace")[:150])
             out.unlink(missing_ok=True)
             return None
         dur = await asyncio.to_thread(subprocess.run, lowpriv.cmd(["ffprobe", "-v", "error", "-show_entries",
                                                                    "format=duration", "-of", "csv=p=0", str(res)],
-                                                                  cpu=20), capture_output=True, timeout=20)
+                                                                  wd=wd.name, cpu=20), capture_output=True, timeout=20)
         try:
             seconds = max(1, round(float(dur.stdout.decode().strip())))
         except ValueError:
@@ -3332,14 +3333,14 @@ async def _mid_frame(path: str) -> bytes | None:
         path = lowpriv.stage(path, Path(wd.name), "clip")
         probe = await asyncio.to_thread(subprocess.run, lowpriv.cmd(["ffprobe", "-v", "error", "-show_entries",
                                                                      "format=duration", "-of", "csv=p=0", str(path)],
-                                                                    cpu=20), capture_output=True, timeout=20)
+                                                                    wd=wd.name, cpu=20), capture_output=True, timeout=20)
         try:
             dur = max(0.0, min(float(probe.stdout.decode().strip() or 0), 600))
         except ValueError:
             dur = 0.0
         p = await asyncio.to_thread(subprocess.run, lowpriv.cmd([
             "ffmpeg", "-v", "error", "-y", "-ss", f"{dur * 0.4:.2f}", "-i", str(path), "-frames:v", "1",
-            "-vf", "scale='min(640,iw)':-2", str(out)], cpu=50), capture_output=True, timeout=40)
+            "-vf", "scale='min(640,iw)':-2", str(out)], wd=wd.name, cpu=50), capture_output=True, timeout=40)
         frame = lowpriv.read_out(out) if p.returncode == 0 else None
         return frame if frame and len(frame) > 500 else None
     except Exception:  # noqa: BLE001

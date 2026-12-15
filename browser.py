@@ -108,6 +108,15 @@ _lock = asyncio.Lock()
 _server_unit: str | None = None       # служба с сервером Playwright, если браузер вынесен из процесса бота
 _server_endpoint: str | None = None
 SERVER_START_SECONDS = 25             # сколько ждём, пока служба поднимется и запустит браузер
+# Где лежит секретный путь сервера до запуска службы. Не /tmp: у службы бота он свой (PrivateTmp),
+# а systemd, который передаёт файл службе браузера (LoadCredential), видит только общий.
+SECRET_DIR = Path(os.getenv("BROWSER_SECRET_DIR", "/run"))
+# Запуск run-server так, чтобы секретный путь не попал в командную строку: /proc/<pid>/cmdline читает
+# любой процесс на сервере. Путь берём из учётных данных службы (их видит только её пользователь).
+# Без «$» и «%»: systemd подставил бы туда переменные.
+_SERVER_JS = ('const fs=require("fs");'
+              'const p=fs.readFileSync(process.env.CREDENTIALS_DIRECTORY+"/wspath","utf8").trim();'
+              'process.argv.push("--path",p);require(process.argv[1]);')
 
 
 def _own_unit() -> str | None:
@@ -126,7 +135,21 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _server_argv(unit: str, port: int, path: str) -> list[str]:
+def _secret_file(unit: str) -> Path:
+    return SECRET_DIR / f"{unit}.wspath"
+
+
+def _write_secret(unit: str, path: str) -> Path:
+    """Секретный путь — в файл root с правами 0600: его прочтёт systemd и отдаст службе (LoadCredential)."""
+    f = _secret_file(unit)
+    f.unlink(missing_ok=True)
+    fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "w") as out:
+        out.write(path)
+    return f
+
+
+def _server_argv(unit: str, port: int, secret: Path) -> list[str]:
     """systemd-run для сервера Playwright — так же, как гостевой браузер админки (admin/botadmin/browser.py):
     файлы ботов скрыты (/opt и домашние папки подменены пустыми), видны только драйвер Playwright
     и сами браузеры, только для чтения."""
@@ -142,14 +165,16 @@ def _server_argv(unit: str, port: int, path: str) -> list[str]:
         "-p", f"BindReadOnlyPaths={driver}:/opt/pwdriver", "-p", f"BindReadOnlyPaths={browsers}:/opt/pw",
         "-p", f"MemoryMax={BROWSER_MEMORY_MAX}", "-p", "CPUQuota=150%", "-p", "TasksMax=512",
         "-E", "PLAYWRIGHT_BROWSERS_PATH=/opt/pw", "-E", "HOME=/tmp",
+        "-p", f"LoadCredential=wspath:{secret}",
     ]
     own = _own_unit()
     if own:
         argv += ["-p", f"BindsTo={own}", "-p", f"After={own}"]
     # --unsafe — чтобы сервер принял наши ключи запуска Chromium (args); подключиться может лишь тот,
-    # кто знает случайный путь, а запущенное всё равно остаётся внутри этой же службы.
-    return argv + ["/opt/pwdriver/node", "/opt/pwdriver/package/cli.js", "run-server", "--host", "127.0.0.1",
-                   "--port", str(port), "--path", path, "--unsafe"]
+    # кто знает случайный путь (его нет ни в командной строке, ни в окружении — см. _SERVER_JS),
+    # а запущенное всё равно остаётся внутри этой же службы.
+    return argv + ["/opt/pwdriver/node", "-e", _SERVER_JS, "/opt/pwdriver/package/cli.js", "run-server",
+                   "--host", "127.0.0.1", "--port", str(port), "--unsafe"]
 
 
 def _unit_active(unit: str | None) -> bool:
@@ -167,6 +192,10 @@ def _stop_unit(unit: str | None) -> None:
         try:
             subprocess.run(["systemctl", "stop", unit], capture_output=True, timeout=30)
         except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            _secret_file(unit).unlink(missing_ok=True)
+        except OSError:
             pass
 
 
@@ -193,13 +222,15 @@ async def _connect_isolated(engine, launch_options: dict):
         port, path = _free_port(), "/" + secrets.token_urlsafe(24)
         await asyncio.to_thread(subprocess.run, ["systemctl", "reset-failed", unit], capture_output=True, timeout=10)
         try:
-            p = await asyncio.to_thread(subprocess.run, _server_argv(unit, port, path), capture_output=True,
+            secret = _write_secret(unit, path)
+            p = await asyncio.to_thread(subprocess.run, _server_argv(unit, port, secret), capture_output=True,
                                         text=True, timeout=30)
         except (OSError, subprocess.TimeoutExpired) as exc:
             log.warning("Служба браузера не запустилась: %s", exc)
             return None
         if p.returncode != 0:
             log.warning("Служба браузера не запустилась: %s", (p.stderr or "").strip()[-200:])
+            await asyncio.to_thread(_stop_unit, unit)   # и секретный файл заодно
             return None
         _server_unit, _server_endpoint = unit, f"ws://127.0.0.1:{port}{path}"
         log.info("Браузер вынесен в службу %s (пользователь %s)", unit, lowpriv.SANDBOX_USER)
@@ -207,8 +238,11 @@ async def _connect_isolated(engine, launch_options: dict):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + SERVER_START_SECONDS
     while True:
+        # Каждой попытке — только остаток общего срока: иначе зависшая попытка и повтор держали бы _lock
+        # (а с ним все страницы и поиски) вдвое дольше.
+        left = max(1.0, deadline - loop.time())
         try:
-            return await engine.connect(_server_endpoint, headers=headers, timeout=SERVER_START_SECONDS * 1000)
+            return await engine.connect(_server_endpoint, headers=headers, timeout=left * 1000)
         except Exception as exc:  # noqa: BLE001 — служба ещё поднимается
             if loop.time() > deadline or not await asyncio.to_thread(_unit_active, _server_unit):
                 log.warning("Не подключился к браузеру в службе %s: %s", _server_unit, str(exc)[:150])

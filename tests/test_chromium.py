@@ -21,10 +21,16 @@ def which_all(name):
     return f"/usr/bin/{name}"
 
 
+def clear_caches(test):
+    lowpriv.account.cache_clear()
+    lowpriv.bwrap_ok.cache_clear()
+    test.addCleanup(lowpriv.account.cache_clear)
+    test.addCleanup(lowpriv.bwrap_ok.cache_clear)
+
+
 class AccountTest(unittest.TestCase):
     def setUp(self):
-        lowpriv.account.cache_clear()
-        self.addCleanup(lowpriv.account.cache_clear)
+        clear_caches(self)
 
     def test_not_root_needs_no_drop(self):
         with mock.patch.object(os, "geteuid", return_value=1000):
@@ -52,8 +58,12 @@ class AccountTest(unittest.TestCase):
 
 
 class CmdTest(unittest.TestCase):
+    def setUp(self):
+        clear_caches(self)
+
     def test_drop_and_limits(self):
         with mock.patch.object(lowpriv, "account", return_value=(999, 998)), \
+                mock.patch.object(lowpriv, "bwrap_ok", return_value=False), \
                 mock.patch.object(lowpriv.shutil, "which", which_all):
             argv = lowpriv.cmd(["ffmpeg", "-i", "x"], cpu=30, mem_mb=512, fsize_mb=8)
         self.assertEqual(argv[0], "prlimit")
@@ -66,7 +76,38 @@ class CmdTest(unittest.TestCase):
         self.assertIn("--regid=998", argv)
         self.assertIn("--clear-groups", argv)
         self.assertIn("--no-new-privs", argv)
+        self.assertIn("--nproc=1024", argv)
         self.assertEqual(argv[-3:], ["ffmpeg", "-i", "x"])
+        e = argv.index("env")
+        self.assertGreater(e, s, "окружение чистится уже после смены пользователя")
+        self.assertEqual(argv[e + 1:e + 5], ["-i", "-C", "/", "--"])
+
+    def test_bwrap_mode(self):
+        with mock.patch.object(lowpriv, "account", return_value=(999, 998)), \
+                mock.patch.object(lowpriv, "bwrap_ok", return_value=True), \
+                mock.patch.object(lowpriv.shutil, "which", which_all):
+            argv = lowpriv.cmd(["ffmpeg", "-i", "/tmp/media_x/src"], wd="/tmp/media_x", env={"OMP_THREAD_LIMIT": "1"})
+        self.assertEqual(argv[0], "prlimit")
+        b, s = argv.index("bwrap"), argv.index("setpriv")
+        self.assertLess(b, s, "bwrap от root, setpriv уже внутри")
+        for flag in ("--unshare-pid", "--unshare-net", "--die-with-parent", "--clearenv", "--new-session"):
+            self.assertIn(flag, argv)
+        i = argv.index("--bind")
+        self.assertEqual(argv[i + 1:i + 3], ["/tmp/media_x", "/tmp/media_x"])
+        self.assertNotIn("/opt", argv[b:s], "файлы ботов внутрь не пробрасываются")
+        envs = {argv[j + 1]: argv[j + 2] for j in range(b, s) if argv[j] == "--setenv"}
+        self.assertEqual(envs["OMP_THREAD_LIMIT"], "1")
+        self.assertEqual(envs["HOME"], "/tmp/media_x")
+        self.assertEqual(argv[-3:], ["ffmpeg", "-i", "/tmp/media_x/src"])
+
+    def test_child_env_drops_secrets(self):
+        with mock.patch.dict(os.environ, {"TG_API_HASH": "s3cr3t", "GEMINI_API_KEY": "k", "TESSDATA_PREFIX": "/t"}):
+            env = lowpriv.child_env("/tmp/w", {"OMP_THREAD_LIMIT": "1"})
+        self.assertNotIn("TG_API_HASH", env)
+        self.assertNotIn("GEMINI_API_KEY", env)
+        self.assertEqual(env["TESSDATA_PREFIX"], "/t")
+        self.assertEqual(env["HOME"], "/tmp/w")
+        self.assertIn("/usr/bin", env["PATH"])
 
     def test_fallback_keeps_limits(self):
         with mock.patch.object(lowpriv, "account", return_value=None), \
@@ -74,6 +115,8 @@ class CmdTest(unittest.TestCase):
             argv = lowpriv.cmd(["tesseract", "stdin", "stdout"])
         self.assertEqual(argv[0], "prlimit")
         self.assertNotIn("setpriv", argv)
+        self.assertNotIn("--nproc=1024", argv)
+        self.assertIn("env", argv, "и без пользователя ключи из .env программе не достаются")
         self.assertEqual(argv[-3:], ["tesseract", "stdin", "stdout"])
 
     def test_nothing_available_runs_as_before(self):
@@ -167,8 +210,67 @@ class RealDropTest(unittest.IsolatedAsyncioTestCase):
         cls.patch = mock.patch.object(lowpriv, "account", return_value=(nobody.pw_uid, nobody.pw_gid))
 
     def setUp(self):
+        clear_caches(self)
         self.patch.start()
         self.addCleanup(self.patch.stop)
+
+    def run_wrapped(self, argv, **kw):
+        import subprocess
+        return subprocess.run(lowpriv.cmd(argv, **kw), capture_output=True, timeout=20)
+
+    def test_secrets_from_env_do_not_reach_child(self):
+        """Ключи из .env лежат в os.environ бота — программе на чужих данных их не видно (и в запасном режиме)."""
+        for bw in (True, False):
+            with self.subTest(bwrap=bw), mock.patch.dict(os.environ, {"FAKE_SECRET_TOKEN": "s3cr3t"}), \
+                    mock.patch.object(lowpriv, "bwrap_ok", return_value=bw and lowpriv.bwrap_ok()):
+                p = self.run_wrapped(["env"])
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertNotIn(b"s3cr3t", p.stdout)
+                self.assertIn(b"PATH=", p.stdout)
+
+    def test_bwrap_hides_world_readable_files(self):
+        """Файлы, которые читаются всеми (как сессия userbot_data/account.session 0644), в песочнице не видны."""
+        if not lowpriv.bwrap_ok():
+            self.skipTest("bwrap не работает")
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as d:
+            os.chmod(d, 0o755)
+            session = Path(d) / "account.session"
+            session.write_bytes(b"SESSION")
+            os.chmod(session, 0o644)
+            self.assertNotEqual(self.run_wrapped(["cat", str(session)]).returncode, 0)
+        p = self.run_wrapped(["sh", "-c", "ls /opt; ls /root; id -u"])
+        self.assertNotIn(b"telegram-bot", p.stdout)
+        self.assertIn(str(pwd.getpwnam("nobody").pw_uid).encode(), p.stdout)
+
+    def test_workdir_visible_and_writable(self):
+        if not lowpriv.bwrap_ok():
+            self.skipTest("bwrap не работает")
+        with lowpriv.workdir() as d:
+            src = lowpriv.stage(b"abc", d, "in")
+            p = self.run_wrapped(["sh", "-c", f"cat {src} > {d}/out"], wd=d)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(lowpriv.read_out(d / "out"), b"abc")
+            other = Path(tempfile.mkdtemp())   # чужая рабочая папка рядом — не видна
+            self.addCleanup(shutil.rmtree, other, True)
+            self.assertNotEqual(self.run_wrapped(["ls", str(other)], wd=d).returncode, 0)
+
+    def _leftovers(self, marker: str) -> list[str]:
+        import subprocess
+        ps = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout.splitlines()
+        return [line for line in ps if line.strip() == f"sleep {marker}"]
+
+    def test_background_children_die_with_program(self):
+        """Отделившийся (setsid) процесс не переживает ни выход программы, ни таймаут."""
+        import subprocess
+        import time
+        if not lowpriv.bwrap_ok():
+            self.skipTest("bwrap не работает")
+        self.run_wrapped(["sh", "-c", "setsid sleep 4311 & (sleep 4312 &); echo ok"])
+        with self.assertRaises(subprocess.TimeoutExpired):
+            subprocess.run(lowpriv.cmd(["sh", "-c", "setsid sleep 4313 & sleep 4314"]), timeout=1)
+        time.sleep(0.5)
+        for marker in ("4311", "4312", "4313", "4314"):
+            self.assertEqual(self._leftovers(marker), [], marker)
 
     async def test_frames_as_nobody(self):
         frames = await u.mod_video_frames(self.clip, 0, 3)
@@ -201,12 +303,14 @@ class RealDropTest(unittest.IsolatedAsyncioTestCase):
 class FakeEngine:
     def __init__(self, connect_fails=0):
         self.launched, self.connected, self.connect_fails = [], [], connect_fails
+        self.timeouts = []
 
     async def launch(self, **kw):
         self.launched.append(kw)
         return SimpleNamespace(is_connected=lambda: True, kind="local")
 
     async def connect(self, endpoint, headers=None, timeout=None):
+        self.timeouts.append(timeout)
         if self.connect_fails:
             self.connect_fails -= 1
             raise ConnectionError("ECONNREFUSED")
@@ -226,7 +330,10 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(setattr, browser, "_server_unit", None)
         self.addCleanup(setattr, browser, "_server_endpoint", None)
         self.active = False
+        secrets_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(secrets_dir.cleanup)
         patches = [mock.patch.object(browser, "BROWSER_ENGINE", "chromium"),
+                   mock.patch.object(browser, "SECRET_DIR", Path(secrets_dir.name)),
                    mock.patch.object(browser.subprocess, "run", self.fake_run),
                    mock.patch.object(browser, "SERVER_START_SECONDS", 2)]
         for p in patches:
@@ -269,8 +376,14 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("run-server", run)
         self.assertEqual(run[run.index("--host") + 1], "127.0.0.1")
         endpoint, headers = self.engine.connected[0]
-        path = run[run.index("--path") + 1]
+        self.assertNotIn("--path", run)
+        cred = next(a for a in run if a.startswith("LoadCredential=wspath:"))
+        secret = Path(cred.split(":", 1)[1])
+        path = secret.read_text()
+        self.assertEqual(secret.stat().st_mode & 0o777, 0o600)
         self.assertTrue(endpoint.endswith(path) and len(path) > 20, "случайный путь — как пароль")
+        self.assertFalse(any(path in a for a in run), "секретного пути нет в командной строке (/proc/*/cmdline)")
+        self.assertNotIn("$", run[run.index("-e") + 1], "systemd подставил бы переменные")
         opts = json.loads(headers["x-playwright-launch-options"])
         self.assertIn("--disable-blink-features=AutomationControlled", opts["args"])
         self.assertTrue(opts["headless"])
@@ -279,6 +392,9 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
         self.engine.connect_fails = 2
         b = await self.get(self.isolation())
         self.assertEqual(b.kind, "remote")
+        limit = browser.SERVER_START_SECONDS * 1000
+        self.assertTrue(all(t <= limit for t in self.engine.timeouts), "попытка не дольше общего срока")
+        self.assertLess(self.engine.timeouts[-1], self.engine.timeouts[0], "каждой — только остаток срока")
 
     async def test_reuses_running_service(self):
         await self.get(self.isolation())
@@ -310,9 +426,12 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
         unit = browser._server_unit
         browser._browser = SimpleNamespace(close=mock.AsyncMock())
         browser._playwright = SimpleNamespace(stop=mock.AsyncMock())
+        secret = browser._secret_file(unit)
+        self.assertTrue(secret.exists())
         await browser.shutdown()
         self.assertIn(["systemctl", "stop", unit], self.runs)
         self.assertIsNone(browser._server_unit)
+        self.assertFalse(secret.exists(), "секретный путь не остаётся на диске")
 
 
 if __name__ == "__main__":

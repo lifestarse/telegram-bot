@@ -6,15 +6,23 @@
 время, память, размер файлов) и setpriv — от отдельного пользователя без доступа к файлам бота
 (SANDBOX_USER, по умолчанию botsandbox).
 
+Одной смены пользователя мало: на сервере многое под /opt читается всеми (сессии, базы), а процесс,
+отделившийся от ffmpeg, пережил бы таймаут и копался бы в рабочих папках других задач. Поэтому сверх
+неё программа идёт в bwrap: видны только /usr (программы и библиотеки) и её рабочая папка, свой /tmp,
+свои PID (всё дерево гибнет вместе с ней или при убийстве bwrap), без сети, а окружение — чистое:
+ключи из .env, загруженные в os.environ, до неё не доходят ни в каком из режимов.
+
 Пользователя нет (ещё не создали) — работаем как раньше, от текущего пользователя, но с теми же
-лимитами, и один раз пишем предупреждение в лог. Файлы для такой программы кладём в workdir():
-временную папку, которую этот пользователь может читать и писать, — в папки бота ему хода нет.
+лимитами и чистым окружением, и один раз пишем предупреждение в лог. bwrap нет или он не
+запускается — только смена пользователя, тоже с предупреждением. Файлы для такой программы кладём
+в workdir() и передаём её в cmd(wd=...): кроме этой папки, программа файлов бота не видит.
 """
 import functools
 import logging
 import os
 import shutil
 import stat
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -53,24 +61,109 @@ def account() -> tuple[int, int] | None:
     return pw.pw_uid, pw.pw_gid
 
 
-def cmd(argv: list[str], *, cpu: int = 120, mem_mb: int = 2048, fsize_mb: int = 512) -> list[str]:
-    """Команда с понижением прав и лимитами. И prlimit, и setpriv заменяют себя программой
-    (exec), поэтому PID остаётся тем же — таймаут subprocess убивает саму программу.
+# Что программе можно знать из окружения: остальное (ключи API, токены Telegram из .env) не передаём.
+_PASS_ENV = ("TESSDATA_PREFIX", "OMP_THREAD_LIMIT", "TZ")
+_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
+
+def child_env(wd=None, extra: dict | None = None) -> dict[str, str]:
+    """Чистое окружение для программы на чужих данных: PATH, язык, HOME в рабочей папке и разрешённое."""
+    env = {"PATH": _PATH, "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "HOME": str(wd) if wd else "/nonexistent"}
+    env.update({k: os.environ[k] for k in _PASS_ENV if k in os.environ})
+    env.update(extra or {})
+    return env
+
+
+def _bwrap_argv(wd, env: dict) -> list[str]:
+    """bwrap от root: свои пространства имён, видны только /usr и рабочая папка. Права сбрасываются
+    (остаются лишь CAP_SETUID/SETGID — для setpriv следом), а дальше setpriv уводит к SANDBOX_USER."""
+    out = ["bwrap", "--unshare-ipc", "--unshare-pid", "--unshare-net", "--unshare-uts", "--unshare-cgroup-try",
+           # --die-with-parent: бот убил bwrap по таймауту или сам упал — гибнет всё дерево, а не только bwrap.
+           # Свой PID-неймспейс: что ffmpeg ни запустит в фоне, умрёт вместе с ним.
+           "--die-with-parent", "--new-session", "--clearenv"]
+    for k, v in env.items():
+        out += ["--setenv", k, v]
+    out += ["--ro-bind", "/usr", "/usr"]
+    for name in ("bin", "sbin", "lib", "lib32", "lib64"):   # на merged-usr это ссылки в /usr, иначе — папки
+        host = "/" + name
+        if os.path.islink(host):
+            out += ["--symlink", os.readlink(host), host]
+        elif os.path.isdir(host):
+            out += ["--ro-bind", host, host]
+    # Из /etc — только нужное загрузчику библиотек (ffmpeg тянет libblas через alternatives), без секретов.
+    out += ["--perms", "0755", "--dir", "/etc",
+            "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache",
+            "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
+            "--ro-bind-try", "/etc/localtime", "/etc/localtime",
+            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+    if wd:
+        wd = os.path.abspath(str(wd))
+        # Родительские папки внутри песочницы создаёт bwrap; с umask службы (077) они были бы закрыты.
+        for parent in reversed(Path(wd).parents):
+            if str(parent) not in ("/", "/tmp"):
+                out += ["--perms", "0755", "--dir", str(parent)]
+        out += ["--bind", wd, wd]
+    # Текущая папка бота (/opt/telegram-bot) не должна оставаться доступной по относительным путям.
+    return out + ["--chdir", "/", "--cap-drop", "ALL", "--cap-add", "CAP_SETUID", "--cap-add", "CAP_SETGID", "--"]
+
+
+def _setpriv_argv(acc: tuple[int, int]) -> list[str]:
+    uid, gid = acc
+    return ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--clear-groups", "--no-new-privs",
+            "--inh-caps=-all", "--"]
+
+
+@functools.cache
+def bwrap_ok() -> bool:
+    """Работает ли bwrap (один раз пробуем запустить в нём true). Нет — остаётся только смена пользователя."""
+    acc = account()
+    if not acc:
+        return False
+    if not shutil.which("bwrap"):
+        log.warning("Нет bwrap (пакет bubblewrap): ffmpeg и Tesseract работают от %s без изоляции файлов и "
+                    "процессов — видят всё, что читается всеми. Установите: apt install bubblewrap", SANDBOX_USER)
+        return False
+    try:
+        p = subprocess.run(_bwrap_argv(None, child_env()) + _setpriv_argv(acc) + ["true"],
+                           capture_output=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log.warning("bwrap не запускается (%s): ffmpeg и Tesseract — только от %s", exc, SANDBOX_USER)
+        return False
+    if p.returncode != 0:
+        log.warning("bwrap не запускается (%s): ffmpeg и Tesseract — только от %s",
+                    p.stderr.decode("utf-8", "replace").strip()[-200:], SANDBOX_USER)
+        return False
+    return True
+
+
+def cmd(argv: list[str], *, wd=None, env: dict | None = None, cpu: int = 120, mem_mb: int = 2048,
+        fsize_mb: int = 512) -> list[str]:
+    """Команда с понижением прав, изоляцией и лимитами. prlimit, bwrap и setpriv заменяют себя
+    программой (exec) или ждут её, поэтому таймаут subprocess убивает всё дерево (см. _bwrap_argv).
+
+    wd — рабочая папка (workdir) с файлами программы: только она видна внутри песочницы, поэтому все
+    пути в argv должны вести в неё. env — добавки к чистому окружению (child_env).
     cpu — секунды процессорного времени, mem_mb — адресное пространство (у ffmpeg с libx264 оно
     заметно больше реально занятой памяти, отсюда запас), fsize_mb — потолок одного файла на выходе.
     """
+    clean = child_env(wd, env)
     out = list(argv)
     acc = account()
-    if acc:
-        uid, gid = acc
-        out = ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--clear-groups", "--no-new-privs",
-               "--inh-caps=-all", "--"] + out
+    if acc and bwrap_ok():
+        out = _bwrap_argv(wd, clean) + _setpriv_argv(acc) + out
+    elif shutil.which("env"):
+        # Без bwrap окружение чистит env -i (и уводит из папки бота: -C /), а права — setpriv, если есть кому.
+        out = ["env", "-i", "-C", "/", "--"] + [f"{k}={v}" for k, v in clean.items()] + out
+        if acc:
+            out = _setpriv_argv(acc) + out
+    elif acc:
+        out = _setpriv_argv(acc) + out
     if shutil.which("prlimit"):
         # Лимиты ставит prlimit до смены пользователя: от root можно задать любые, а снять их
-        # непривилегированный процесс потом уже не сможет.
+        # непривилегированный процесс потом уже не сможет. --nproc считается на всего пользователя
+        # (вместе с браузером в его службе) и не даёт форк-бомбе от его имени разрастись.
         out = ["prlimit", f"--cpu={cpu}", f"--as={mem_mb << 20}", f"--fsize={fsize_mb << 20}",
-               "--core=0", "--"] + out
+               "--core=0"] + (["--nproc=1024"] if acc else []) + ["--"] + out
     return out
 
 

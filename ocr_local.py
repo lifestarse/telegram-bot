@@ -19,7 +19,8 @@ LANGS = os.getenv("OCR_LANGS", "rus+eng")
 MIN_CONF = 60          # слова увереннее этого считаем прочитанными
 MAX_FRAMES = 8         # кадров на одно видео
 MAX_SECONDS = 120      # смотрим не дальше этого места в ролике
-_ENV = {**os.environ, "OMP_THREAD_LIMIT": "1"}  # на сервере 2 ядра — не занимаем оба
+# На сервере 2 ядра — не занимаем оба. Добавка к чистому окружению lowpriv: ключи из .env Tesseract не нужны.
+_ENV = {"OMP_THREAD_LIMIT": "1"}
 _sem = asyncio.Semaphore(1)
 _WORD = re.compile(r"[A-Za-zА-Яа-яЁё0-9]")
 _LETTERS = re.compile(r"[A-Za-zА-Яа-яЁё]")
@@ -52,8 +53,8 @@ def _tesseract(png: bytes) -> list[str]:
     try:
         # Картинка чужая: Tesseract — без прав root и с потолком ресурсов (см. lowpriv).
         p = subprocess.run(lowpriv.cmd(["nice", "-n", "10", "tesseract", "stdin", "stdout", "-l", LANGS, "--psm", "11",
-                                        "tsv"], cpu=30, mem_mb=1536, fsize_mb=16),
-                           input=png, capture_output=True, timeout=25, env=_ENV)
+                                        "tsv"], env=_ENV, cpu=30, mem_mb=1536, fsize_mb=16),
+                           input=png, capture_output=True, timeout=25)
     except (subprocess.TimeoutExpired, OSError):
         return []
     lines: dict[tuple, list[str]] = {}
@@ -138,7 +139,7 @@ def video_text_sync(path: str) -> str:
         subs = ""
         try:
             p = subprocess.run(lowpriv.cmd(["ffmpeg", "-v", "error", "-t", str(MAX_SECONDS), "-i", path, "-map", "0:s:0",
-                                            "-f", "srt", "-"], cpu=20), capture_output=True, timeout=15)
+                                            "-f", "srt", "-"], wd=tmp, cpu=20), capture_output=True, timeout=15)
             if p.returncode == 0:
                 rows = [l.strip() for l in p.stdout.decode("utf-8", "replace").splitlines()]
                 subs = _clean([re.sub(r"<[^>]+>", "", l) for l in rows
@@ -150,7 +151,7 @@ def video_text_sync(path: str) -> str:
         dur = 0.0
         try:
             p = subprocess.run(lowpriv.cmd(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                                            "-of", "csv=p=0", path], cpu=15), capture_output=True, timeout=10)
+                                            "-of", "csv=p=0", path], wd=tmp, cpu=15), capture_output=True, timeout=10)
             dur = float(p.stdout.decode().strip() or 0)
         except (subprocess.TimeoutExpired, OSError, ValueError):
             pass
@@ -160,7 +161,7 @@ def video_text_sync(path: str) -> str:
             subprocess.run(lowpriv.cmd(["nice", "-n", "10", "ffmpeg", "-v", "error", "-t", str(MAX_SECONDS), "-i", path,
                                         "-vf", f"fps={fps:.4f},scale='min(960,iw)':-2",
                                         "-frames:v", str(MAX_FRAMES), "-threads", "1",
-                                        str(Path(tmp) / "f%03d.png")], cpu=40), capture_output=True, timeout=30)
+                                        str(Path(tmp) / "f%03d.png")], wd=tmp, cpu=40), capture_output=True, timeout=30)
         except (subprocess.TimeoutExpired, OSError):
             pass
         hashes, lines = [], []
