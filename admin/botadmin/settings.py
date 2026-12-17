@@ -75,6 +75,7 @@ def _settings_state(name: str, env: dict) -> dict:
     roles = _json_file(d / "roles.json", {})
     remember = _json_file(d / "remember.json", {})
     attitudes = _json_file(d / "attitudes.json", {})
+    ignore = _json_file(d / "ignore.json", {})
     found = _json_file(_dir(name) / "found_users.json", {})
     names = {p["id"]: p["name"] for p in _people(name)}
     return {
@@ -85,8 +86,9 @@ def _settings_state(name: str, env: dict) -> dict:
         "mod_commands": MOD_COMMANDS, "mod_rules_default": MOD_RULES_DEFAULT,
         "chats": chats,
         "roles": [{"id": pid, "name": names.get(pid, found.get(pid, "ID " + pid)), "text": roles.get(pid, ""),
-                   "remember": int(remember.get(pid, 0) or 0), "attitude": attitudes.get(pid, -1)}
-                  for pid in list(roles) + [a for a in attitudes if a not in roles]],
+                   "remember": int(remember.get(pid, 0) or 0), "attitude": attitudes.get(pid, -1),
+                   "ignore": pid in ignore}
+                  for pid in list(dict.fromkeys(list(roles) + list(attitudes) + list(ignore)))],
         "attitude_names": ATTITUDE_NAMES,
         "chat_list": _chat_list(name, env),
         "presets": [{"id": k, "title": v[0]} for k, v in ROLE_PRESETS.items()],
@@ -297,18 +299,37 @@ def role_edit(token):
             roles = safefile.read_json(d / "roles.json", {})
             remember = safefile.read_json(d / "remember.json", {})
             attitudes = safefile.read_json(d / "attitudes.json", {})
+            ignore = safefile.read_json(d / "ignore.json", {})
         except safefile.ReadError as exc:
             print("роли не сохранены:", exc)
             return _err("Файл ролей не прочитался — ничего не сохранено, чтобы не стереть остальное", 500)
-        return _role_change(name, pid, body, d, roles, remember, attitudes)
+        return _role_change(name, pid, body, d, roles, remember, attitudes, ignore)
 
 
-def _role_change(name, pid, body, d, roles, remember, attitudes):
+def _role_change(name, pid, body, d, roles, remember, attitudes, ignore=None):
+    ignore = {} if ignore is None else ignore
     if body.get("delete"):
         roles.pop(pid, None)
         remember.pop(pid, None)
         attitudes.pop(pid, None)
+        ignore.pop(pid, None)
     else:
+        was_ignored = pid in ignore
+        if body.get("ignore"):
+            # «Как бота»: бот ему не отвечает и его не слушает. Роль и отношение при этом не нужны —
+            # сохраняем человека с одной этой отметкой, остальные поля как есть.
+            ignore[pid] = next((p["name"] for p in _people(name) if p["id"] == pid), pid)
+        else:
+            ignore.pop(pid, None)
+        try:
+            att_given = 0 <= int(body.get("attitude", -1)) <= 5
+        except (TypeError, ValueError):
+            att_given = False
+        if str(body.get("preset", "")) == "none" and not att_given and (body.get("ignore") or was_ignored):
+            # меняется только отметка «как бота» — роль и отношение не трогаем и не требуем
+            safefile.write_json(d / "ignore.json", ignore, indent=1)
+            return jsonify({"ok": True})
+    if not body.get("delete"):
         person = next((p["name"] for p in _people(name) if p["id"] == pid), pid)
         short = re.sub(r"\s*\(@\w+\)$", "", person)
         kind = str(body.get("preset", ""))
@@ -343,4 +364,5 @@ def _role_change(name, pid, body, d, roles, remember, attitudes):
     safefile.write_json(d / "roles.json", roles, indent=1)
     safefile.write_json(d / "remember.json", remember, ensure_ascii=True)
     safefile.write_json(d / "attitudes.json", attitudes, ensure_ascii=True)
+    safefile.write_json(d / "ignore.json", ignore, indent=1)
     return jsonify({"ok": True})

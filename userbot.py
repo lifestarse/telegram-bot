@@ -3025,10 +3025,34 @@ def _note_bot(sender) -> None:
             pass
 
 
+# Люди, которых в админке отметили «не отвечать, как боту» (ignore.json: {"<id>": "имя"}). Читаем по времени
+# изменения файла: галочка действует сразу, без перезапуска.
+IGNORE_FILE = DATA / "ignore.json"
+_ignored = {"mtime": -1.0, "ids": frozenset()}
+
+
+def ignored_ids() -> frozenset:
+    try:
+        mtime = IGNORE_FILE.stat().st_mtime
+    except OSError:
+        return frozenset()
+    if mtime != _ignored["mtime"]:
+        try:
+            data = json.loads(IGNORE_FILE.read_text(encoding="utf-8"))
+            _ignored["ids"] = frozenset(int(k) for k in (data if isinstance(data, (dict, list)) else [])
+                                        if str(k).lstrip("-").isdigit())
+        except (OSError, ValueError):
+            pass   # битый файл — оставляем прежний список, а не «никого»
+        _ignored["mtime"] = mtime
+    return _ignored["ids"]
+
+
 def is_bot(rec: dict, by_name: bool = True) -> bool:
     """by_name=False — только настоящие боты (по данным Telegram) и SKIP_USERS: имя с «bot)» на конце может
     поставить себе любой участник без ника, и права бота (без модерации, события модератора) ему давать нельзя."""
-    if rec.get("sender_id") in BOT_IDS:
+    # Отмеченные «как бота» — только для ответов (by_name=True): модерация и события бота-модератора
+    # (by_name=False) их по-прежнему видят как людей, иначе галочка давала бы иммунитет от варнов.
+    if rec.get("sender_id") in BOT_IDS or (by_name and rec.get("sender_id") in ignored_ids()):
         return True
     name = rec.get("name", "")
     if SKIP_USERS:
@@ -5140,7 +5164,7 @@ async def serve_private(c: TelegramClient, me) -> None:
     async def on_private(event) -> None:
         sender = await event.get_sender()
         uid = event.sender_id
-        if not uid or uid in DM_SKIP or getattr(sender, "bot", False) or uid == me.id:
+        if not uid or uid in DM_SKIP or getattr(sender, "bot", False) or uid == me.id or uid in ignored_ids():
             return
         if DIPLOMACY and uid not in OWNER_IDS and event.message.message:
             # Личка тоже считается: всё, что ей пишут в личку, обращено к ней.
