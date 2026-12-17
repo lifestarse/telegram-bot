@@ -11,7 +11,7 @@ from tests.support import moderation_chat, serve_group_tree
 import ubdb
 import userbot as u
 
-PARTS = {"_phrases", "_actions", "mod", "mod_save", "mod_command_for", "mod_punish", "mod_check", "mod_prompt",
+PARTS = {"_phrases", "_actions", "mod", "mod_save", "mod_command_for", "mod_punish", "mod_check", "mod_prompt", "mod_trusted_source",
          "mod_newcomer", "mod_refused"}
 ME, ADMIN, AUTHOR, IRIS = 1, 2, 77, 99
 _chats = itertools.count()

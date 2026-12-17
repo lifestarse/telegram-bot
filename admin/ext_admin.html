@@ -311,6 +311,7 @@
     <select id="role-preset"></select>
     <textarea id="role-text" maxlength="1500" placeholder="Своя роль: кто он для этого человека и как с ним говорит" hidden></textarea>
     <select id="role-att" aria-label="Отношение к этому человеку"></select>
+    <label class="sw"><input id="role-ignore" type="checkbox"><span>Не отвечать ему, как боту — бот не реагирует на его сообщения и не выполняет его просьбы (сообщения при этом видит и помнит)</span></label>
     <label class="sw"><span>Помнить его последних сообщений:</span><input id="role-mem" type="text" inputmode="numeric" value="0" style="width:90px;margin:0"></label>
     <div class="row"><button id="b-role">Сохранить</button><button id="b-role-cancel" class="ghost" hidden>Отмена</button></div>
   </section>
@@ -836,6 +837,7 @@ async function loadSettings() {
     if (r.attitude >= 0) bits.push('отношение: ' + s.attitude_names[r.attitude].replace(/^\d — /, ''));
     if (r.text) bits.push('роль: ' + r.text.slice(0, 110) + (r.text.length > 110 ? '…' : ''));
     if (r.remember) bits.push('помнит ' + r.remember + ' сообщ.');
+    if (r.ignore) bits.unshift('🚫 не отвечает, как боту');
     t.append(document.createTextNode(' — ' + bits.join(' · ')));
     row.append(t, ed, b); return row; }) : [el('p', 'dim', 'Пока никому ничего не задано.')]));
   const att = $('role-att'), attWas = att.value;
@@ -924,7 +926,7 @@ function roleFilter() {
   }
 }
 $('role-q').oninput = roleFilter; $('role-chat').onchange = roleFilter;
-function roleReset() { roleEditing = ''; $('role-text').value = ''; $('role-mem').value = '0'; $('role-att').value = '-1'; $('role-who').value = ''; $('role-who').disabled = false; $('b-role-cancel').hidden = true; $('b-role').textContent = 'Сохранить'; }
+function roleReset() { roleEditing = ''; $('role-text').value = ''; $('role-mem').value = '0'; $('role-att').value = '-1'; $('role-ignore').checked = false; $('role-who').value = ''; $('role-who').disabled = false; $('b-role-cancel').hidden = true; $('b-role').textContent = 'Сохранить'; }
 function roleEdit(r) {
   roleEditing = r.id;
   const who = $('role-who');
@@ -932,11 +934,12 @@ function roleEdit(r) {
   who.value = r.id; who.disabled = true;
   $('role-preset').value = r.text ? '' : 'none'; $('role-text').value = r.text || ''; $('role-text').hidden = !r.text;
   $('role-mem').value = r.remember || 0; $('role-att').value = String(r.attitude >= 0 ? r.attitude : -1);
+  $('role-ignore').checked = !!r.ignore;
   $('b-role-cancel').hidden = false; $('b-role').textContent = 'Сохранить изменения';
   $('role-who').scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
 $('b-role-cancel').onclick = roleReset;
-$('b-role').onclick = async e => { const r = await act(e.target, 'role', { id: $('role-who').value, preset: $('role-preset').value, text: $('role-text').value, remember: $('role-mem').value, attitude: $('role-att').value }, 'Сохранено'); if (r.ok) { roleReset(); loadSettings(); } };
+$('b-role').onclick = async e => { const r = await act(e.target, 'role', { id: $('role-who').value, preset: $('role-preset').value, text: $('role-text').value, remember: $('role-mem').value, attitude: $('role-att').value, ignore: $('role-ignore').checked }, 'Сохранено'); if (r.ok) { roleReset(); loadSettings(); } };
 const dipWhen = t => new Date(t * 1000).toLocaleString('ru-RU', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 function dipLine(ev) {
   const p = el('p', 'dim'); p.style.margin = '4px 0'; p.style.overflowWrap = 'anywhere';

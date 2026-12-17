@@ -1,17 +1,20 @@
 """Картинка, гифка или видео вместе с подписью и надписями на них — одним запросом к модели решений."""
 import io
+import json
 import itertools
 import unittest
 from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 
+from telethon.tl.types import PeerChannel
+
 from tests import LIVE
 from tests.support import moderation_chat, serve_group_tree
 import gemini_client as g
 import userbot as u
 
-PARTS = {"_phrases", "_actions", "mod", "mod_save", "mod_command_for", "mod_punish", "mod_check", "mod_prompt",
+PARTS = {"_phrases", "_actions", "mod", "mod_save", "mod_command_for", "mod_punish", "mod_check", "mod_prompt", "mod_trusted_source",
          "mod_newcomer", "mod_picture"}
 ME, AUTHOR = 1, 77
 PIC_KEYS, TEXT_KEYS = set(u.mod_pic_questions()), set(u.mod_text_questions("правила", media=True))
@@ -104,6 +107,22 @@ class MediaModerationTest(unittest.IsolatedAsyncioTestCase):
         pic, scores = await ns["mod_picture"](photo(), "текст", u.mod_text_questions("правила", media=True))
         self.assertIsNone(pic, "оценка рекламы — не нарушение на картинке")
         self.assertEqual(scores["spam"], 0.99)
+
+    async def test_forward_from_trusted_channel_is_not_checked(self):
+        # Пересланное из доверенного канала (mod_trusted) не проверяется вовсе: даже «откровенная» картинка.
+        g = FakeGemini({**CLEAN_PIC, "nsfw": 0.97, **CLEAN_TEXT})
+        ns = self.make(g)
+        ns["style_file"].write_text(json.dumps({"moderate": True, "mod_trusted": ["-1001758132981"]}), encoding="utf-8")
+        msg = photo("арт")
+        msg.fwd_from = SimpleNamespace(from_id=PeerChannel(1758132981), from_name=None)
+        self.assertEqual(await self.check(ns, msg), [])
+        self.assertEqual(g.calls, [], "картинку из доверенного канала модели не показываем")
+        other = photo("арт")
+        other.fwd_from = SimpleNamespace(from_id=PeerChannel(1111111111), from_name=None)
+        g2 = FakeGemini({**CLEAN_PIC, "nsfw": 0.97, **CLEAN_TEXT})
+        ns2 = self.make(g2)
+        ns2["style_file"].write_text(json.dumps({"moderate": True, "mod_trusted": ["-1001758132981"]}), encoding="utf-8")
+        self.assertEqual(await self.check(ns2, other), [("chat", "Варн\nПорнография", 500)])
 
     async def test_clean_message(self):
         g = FakeGemini({**CLEAN_PIC, **CLEAN_TEXT})

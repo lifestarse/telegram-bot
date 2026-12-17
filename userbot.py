@@ -67,6 +67,7 @@ import modstaff  # noqa: E402 — должностные лица чата по 
 import safefile  # noqa: E402 — запись style_/rules_*.json под общей с админкой блокировкой
 import wipe  # noqa: E402 — очистка аккаунта по просьбе из админки
 from config import MODELS, OWNER_IDS, WEAK_MODELS  # noqa: E402
+import langguard  # noqa: E402
 
 API_ID = int(os.getenv("TG_API_ID", "0"))
 API_HASH = os.getenv("TG_API_HASH", "")
@@ -3025,10 +3026,34 @@ def _note_bot(sender) -> None:
             pass
 
 
+# Люди, которых в админке отметили «не отвечать, как боту» (ignore.json: {"<id>": "имя"}). Читаем по времени
+# изменения файла: галочка действует сразу, без перезапуска.
+IGNORE_FILE = DATA / "ignore.json"
+_ignored = {"mtime": -1.0, "ids": frozenset()}
+
+
+def ignored_ids() -> frozenset:
+    try:
+        mtime = IGNORE_FILE.stat().st_mtime
+    except OSError:
+        return frozenset()
+    if mtime != _ignored["mtime"]:
+        try:
+            data = json.loads(IGNORE_FILE.read_text(encoding="utf-8"))
+            _ignored["ids"] = frozenset(int(k) for k in (data if isinstance(data, (dict, list)) else [])
+                                        if str(k).lstrip("-").isdigit())
+        except (OSError, ValueError):
+            pass   # битый файл — оставляем прежний список, а не «никого»
+        _ignored["mtime"] = mtime
+    return _ignored["ids"]
+
+
 def is_bot(rec: dict, by_name: bool = True) -> bool:
     """by_name=False — только настоящие боты (по данным Telegram) и SKIP_USERS: имя с «bot)» на конце может
     поставить себе любой участник без ника, и права бота (без модерации, события модератора) ему давать нельзя."""
-    if rec.get("sender_id") in BOT_IDS:
+    # Отмеченные «как бота» — только для ответов (by_name=True): модерация и события бота-модератора
+    # (by_name=False) их по-прежнему видят как людей, иначе галочка давала бы иммунитет от варнов.
+    if rec.get("sender_id") in BOT_IDS or (by_name and rec.get("sender_id") in ignored_ids()):
         return True
     name = rec.get("name", "")
     if SKIP_USERS:
@@ -3682,7 +3707,7 @@ async def nvidia_text(system: str, text: str, force: bool = False, models: list 
             r = await _nv["http"].post("https://integrate.api.nvidia.com/v1/chat/completions",
                                        headers={"Authorization": "Bearer " + keys[_nv["n"] % len(keys)]},
                                        json={"model": model, "max_tokens": 1500,
-                                             "messages": [{"role": "system", "content": system},
+                                             "messages": [{"role": "system", "content": system + langguard.NOTE},
                                                           {"role": "user", "content": text}]})
             if r.status_code != 200:
                 raise RuntimeError(f"{r.status_code} {r.text[:120]}")
@@ -3691,6 +3716,13 @@ async def nvidia_text(system: str, text: str, force: bool = False, models: list 
             out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip()
             if not out:
                 raise RuntimeError("пустой ответ")
+            bad = langguard.problem(out, text[-3000:])
+            if bad:
+                # Каша из алфавитов — ответ в чат не идёт, отвечает следующая модель. Саму модель на паузу
+                # не ставим: это случайный сбой одного ответа, а не недоступность.
+                _nvidia_count(failed=1)
+                log.warning("NVIDIA %s: %s — ответ отброшен: %r", model, bad, out[:120])
+                continue
             u = d.get("usage") or {}
             took = time.time() - started
             _nvidia_count(requests=1, seconds=took, prompt=int(u.get("prompt_tokens") or 0),
@@ -5140,7 +5172,7 @@ async def serve_private(c: TelegramClient, me) -> None:
     async def on_private(event) -> None:
         sender = await event.get_sender()
         uid = event.sender_id
-        if not uid or uid in DM_SKIP or getattr(sender, "bot", False) or uid == me.id:
+        if not uid or uid in DM_SKIP or getattr(sender, "bot", False) or uid == me.id or uid in ignored_ids():
             return
         if DIPLOMACY and uid not in OWNER_IDS and event.message.message:
             # Личка тоже считается: всё, что ей пишут в личку, обращено к ней.
@@ -7141,6 +7173,30 @@ async def serve_group(c: TelegramClient, me, group: str):
         return bool(MOD_NEW_MSGS) and len(ubdb.recent_by(chat, rec.get("sender_id"), rec["id"], MOD_NEW_MSGS)) \
             < MOD_NEW_MSGS
 
+    def mod_trusted_source(msg) -> str:
+        """Пересланное из канала (или от человека), которому в этом чате доверяют: id или @ник источника
+        из style_<чат>.json → "mod_trusted". Пусто — сообщение не оттуда."""
+        fwd = getattr(msg, "fwd_from", None) if msg is not None else None
+        if not fwd:
+            return ""
+        try:
+            trusted = {str(x).lower().lstrip("@") for x in (json.loads(style_file.read_text(
+                encoding="utf-8")).get("mod_trusted") or [])}
+        except (OSError, ValueError):
+            trusted = set()
+        if not trusted:
+            return ""
+        try:
+            pid = str(_tl_peer_id(fwd.from_id)) if getattr(fwd, "from_id", None) else ""
+        except Exception:  # noqa: BLE001
+            pid = ""
+        name = str(getattr(fwd, "from_name", "") or "").lower()
+        if pid and pid in trusted:
+            return pid
+        if name and name in trusted:
+            return name
+        return ""
+
     async def mod_check(rec: dict, msg=None) -> None:
         """Модерация: явное нарушение — ответ командой модератора (её исполняет Iris). Своих и админов не трогает.
         Картинку, стикер, гифку или видео модель решений смотрит одним запросом с подписью и лентой: надписи на картинке
@@ -7159,6 +7215,12 @@ async def serve_group(c: TelegramClient, me, group: str):
         if now - mod_last.get(sid, 0) < MOD_PERSON_GAP or (MOD_PER_HOUR and len(mod_times) >= MOD_PER_HOUR):
             return   # наказать всё равно нельзя (MOD_PER_HOUR=0 — без лимита)
         got = None
+        src = mod_trusted_source(msg)
+        if src:
+            # Переслано из доверенного канала (style_<чат>.json → "mod_trusted"): его посты в этом чате заранее
+            # разрешены — ни картинку, ни подпись не проверяем.
+            log.info("%s: модерация: #%s переслано из доверенного %s — не проверяю", title, rec.get("id"), src)
+            return
         if msg is not None and (msg.photo or msg.document):
             pic, got = await mod_picture(msg, mod_prompt(rec), mod_text_questions(mod["rules"], media=True))
             if pic:

@@ -156,9 +156,24 @@ def take_trace() -> list:
 
 
 async def _generate(provider: dict, model: str, index: int, history) -> str:
-    """Полный диалог с одной моделью, включая цикл инструментов."""
+    """Полный диалог с одной моделью, включая цикл инструментов. Ответ с кашей из алфавитов (иероглифы,
+    английский посреди русского слова) не возвращается: бросаем ошибку, и очередь берёт следующую модель."""
+    text = await _generate_raw(provider, model, index, history)
+    import langguard
+    context = "\n".join(m.get("content") or "" for m in _to_messages(history)[-4:] if isinstance(m.get("content"), str))
+    bad = langguard.problem(text, context[-4000:])
+    if bad:
+        log.warning("%s/%s: %s — ответ отброшен: %r", provider["name"], model, bad, text[:120])
+        raise RuntimeError(f"ответ на смеси языков ({bad})")
+    return text
+
+
+async def _generate_raw(provider: dict, model: str, index: int, history) -> str:
     client = _client(provider, index)
     messages = _to_messages(history)
+    if provider["name"] == "nvidia" and messages and messages[0].get("role") == "system":
+        import langguard
+        messages[0] = {**messages[0], "content": messages[0]["content"] + langguard.NOTE}
 
     # Шагов меньше, чем у Gemini: у резерва каждый шаг стоит 5-7 секунд,
     # и двенадцать попыток подряд превращаются в полторы минуты ожидания.
