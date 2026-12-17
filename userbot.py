@@ -67,6 +67,7 @@ import modstaff  # noqa: E402 — должностные лица чата по 
 import safefile  # noqa: E402 — запись style_/rules_*.json под общей с админкой блокировкой
 import wipe  # noqa: E402 — очистка аккаунта по просьбе из админки
 from config import MODELS, OWNER_IDS, WEAK_MODELS  # noqa: E402
+import langguard  # noqa: E402
 
 API_ID = int(os.getenv("TG_API_ID", "0"))
 API_HASH = os.getenv("TG_API_HASH", "")
@@ -3706,7 +3707,7 @@ async def nvidia_text(system: str, text: str, force: bool = False, models: list 
             r = await _nv["http"].post("https://integrate.api.nvidia.com/v1/chat/completions",
                                        headers={"Authorization": "Bearer " + keys[_nv["n"] % len(keys)]},
                                        json={"model": model, "max_tokens": 1500,
-                                             "messages": [{"role": "system", "content": system},
+                                             "messages": [{"role": "system", "content": system + langguard.NOTE},
                                                           {"role": "user", "content": text}]})
             if r.status_code != 200:
                 raise RuntimeError(f"{r.status_code} {r.text[:120]}")
@@ -3715,6 +3716,13 @@ async def nvidia_text(system: str, text: str, force: bool = False, models: list 
             out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip()
             if not out:
                 raise RuntimeError("пустой ответ")
+            bad = langguard.problem(out, text[-3000:])
+            if bad:
+                # Каша из алфавитов — ответ в чат не идёт, отвечает следующая модель. Саму модель на паузу
+                # не ставим: это случайный сбой одного ответа, а не недоступность.
+                _nvidia_count(failed=1)
+                log.warning("NVIDIA %s: %s — ответ отброшен: %r", model, bad, out[:120])
+                continue
             u = d.get("usage") or {}
             took = time.time() - started
             _nvidia_count(requests=1, seconds=took, prompt=int(u.get("prompt_tokens") or 0),
