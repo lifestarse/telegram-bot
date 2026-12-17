@@ -7173,6 +7173,30 @@ async def serve_group(c: TelegramClient, me, group: str):
         return bool(MOD_NEW_MSGS) and len(ubdb.recent_by(chat, rec.get("sender_id"), rec["id"], MOD_NEW_MSGS)) \
             < MOD_NEW_MSGS
 
+    def mod_trusted_source(msg) -> str:
+        """Пересланное из канала (или от человека), которому в этом чате доверяют: id или @ник источника
+        из style_<чат>.json → "mod_trusted". Пусто — сообщение не оттуда."""
+        fwd = getattr(msg, "fwd_from", None) if msg is not None else None
+        if not fwd:
+            return ""
+        try:
+            trusted = {str(x).lower().lstrip("@") for x in (json.loads((DATA / f"style_{chat}.json").read_text(
+                encoding="utf-8")).get("mod_trusted") or [])}
+        except (OSError, ValueError):
+            trusted = set()
+        if not trusted:
+            return ""
+        try:
+            pid = str(_tl_peer_id(fwd.from_id)) if getattr(fwd, "from_id", None) else ""
+        except Exception:  # noqa: BLE001
+            pid = ""
+        name = str(getattr(fwd, "from_name", "") or "").lower()
+        if pid and pid in trusted:
+            return pid
+        if name and name in trusted:
+            return name
+        return ""
+
     async def mod_check(rec: dict, msg=None) -> None:
         """Модерация: явное нарушение — ответ командой модератора (её исполняет Iris). Своих и админов не трогает.
         Картинку, стикер, гифку или видео модель решений смотрит одним запросом с подписью и лентой: надписи на картинке
@@ -7191,6 +7215,12 @@ async def serve_group(c: TelegramClient, me, group: str):
         if now - mod_last.get(sid, 0) < MOD_PERSON_GAP or (MOD_PER_HOUR and len(mod_times) >= MOD_PER_HOUR):
             return   # наказать всё равно нельзя (MOD_PER_HOUR=0 — без лимита)
         got = None
+        src = mod_trusted_source(msg)
+        if src:
+            # Переслано из доверенного канала (style_<чат>.json → "mod_trusted"): его посты в этом чате заранее
+            # разрешены — ни картинку, ни подпись не проверяем.
+            log.info("%s: модерация: #%s переслано из доверенного %s — не проверяю", title, rec.get("id"), src)
+            return
         if msg is not None and (msg.photo or msg.document):
             pic, got = await mod_picture(msg, mod_prompt(rec), mod_text_questions(mod["rules"], media=True))
             if pic:
