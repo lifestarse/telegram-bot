@@ -10,7 +10,7 @@ import gemini_client as g
 import ubdb
 import userbot as u
 
-PARTS = {"_phrases", "_actions", "mod", "mod_save", "mod_command_for", "mod_punish", "mod_check", "mod_prompt",
+PARTS = {"_phrases", "_actions", "mod", "mod_save", "mod_command_for", "mod_punish", "mod_check", "mod_prompt", "mod_trusted_source",
          "mod_newcomer"}
 ME, ADMIN, AUTHOR = 1, 2, 77
 AD = "Подкину от10к за помощь пиши в лс"

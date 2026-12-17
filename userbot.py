@@ -7180,7 +7180,7 @@ async def serve_group(c: TelegramClient, me, group: str):
         if not fwd:
             return ""
         try:
-            trusted = {str(x).lower().lstrip("@") for x in (json.loads((DATA / f"style_{chat}.json").read_text(
+            trusted = {str(x).lower().lstrip("@") for x in (json.loads(style_file.read_text(
                 encoding="utf-8")).get("mod_trusted") or [])}
         except (OSError, ValueError):
             trusted = set()

@@ -162,7 +162,7 @@ class ModerationTest(unittest.IsolatedAsyncioTestCase):
         async def quick_decide(text, questions):
             return {"bad": 0.99, "spam": 0.99, "insult": 0, "threat": 0, "lewd": 0}
         ns = moderation_chat({"moderate": True}, {"_phrases", "_actions", "mod", "mod_save", "mod_command_for",
-                                                  "mod_punish", "mod_check", "mod_prompt", "mod_newcomer", "staff_has"},
+                                                  "mod_punish", "mod_check", "mod_prompt", "mod_newcomer", "staff_has", "mod_trusted_source"},
                              chat="staff_test", me=SimpleNamespace(id=1), obey_ids=set(), listen_ids=set(),
                              chat_admins=set(), feed=deque(), quick_decide=quick_decide, staff=staff,
                              staff_names={modstaff.norm("Moridin"): {999}, modstaff.norm("LarpLas🇦🇫"): {12},
